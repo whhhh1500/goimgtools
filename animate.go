@@ -27,7 +27,10 @@ import (
 // the part that changed; a WebP frame is blended or put there as it says,
 // as libwebp's animation decoder does, an APNG frame as the APNG
 // specification says, composited over as apngdis does), then goes through
-// the chain as a complete image.
+// the chain as a complete image. Its colours are converted to sRGB by the
+// colour profile of the input, if a still image's could be (StripICC
+// leaves them as they are), and the output has no profile. KeepExif, KeepXmp and SetExif apply to WebP and
+// APNG output, Density to APNG.
 //
 // A WebP holds the first frame whole and every later one as the rectangle
 // that changed; a frame that changes nothing lengthens the one before, and
@@ -222,6 +225,29 @@ func (in *input) otherFrames(format string, env *pipeline.Env) (Frames, error) {
 	}
 	a, err := pngstream.ReadAnimation(ra, size)
 	return Frames{Count: a.Frames, Duration: a.Duration, LoopCount: a.LoopCount}, in.classify(err)
+}
+
+// animationMeta returns the metadata of an animation in format, that of
+// the still image in it.
+func (in *input) animationMeta(format string, env *pipeline.Env) (pipeline.Meta, error) {
+	if format != "webp" && format != "png" {
+		return pipeline.Meta{}, nil // a GIF has none
+	}
+	ra, size, err := in.readerAt(env)
+	if err != nil {
+		return pipeline.Meta{}, in.classify(err)
+	}
+	var src pipeline.Source
+	if format == "webp" {
+		src, err = webpstream.Open(ra, size, env)
+	} else {
+		src, err = pngstream.Open(bufio.NewReader(io.NewSectionReader(ra, 0, size)), env)
+	}
+	if err != nil {
+		return pipeline.Meta{}, in.classify(err)
+	}
+	meta := pipeline.MetaOf(src)
+	return meta, src.Close()
 }
 
 // keepsAnimation reports whether Animated can run the chain over the
@@ -761,23 +787,41 @@ func (m *Image) writeAnimated(w io.Writer, f *input, env *pipeline.Env, input, f
 	if limit := m.pixelLimit(); int64(cw)*int64(ch) > limit {
 		return fmt.Errorf("%w: %dx%d is more than the limit of %d pixels (see LimitInputPixels)", ErrPixelLimit, cw, ch, limit)
 	}
+	// (Before the canvas is made: the memory it takes is free again then.)
+	in, err := f.animationMeta(input, env)
+	if err != nil {
+		return err
+	}
 	cv, err := newCanvas(env, cw, ch)
 	if err != nil {
 		return err
 	}
 	cv.nrgba = input != "gif"
 	defer cv.close()
-	seq := &frameSeq{m: m, f: f, anim: anim, cv: cv, env: env, w: cw, h: ch}
+	seq := &frameSeq{m: m, f: f, anim: anim, cv: cv, env: env, w: cw, h: ch, orient: pipeline.ExifOrientation(in.Exif)}
 	defer seq.close()
+	meta := m.outputMeta(in)
+	if len(meta.ICC) > 0 {
+		seq.srgb = newSRGBFrom(meta.ICC)
+	}
 	switch format {
 	case "webp":
-		return webpanim.Encode(w, env, webpanim.Options{
+		var mw *webpstream.MetaWriter
+		if len(meta.Exif) > 0 || len(meta.Xmp) > 0 {
+			mw = webpstream.NewMetaWriter(w, pipeline.Meta{Exif: meta.Exif, Xmp: meta.Xmp})
+			w = mw
+		}
+		err := webpanim.Encode(w, env, webpanim.Options{
 			LoopCount: webpLoopCount(plays), Lossless: wo.Lossless || wo.NearLossless, Quality: wo.Quality, Effort: wo.Effort,
-			NearLossless: nl, Exact: wo.Exact, AlphaQuality: wo.AlphaQuality, Mixed: wo.Mixed,
+			NearLossless: nl, Exact: wo.Exact, AlphaQuality: wo.AlphaQuality, Mixed: wo.Mixed, Parallel: wo.Parallel,
 		}, seq.next)
+		if err == nil && mw != nil {
+			err = mw.Finish()
+		}
+		return err
 	case "png":
 		return pngstream.EncodeAnimation(w, env, pngstream.AnimOptions{
-			LoopCount: webpLoopCount(plays), Level: po.CompressionLevel,
+			LoopCount: webpLoopCount(plays), Level: po.CompressionLevel, Exif: meta.Exif, Xmp: meta.Xmp, Density: meta.Density,
 		}, seq.next)
 	}
 	// A GIF says in hundredths of a second how long a frame shows, and how
@@ -865,6 +909,9 @@ type frameSeq struct {
 	w, h int
 	n    int // frames handed out
 
+	orient int       // the EXIF orientation of the input
+	srgb   *srgbFrom // the conversion of its colours, nil for none
+
 	// The frame last drawn, to be undone as its disposal says before the
 	// next is drawn (by then the chain has read the picture).
 	shown    bool
@@ -932,10 +979,13 @@ func (s *frameSeq) next() (pipeline.Source, int, error) {
 		src = cancelable{src, s.m.ctx}
 	}
 	m := s.m
-	out, err := applyOps(m.chain, src, &run{exifOrient: 1, maxPixels: m.outputLimit(), hooks: m.hooks}, preShrunk{})
+	out, err := applyOps(m.chain, src, &run{exifOrient: s.orient, maxPixels: m.outputLimit(), hooks: m.hooks}, preShrunk{})
 	if err != nil {
 		out.Close()
 		return nil, 0, fmt.Errorf("frame %d: %w", s.n, err)
+	}
+	if s.srgb != nil {
+		out, _ = s.srgb.convert(out)
 	}
 	ms := info.ms
 	if d := s.m.delays; len(d) > 0 {

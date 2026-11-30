@@ -153,14 +153,14 @@ err := goimgtools.Open("in.jpg").
 
 | 方法 | 说明 |
 |---|---|
-| `KeepExif()` | 将输入的 EXIF（相机、时间、GPS）保留至输出。默认丢弃 |
+| `KeepExif()` | 将输入的 EXIF（相机、时间、GPS）保留至输出，包括 WebP 动画与 APNG。默认丢弃 |
 | `SetExif(ExifFields{...})` | 往输出的 EXIF 块写入文字字段（`Copyright` 版权、`Artist` 作者、`ImageDescription` 描述、`Software` 软件、`DateTime` 修改时间），同 sharp 的 `withExif` / `withExifMerge`：配合 `KeepExif()` 时写进输入的 EXIF 块，其余内容原位不动，否则单独成块。适用于 JPEG、PNG、WebP、TIFF |
 | `KeepXmp()` | 将输入的 XMP 数据包（Adobe 的元数据：关键词、评级、版权、编辑历史）保留至 JPEG、PNG、WebP、TIFF 输出，即 sharp 的 `keepXmp`。默认丢弃 |
 | `KeepIptc()` | 将输入的 IPTC 记录（新闻图片的元数据：说明、关键词、作者、版权声明）保留至 JPEG、TIFF 输出；可从 JPEG、TIFF、Photoshop 文件读取。默认丢弃 |
-| `StripICC()` | 丢弃 ICC 色彩配置。默认保留，否则广色域照片会出现偏色 |
+| `StripICC()` | 丢弃 ICC 色彩配置。默认保留，否则广色域照片会出现偏色；`Animated()` 保留的动画则转为 sRGB，除非调用本方法 |
 | `Density(dpi)` | 在输出中记录每英寸 `dpi` 个像素的分辨率（1–65535）：JPEG 的 JFIF 段、PNG 的 pHYs 块、TIFF 的分辨率标签、BMP 的文件头，以及保留的 EXIF 块中的分辨率字段（WebP 与 GIF 没有专门的位置）。默认保留输入的分辨率，缩放后也保留，与 libvips 和 sharp 相同；`Density(0)` 表示不记录 |
 | `ToSRGB()` | 依据输入的色彩配置（原色与色调曲线，或查找表）将颜色转换至 sRGB，输出不再附带配置：在忽略色彩配置的程序中颜色同样正确，文件也略小。转换为 GIF、BMP（无法附带配置）时自动执行。CMYK 图像（JPEG、TIFF）解码时总会经其色彩配置转为 sRGB，与 sharp 相同；不带配置的按 libvips 的 CMYK 配置转换，同 sharp |
-| `MemoryLimit(bytes)` | 工作内存上限，默认 64MB。默认级别的 PNG 输出，其压缩器约占其中 2MB（小图更少），8、9 级分别占 3MB 与 5.6MB，10 级每个压缩线程约 50MB（默认上限下只用一个线程压缩），6 级及以下很少 |
+| `MemoryLimit(bytes)` | 工作内存上限，默认 64MB（只有主动开启的 `WebPOptions.Parallel` 会超出）。默认级别的 PNG 输出，其压缩器约占其中 2MB（小图更少），8、9 级分别占 3MB 与 5.6MB，10 级每个压缩线程约 50MB（默认上限下只用一个线程压缩），6 级及以下很少 |
 | `Threads(n)` | 单次处理最多使用的核数，默认 1，最大为 CPU 核数（见 [CPU 与线程](performance.md#cpu-与线程)） |
 | `SetDefaultThreads(n)` | 全程序的默认线程数（供未调用 `Threads` 的处理使用），无需在每个调用处重复设置 |
 | `TempDir(dir)` | 临时文件目录，默认为系统临时目录 |
@@ -203,7 +203,7 @@ large := base.Clone().Resize(1600, 0)
 
 **输出文件的访问权限。** `ToFile` 先写入同一目录下的隐藏文件，全部成功后再重命名，因此不会残留未写完的结果。该文件按普通新建文件的权限创建（Linux 上通常为 `0644`，由进程的 umask 决定），替换已有文件时沿用原文件的权限；不采用临时文件所用的仅属主可读的 `0600` 权限，否则以其他用户身份运行的 Web 服务器将无法读取处理后的图像。
 
-**并发与内存总量。** 每次执行拥有独立的内存预算，互不影响；库本身不限制同时执行的数量。同时处理 N 幅图像时，内存与 CPU 的总用量约为单幅的 N 倍（单幅通常为 6–15MB，最多为 `MemoryLimit`）。如需限制总量，可使用信号量控制并发数：
+**并发与内存总量。** 每次执行拥有独立的内存预算，互不影响；库本身不限制同时执行的数量。同时处理 N 幅图像时，内存与 CPU 的总用量约为单幅的 N 倍（单幅通常为 6–15MB，最多为 `MemoryLimit`，开启 `WebPOptions.Parallel` 时更多）。如需限制总量，可使用信号量控制并发数：
 
 ```go
 var slots = make(chan struct{}, 4) // 同时最多处理 4 幅

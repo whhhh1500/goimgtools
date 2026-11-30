@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/whhhh1500/goimgtools/internal/testutil"
@@ -51,6 +52,7 @@ func TestBinaryBytes(t *testing.T) {
 				}
 			}
 			heads := []string{fmt.Sprintf("P7\nWIDTH %d\nHEIGHT %d\nDEPTH %d\nMAXVAL 255\nENDHDR\n", w, h, depth)}
+			heads = append(heads, strings.ReplaceAll(heads[0], "\n", "\r\n"))
 			switch depth {
 			case 1:
 				heads = append(heads, fmt.Sprintf("P5\n%d %d\n255\n", w, h))

@@ -113,6 +113,7 @@ goimgtools -op median:3 -op normalize -op "tint:#704214" scan.jpg out.jpg
 | `-webp-exact` | 精确保留全透明像素的颜色（默认像 libwebp、sharp、Pillow 一样丢掉，带透明的图因此更小） |
 | `-webp-alpha-quality N` | 有损 WebP：透明度的质量 1–99，取值降到较少的级数（70 以下 2–16 级），0 与 255 不变；默认（100）精确保留 |
 | `-webp-mixed` | 有损 WebP 动画（配合 `-animated`）：每帧另按无损编码一次，取较小者，同 libwebp 的 `allow_mixed`、sharp 的 `mixed`、gif2webp 的 `-mixed`；色块平整的动画会小很多；耗时为 3 至 38 倍（见[压缩](compression.md)） |
+| `-webp-parallel` | 有损 WebP 动画（配合 `-animated`，且 `-threads` 不小于 2）：同时编码每帧的各种写法，以更多内存换取时间：除第一种外，每种最多可再用一份 `-mem`，合计最多为 `-mem` 的三倍（配合 `-webp-mixed` 为四倍）；文件不变（见 [CPU 与线程](performance.md#cpu-与线程)） |
 | `-png-level N`、`-gif-colors N`、`-gif-fixed-palette`、`-tiff-compression none\|deflate\|lzw\|jpeg`、`-tiff-predictor`、`-tiff-tile N`、`-tiff-pyramid` | 各格式专用选项（JPEG 压缩的 TIFF 用 `-quality`；边长 N 像素的瓦片；图像之后写逐级减半的金字塔；`-png-level` 也设定 ICO、ICNS 中 PNG 图像的级别，默认 9） |
 | `-gif-lossy N` | GIF：有损压缩，可接受的颜色差 1–255（照片类动画 16–32，带抖动的静态图 8–16；见[压缩](compression.md)） |
 | `-gif-effort N` | GIF：1（最快）到 9（最小，默认）：调色板细化几遍、动图每帧试几种编码 |
@@ -122,7 +123,7 @@ goimgtools -op median:3 -op normalize -op "tint:#704214" scan.jpg out.jpg
 | `-keep-exif`、`-keep-xmp`、`-keep-iptc`、`-strip-icc` | 元数据 |
 | `-lut FILE.cube` | 让每个像素取颜色查找立方里对应的颜色（`ColorLUT`） |
 | `-exif-copyright 文字`、`-exif-artist 文字`、`-exif-description 文字` | 写入这些 EXIF 字段（配合 `-keep-exif` 写进保留的块，否则单独成块） |
-| `-density DPI` | 在输出中记录每英寸 DPI 个像素的分辨率（JPEG、PNG、TIFF、BMP）；默认保留输入的分辨率 |
+| `-density DPI` | 在输出中记录每英寸 DPI 个像素的分辨率（JPEG、PNG、TIFF、BMP），0 表示不记录；默认保留输入的分辨率 |
 | `-srgb` | 依据色彩配置将颜色转换至 sRGB，输出不含配置（转为 GIF、BMP 时自动执行） |
 | `-profile p3\|adobe-rgb\|文件` | 把颜色转换到这个 ICC 配置并写入输出：Display P3、Adobe RGB (1998)，或一个配置文件 |
 | `-mem MB`、`-threads N`、`-tmp 目录` | 内存上限（默认 64）、线程数（默认 1，最多为 CPU 核数，见 [CPU 与线程](performance.md#cpu-与线程)）、临时目录 |
@@ -134,7 +135,7 @@ goimgtools -op median:3 -op normalize -op "tint:#704214" scan.jpg out.jpg
 goimgtools batch -resize 1920x1920 -no-enlarge -quality 80 -format jpeg 输入目录 输出目录
 ```
 
-对输入目录中的每幅图像（`.jpg .jpeg .png .webp .gif .bmp .tif .tiff`）执行相同的处理，结果写入输出目录中的同名文件。支持单文件模式的全部选项，另有以下选项：
+对输入目录中的每幅图像（按扩展名识别，包括 `goimgtools formats` 列为可读取的所有格式）执行相同的处理，结果写入输出目录中的同名文件。支持单文件模式的全部选项，另有以下选项：
 
 | 选项 | 说明 |
 |---|---|
@@ -145,7 +146,7 @@ goimgtools batch -resize 1920x1920 -no-enlarge -quality 80 -format jpeg 输入�
 
 - 指定 `-format` 时，扩展名改为对应格式；否则各文件保持原格式。
 - 单个文件失败时报告错误，并继续处理其余文件；存在失败时退出码非零。
-- 每个文件最多使用 `-mem` 的工作内存和 `-threads` 个核，总量为其乘以并发数。不限并发且文件较多时，内存与 CPU 占用将成倍增加。
+- 每个文件最多使用 `-mem` 的工作内存（`-webp-parallel` 会更多）和 `-threads` 个核，总量为其乘以并发数。不限并发且文件较多时，内存与 CPU 占用将成倍增加。
 
 实测数据：42 张真实照片（共 2.5 亿像素，20 核），缩放至 1920 并转为 JPEG：
 

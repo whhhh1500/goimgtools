@@ -32,9 +32,11 @@ type Options struct {
 	// alpha writes 8-bit RGBA strips with their alpha channel even when
 	// every pixel is opaque: the frames of an APNG must all have the
 	// colour type of the file. keepPalette writes a palette as it is at
-	// level 10 too: they must all have its palette.
+	// level 10 too: they must all have its palette. kept, when set, is what
+	// compressing one frame leaves for the next.
 	alpha       bool
 	keepPalette bool
+	kept        *zKept
 }
 
 // Encode writes src to w as a PNG. writer.go is the standard library's
@@ -74,6 +76,9 @@ func Encode(w io.Writer, src pipeline.Source, o *Options) error {
 	}
 
 	e := &encoder{w: w, bounds: b, level: level, env: env}
+	if o != nil {
+		e.kept = o.kept
+	}
 	var (
 		pal      color.Palette
 		conv     *converter
@@ -236,17 +241,10 @@ func Encode(w io.Writer, src pipeline.Source, o *Options) error {
 	if o != nil {
 		e.writeMeta(o.Exif, o.ICC)
 		if len(o.Xmp) > 0 {
-			// Keyword, 0, uncompressed, method 0, no language, no
-			// translated keyword, the packet.
-			e.writeChunk(append([]byte("XML:com.adobe.xmp\x00\x00\x00\x00\x00"), o.Xmp...), "iTXt")
+			e.writeChunk(xmpText(o.Xmp), "iTXt")
 		}
 		if o.Density > 0 {
-			var b [9]byte
-			ppm := density.PerMetre(o.Density)
-			binary.BigEndian.PutUint32(b[0:], ppm)
-			binary.BigEndian.PutUint32(b[4:], ppm)
-			b[8] = 1 // the metre
-			e.writeChunk(b[:], "pHYs")
+			e.writeChunk(physOf(o.Density), "pHYs")
 		}
 	}
 	if pal != nil {
@@ -387,6 +385,22 @@ func (s *paletteScan) Next() (image.Image, error) {
 		}
 	}
 	return m, nil
+}
+
+// xmpText is the iTXt chunk of an XMP packet: keyword, 0, uncompressed,
+// method 0, no language, no translated keyword, the packet.
+func xmpText(xmp []byte) []byte {
+	return append([]byte("XML:com.adobe.xmp\x00\x00\x00\x00\x00"), xmp...)
+}
+
+// physOf is the pHYs chunk of a resolution in pixels per inch.
+func physOf(d float64) []byte {
+	b := make([]byte, 9)
+	ppm := density.PerMetre(d)
+	binary.BigEndian.PutUint32(b[0:], ppm)
+	binary.BigEndian.PutUint32(b[4:], ppm)
+	b[8] = 1 // the metre
+	return b
 }
 
 // writeMeta writes the iCCP and eXIf chunks, which belong before PLTE and

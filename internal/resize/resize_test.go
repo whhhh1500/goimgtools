@@ -129,6 +129,8 @@ func TestOpaqueStaysOpaque(t *testing.T) {
 // down, from sources that do not start at the origin, and the parts' rows
 // are given back.
 func TestSameWithHelpers(t *testing.T) {
+	shareAll = true // these pictures are small
+	defer func() { shareAll = false }()
 	sizes := [][2]int{{2600, 130}, {1100, 40}, {1024, 61}, {3000, 7}}
 	for name, full := range testutil.Images(1310, 97) {
 		// A source whose bounds start at x = 7.

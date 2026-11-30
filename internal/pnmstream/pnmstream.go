@@ -52,14 +52,16 @@ type header struct {
 
 // scanner reads the tokens of a header.
 type scanner struct {
-	r   *bufio.Reader
-	off int64
+	r    *bufio.Reader
+	off  int64
+	last byte // the last byte read
 }
 
 func (s *scanner) byte() (byte, error) {
 	c, err := s.r.ReadByte()
 	if err == nil {
 		s.off++
+		s.last = c
 	}
 	return c, err
 }
@@ -202,8 +204,15 @@ func readHeader(r io.ReaderAt, size int64) (*header, error) {
 	return h, nil
 }
 
-// finish sets where the pixels start, past the newline that ends ENDHDR.
+// finish sets where the pixels start, past the newline that ends ENDHDR
+// (or the two bytes of a Windows one: unlike the other formats' headers,
+// which end with one byte of white space, this one ends with its line).
 func (h *header) finish(s *scanner) error {
+	if s.last == '\r' {
+		if c, err := s.r.Peek(1); err == nil && c[0] == '\n' {
+			s.off++
+		}
+	}
 	h.data = s.off
 	return nil
 }

@@ -66,7 +66,7 @@ func (m *Image) build(env *pipeline.Env, sizeOnly bool) (pipeline.Source, io.Clo
 	if err != nil {
 		return nil, nil, "", pipeline.Meta{}, err
 	}
-	return m.buildFrom(env, env == nil, f, format, sizeOnly, false)
+	return m.buildFrom(env, env == nil, f, format, sizeOnly, "")
 }
 
 // openInput opens the input and recognises its format.
@@ -134,10 +134,10 @@ func (m *Image) decode(env *pipeline.Env, f *input, format string) (pipeline.Sou
 // when it fails. top is false for an overlay, whose env is the parent's; a
 // top-level image may be given its env too.
 //
-// keepYCbCr says that the pixels go straight to an encoder that takes the
-// YCbCr of a JPEG as it is (see output.go's takesYCbCr): the decoder then
-// hands it out unconverted.
-func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, sizeOnly, keepYCbCr bool) (pipeline.Source, io.Closer, string, pipeline.Meta, error) {
+// encoder, when set, is the format whose encoder the pixels go straight to:
+// if it takes the YCbCr of a JPEG as it is (see output.go's takesYCbCr),
+// the decoder hands it out unconverted.
+func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, sizeOnly bool, encoder string) (pipeline.Source, io.Closer, string, pipeline.Meta, error) {
 	var none pipeline.Meta
 	if env == nil {
 		env = m.newEnv()
@@ -279,9 +279,14 @@ func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, 
 			meta.ICC = nil
 		}
 	}
-	if format == "jpeg" && keepYCbCr && pre.k <= 1 {
-		if j, ok := src.(interface{ KeepYCbCr() }); ok {
-			j.KeepYCbCr()
+	if format == "jpeg" && encoder != "" && pre.k <= 1 && m.untouched(r) {
+		if j, ok := src.(interface {
+			KeepYCbCr()
+			Subsampling() (image.YCbCrSubsampleRatio, bool, bool)
+		}); ok {
+			if in, grey, ok := j.Subsampling(); ok && !grey && m.takesYCbCr(encoder, in) {
+				j.KeepYCbCr()
+			}
 		}
 	}
 	if top && m.ctx != nil {

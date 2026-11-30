@@ -53,6 +53,9 @@ type Options struct {
 	NearLossless int
 	Exact        bool
 	AlphaQuality int // vp8enc.Options.AlphaQuality for lossy frames
+	// Parallel encodes the ways a frame can be written at the same time,
+	// with helpers, for more memory (see atOnce).
+	Parallel bool
 }
 
 // maxSide is the largest canvas side: what a VP8 frame header holds (a
@@ -97,6 +100,7 @@ type encoder struct {
 	// many that was to begin with; every, when all are tried every time.
 	fav, left, stretch int
 	every              bool
+	lanes              []*pipeline.Env // see atOnce
 }
 
 // Encode writes the frames next hands out as an animated WebP: each a
@@ -244,7 +248,7 @@ func (e *encoder) add(src pipeline.Source, ms int) error {
 			for i := 3; i < len(row); i += 4 {
 				if a := row[i]; a != 0xff {
 					opaque = false
-					if a == 0 {
+					if a == 0 && !e.o.Exact {
 						// What a transparent pixel would be is of no
 						// account: all are the same.
 						row[i-3], row[i-2], row[i-1] = 0, 0, 0
@@ -366,25 +370,13 @@ func (e *encoder) add(src pipeline.Source, ms int) error {
 			probing = true
 		}
 	}
-	var best plan
-	var file *pipeline.Spill
-	var size int64
-	for _, p := range plans {
-		f, n, err := e.encode(p, opaque)
-		if err != nil {
-			if file != nil {
-				file.Close()
-			}
-			return err
-		}
-		if file == nil || n < size {
-			if file != nil {
-				file.Close()
-			}
-			best, file, size = p, f, n
-		} else {
-			f.Close()
-		}
+	smallest := e.inTurn
+	if e.o.Parallel && len(plans) > 1 && e.env.Helpers() > 0 {
+		smallest = e.atOnce
+	}
+	best, file, size, err := smallest(plans, opaque)
+	if err != nil {
+		return err
 	}
 	defer file.Close()
 	if probing {
@@ -414,14 +406,93 @@ func (e *encoder) add(src pipeline.Source, ms int) error {
 	return e.keep(best.rect, best.still)
 }
 
-// encode encodes the rectangle of p from the picture just read. It returns
+// inTurn encodes the frame each of the ways of plans, one after another,
+// and returns the one that comes out smallest (the first, if several do),
 // the file the encoder wrote and the size of the image chunks in it.
-func (e *encoder) encode(p plan, opaque bool) (*pipeline.Spill, int64, error) {
-	src := &rectSource{e: e, rect: p.rect, blend: p.blend, still: p.still, opaque: opaque && !p.blend,
+func (e *encoder) inTurn(plans []plan, opaque bool) (best plan, file *pipeline.Spill, size int64, err error) {
+	for _, p := range plans {
+		f, n, err := e.encode(e.env, p, opaque)
+		if err != nil {
+			if file != nil {
+				file.Close()
+			}
+			return plan{}, nil, 0, err
+		}
+		if file == nil || n < size {
+			if file != nil {
+				file.Close()
+			}
+			best, file, size = p, f, n
+		} else {
+			f.Close()
+		}
+	}
+	return best, file, size, nil
+}
+
+// atOnce is inTurn with the ways encoded at the same time, on the helpers
+// that are free. The encoders fit what they do to what is left of the
+// budget, so in one budget they would take it from each other: one would
+// fail for what another took, and what a lossless frame comes out as would
+// depend on which was faster. So every way but the first, which has the
+// run's, has a budget of its own, as large as the run's and with as much in
+// use at the start as the run has (nothing of the run's is allocated
+// again: that is for the encoder to find what it would find alone). The
+// run can so take the limit again for each of them. They share the helpers.
+func (e *encoder) atOnce(plans []plan, opaque bool) (best plan, file *pipeline.Spill, size int64, err error) {
+	for len(e.lanes) < len(plans)-1 {
+		env := *e.env
+		env.Budget = pipeline.NewBudget(env.Budget.Limit())
+		e.lanes = append(e.lanes, &env)
+	}
+	used := e.env.Budget.Used()
+	for _, env := range e.lanes[:len(plans)-1] {
+		if err := env.Budget.Reserve(used, "animation frame"); err != nil {
+			return plan{}, nil, 0, err
+		}
+		defer env.Budget.Release(used)
+	}
+	type result struct {
+		file *pipeline.Spill
+		size int64
+		err  error
+	}
+	results := make([]result, len(plans))
+	defer func() { // every file but the one returned, after a panic too
+		for _, r := range results {
+			if r.file != nil && r.file != file {
+				r.file.Close()
+			}
+		}
+	}()
+	e.env.Parallel(len(plans), func(i int) {
+		env, r := e.env, &results[i]
+		if i > 0 {
+			env = e.lanes[i-1]
+		}
+		r.file, r.size, r.err = e.encode(env, plans[i], opaque)
+	})
+	k := 0
+	for i, r := range results {
+		if r.err != nil {
+			return plan{}, nil, 0, r.err
+		}
+		if r.size < results[k].size {
+			k = i
+		}
+	}
+	return plans[k], results[k].file, results[k].size, nil
+}
+
+// encode encodes the rectangle of p from the picture just read, with the
+// budget of env. It returns the file the encoder wrote and the size of the
+// image chunks in it.
+func (e *encoder) encode(env *pipeline.Env, p plan, opaque bool) (*pipeline.Spill, int64, error) {
+	src := &rectSource{e: e, env: env, rect: p.rect, blend: p.blend, still: p.still, opaque: opaque && !p.blend,
 		rows: pipeline.StripRows(4*int64(p.rect.Dx()), p.rect.Dy())}
 	defer src.Close()
 	// A frame is seldom large: its file starts small, not as a megabyte.
-	file := pipeline.NewSpill(e.env)
+	file := pipeline.NewSpill(env)
 	file.Expect(int64(p.rect.Dx()) * int64(p.rect.Dy()) / 4)
 	var err error
 	if p.lossless {
@@ -572,6 +643,7 @@ func (e *encoder) writeStill(w io.Writer) error {
 // that are, or the blocks of still.
 type rectSource struct {
 	e        *encoder
+	env      *pipeline.Env
 	rect     image.Rectangle
 	blend    bool
 	still    *blocks
@@ -585,11 +657,11 @@ type rectSource struct {
 
 func (s *rectSource) Bounds() image.Rectangle { return image.Rect(0, 0, s.rect.Dx(), s.rect.Dy()) }
 func (s *rectSource) ColorModel() color.Model { return color.NRGBAModel }
-func (s *rectSource) Env() *pipeline.Env      { return s.e.env }
+func (s *rectSource) Env() *pipeline.Env      { return s.env }
 func (s *rectSource) Opaque() bool            { return s.opaque }
 
 func (s *rectSource) Close() error {
-	s.e.env.Budget.Release(s.reserved)
+	s.env.Budget.Release(s.reserved)
 	s.reserved, s.band, s.before = 0, nil, nil
 	return nil
 }
@@ -606,7 +678,7 @@ func (s *rectSource) Next() (image.Image, error) {
 		if pixels {
 			need += int64(stride)
 		}
-		if err := s.e.env.Budget.Reserve(need, "animation strip"); err != nil {
+		if err := s.env.Budget.Reserve(need, "animation strip"); err != nil {
 			return nil, err
 		}
 		s.reserved = need

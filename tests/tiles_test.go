@@ -233,6 +233,12 @@ func TestTileLayouts(t *testing.T) {
 			t.Errorf("%+v accepted", o)
 		}
 	}
+	// The addresses of IIIF allow for no overlap.
+	for _, l := range []TileLayout{TileIIIF, TileIIIF3} {
+		if err := FromBytes(src).ToTiles(filepath.Join(dir, "bad"), TileOptions{Size: 64, Overlap: 1, Layout: l}); err == nil {
+			t.Errorf("layout %d with an overlap: no error", l)
+		}
+	}
 	if err := FromBytes(src).ToTiles(filepath.Join(dir, "ok"), TileOptions{Size: 64, Overlap: 64}); err != nil {
 		t.Errorf("Deep Zoom overlap of the size: %v", err)
 	}

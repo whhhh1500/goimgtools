@@ -187,7 +187,8 @@ func (m *Image) atMostOne(method string, n int) {
 	}
 }
 
-// MemoryLimit sets the working-memory limit in bytes (default 64MB).
+// MemoryLimit sets the working-memory limit in bytes (default 64MB). Only
+// WebPOptions.Parallel, when asked for, takes more.
 func (m *Image) MemoryLimit(bytes int64) *Image { m.limit = bytes; return m }
 
 // DefaultInputPixels is the largest input accepted unless LimitInputPixels
@@ -228,7 +229,9 @@ func (m *Image) pixelLimit() int64 {
 // while the other does the rest; with 3 the encoder gets a core of its own
 // as well; from 4 on, the cores beyond those three are shared by the
 // steps that can split their work: Resize, Blur, Sharpen, Modulate,
-// Rotate, JPEG encoding and PNG compression. However the work is split,
+// Rotate, JPEG encoding and PNG compression. The frames of an animated
+// WebP (Animated) are decoded and encoded on one core, so there every core
+// beyond the first is shared that way. However the work is split,
 // no more than n of the run's goroutines work at a time. Each extra thread costs a few strips of memory (under 1MB each),
 // counted in the memory limit. The output does not depend on it.
 func (m *Image) Threads(n int) *Image { m.threads = n; return m }
@@ -254,7 +257,7 @@ func (m *Image) threadCount() int {
 
 // helperCount is how many cores of the run go to the operations that
 // split their work: those beyond the run's own, the decoder's and the
-// encoder's.
+// encoder's. (An animated WebP has no such goroutines: see write.)
 func (m *Image) helperCount() int { return max(0, m.threadCount()-3) }
 
 // TempDir sets where temporary files go when an image has to spill to disk

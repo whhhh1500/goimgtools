@@ -225,6 +225,8 @@ func (m *Image) tiles(zw *zip.Writer, base string, o TileOptions) error {
 		return fmt.Errorf("goimgtools: unknown TileLayout %d", o.Layout)
 	case o.Overlap < 0 || o.Overlap > maxOverlap:
 		return fmt.Errorf("goimgtools: tile overlap %d: it is 0 to %d for tiles of %d", o.Overlap, maxOverlap, o.Size)
+	case o.Overlap != 0 && (o.Layout == TileIIIF || o.Layout == TileIIIF3):
+		return fmt.Errorf("goimgtools: tile overlap %d: the tiles of IIIF have none", o.Overlap)
 	case o.Depth < TileDepthDefault || o.Depth > TileDepthOne:
 		return fmt.Errorf("goimgtools: unknown TileDepth %d", o.Depth)
 	case o.SkipBlanks > 255:

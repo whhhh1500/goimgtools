@@ -22,6 +22,9 @@ type AnimOptions struct {
 	LoopCount int
 	// Level is the compression level, as Options.Level.
 	Level int
+	// Exif, Xmp and Density are Options' of a still image.
+	Exif, Xmp []byte
+	Density   float64
 }
 
 // An animated PNG is written in two passes. The first reads the frames,
@@ -53,6 +56,10 @@ type apngEncoder struct {
 	colors    map[uint32]int // up to 256 colours and how often each is used; nil past that
 	rows      []byte
 	reserved  int64
+	// What encoding a rectangle leaves for the next (see zKept): what
+	// compressing it took, and the buffers of its strips (apngRect).
+	kept              zKept
+	band, idx, before []byte
 }
 
 // apngFrameBytes is what a frame's entry in the list is counted as.
@@ -83,6 +90,7 @@ func EncodeAnimation(w io.Writer, env *pipeline.Env, o AnimOptions, next func() 
 		return FormatError(fmt.Sprintf("invalid image size: %dx%d", b.Dx(), b.Dy()))
 	}
 	e := &apngEncoder{env: env, o: o, w: b.Dx(), h: b.Dy(), opaque: true, colors: map[uint32]int{}}
+	e.kept.blk = int(min(zBlockBytes, (4*int64(e.w)+1)*int64(e.h)))
 	defer e.close()
 	size := int64(e.w) * int64(e.h) * 4
 	if e.prev, err = pipeline.NewScratch(env, size); err != nil {
@@ -120,6 +128,7 @@ func (e *apngEncoder) close() {
 	}
 	e.env.Budget.Release(e.reserved + int64(len(e.frames))*apngFrameBytes)
 	e.prev, e.cur, e.store, e.frames, e.rows, e.reserved = nil, nil, nil, nil, nil, 0
+	e.kept, e.band, e.idx, e.before = zKept{}, nil, nil, nil
 }
 
 // rowBuf returns a buffer of n bytes, counted in the budget.
@@ -327,6 +336,15 @@ func (e *apngEncoder) write(w io.Writer) error {
 		binary.BigEndian.PutUint32(actl[0:], uint32(len(e.frames)))
 		binary.BigEndian.PutUint32(actl[4:], uint32(e.o.LoopCount))
 		cw.chunk("acTL", actl[:])
+	}
+	if len(e.o.Exif) > 0 {
+		cw.chunk("eXIf", e.o.Exif)
+	}
+	if len(e.o.Xmp) > 0 {
+		cw.chunk("iTXt", xmpText(e.o.Xmp))
+	}
+	if e.o.Density > 0 {
+		cw.chunk("pHYs", physOf(e.o.Density))
 	}
 	if mode.pal != nil {
 		var plte []byte
@@ -592,6 +610,7 @@ func (e *apngEncoder) choose(i int, mode apngMode, pend apngChoice) (apngChoice,
 	}
 	if trial != level {
 		best.data.Close()
+		e.kept.drop() // its compressor is larger
 		var keep func(y int, buf []byte) error
 		if best.over {
 			d := best.dispose
@@ -668,14 +687,17 @@ func (e *apngEncoder) encodeRect(i int, mode apngMode, rect image.Rectangle, kee
 	src := &apngRect{e: e, i: i, rect: rect, keep: keep, mode: mode,
 		rows: pipeline.StripRows(4*int64(rect.Dx()), rect.Dy())}
 	defer src.Close()
+	// A frame is seldom large: its files start small, not as a megabyte.
 	file := pipeline.NewSpill(e.env)
 	defer file.Close()
-	if err := Encode(file, src, &Options{Level: level, alpha: mode.pal == nil && mode.alpha, keepPalette: true}); err != nil {
+	file.Expect(int64(rect.Dx()) * int64(rect.Dy()) / 4)
+	if err := Encode(file, src, &Options{Level: level, alpha: mode.pal == nil && mode.alpha, keepPalette: true, kept: &e.kept}); err != nil {
 		return nil, err
 	}
 	// The encoder wrote a whole file: what its IDAT chunks hold is the
 	// frame's data.
 	out := pipeline.NewSpill(e.env)
+	out.Expect(file.Size())
 	var hdr [8]byte
 	for pos := int64(len(pngHeader)); pos+12 <= file.Size(); {
 		if _, err := file.ReadAt(hdr[:], pos); err != nil {
@@ -751,12 +773,19 @@ func (s *apngRect) Next() (image.Image, error) {
 			return nil, err
 		}
 		s.reserved = need
-		s.band = make([]byte, stride*s.rows)
+		// (All of them are written before they are read.)
+		sized := func(buf *[]byte, n int) []byte {
+			if cap(*buf) < n {
+				*buf = make([]byte, n)
+			}
+			return (*buf)[:n]
+		}
+		s.band = sized(&s.e.band, stride*s.rows)
 		if s.keep != nil {
-			s.before = make([]byte, 4*s.e.w)
+			s.before = sized(&s.e.before, 4*s.e.w)
 		}
 		if s.mode.pal != nil {
-			s.idx = make([]byte, w*s.rows)
+			s.idx = sized(&s.e.idx, w*s.rows)
 		}
 	}
 	n := min(s.rows, h-s.y)

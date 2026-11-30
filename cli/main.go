@@ -120,7 +120,7 @@ type options struct {
 	gifFixed                                       *bool
 	gifLossy, gifEffort                            *int
 	webpEffort                                     *int
-	webpNear, webpExact, webpMixed                 *bool
+	webpNear, webpExact, webpMixed, webpParallel   *bool
 	webpAlphaQ                                     *int
 	lossless, jpegOpt, jpegProg, noDither          *bool
 	jpegTrellis, jpegDering                        *bool
@@ -227,6 +227,7 @@ func register(fs *flag.FlagSet) *options {
 		webpExact:       fs.Bool("webp-exact", false, "WebP: keep the colour of fully transparent pixels (by default it is dropped, as libwebp does)"),
 		webpAlphaQ:      fs.Int("webp-alpha-quality", 0, "WebP (lossy): quality 1-99 of the transparency, reduced to fewer levels (2-16 up to 70); default 100, exact"),
 		webpMixed:       fs.Bool("webp-mixed", false, "WebP animation (lossy, with -animated): each frame also without loss, the smaller kept; several times slower"),
+		webpParallel:    fs.Bool("webp-parallel", false, "WebP animation (lossy, with -animated and -threads 2 or more): encode the ways each frame can be written at the same time; faster, but each may use as much memory as -mem again"),
 		webpEffort:      fs.Int("webp-effort", 0, "WebP: effort 1 (fastest) to 9 (smallest file); default 5 (for lossy, all there is but for transparency)"),
 		gifColors:       fs.Int("gif-colors", 0, "largest number of colours in a GIF, 1-256 (default 256)"),
 		gifFixed:        fs.Bool("gif-fixed-palette", false, "GIF: use the standard fixed palette instead of colours chosen for the image (faster, a much worse picture)"),
@@ -240,13 +241,13 @@ func register(fs *flag.FlagSet) *options {
 		loop:            fs.Int("loop", -1, "with -animated: how often the animation plays, 0 for ever (default: as the input)"),
 		frameDelay:      fs.String("frame-delay", "", "with -animated: how long each frame shows, in milliseconds: one value for every frame, or a list such as 100,50 (the last for the rest)"),
 		keepExif:        fs.Bool("keep-exif", false, "copy the EXIF block (camera, date, GPS) to the output"),
-		exifCopyright:   fs.String("exif-copyright", "", "write this 	ext as the EXIF copyright (into the kept block with -keep-exif, else a block of its own)"),
-		exifArtist:      fs.String("exif-artist", "", "write this 	ext as the EXIF artist (who made the image)"),
-		exifDescription: fs.String("exif-description", "", "write this 	ext as the EXIF image description (a title or caption)"),
+		exifCopyright:   fs.String("exif-copyright", "", "write this `text` as the EXIF copyright (into the kept block with -keep-exif, else a block of its own)"),
+		exifArtist:      fs.String("exif-artist", "", "write this `text` as the EXIF artist (who made the image)"),
+		exifDescription: fs.String("exif-description", "", "write this `text` as the EXIF image description (a title or caption)"),
 		keepXmp:         fs.Bool("keep-xmp", false, "copy the XMP packet (keywords, rating, rights) to the output (JPEG, PNG, WebP, TIFF)"),
 		keepIptc:        fs.Bool("keep-iptc", false, "copy the IPTC record (caption, keywords, byline, copyright) to the output (JPEG, TIFF)"),
 		stripICC:        fs.Bool("strip-icc", false, "drop the ICC colour profile instead of copying it"),
-		density:         fs.Float64("density", 0, "record a resolution of `DPI` pixels per inch in the output (JPEG, PNG, TIFF, BMP); by default the input's is kept"),
+		density:         fs.Float64("density", -1, "record a resolution of `DPI` pixels per inch in the output (JPEG, PNG, TIFF, BMP), 0 for none; by default (-1) the input's is kept"),
 		toSRGB:          fs.Bool("srgb", false, "convert the colours to sRGB from the image's ICC profile (Display P3, Adobe RGB...) and leave the profile out; GIF and BMP output always are"),
 		mem:             fs.Int("mem", 64, "working memory limit in `MB` for one image; beyond it data goes to temporary files"),
 		threads:         fs.Int("threads", 1, "CPU cores to use for one image, at most the number of CPUs: 2 decodes on a core of its own, 3 encodes on another, more go to resizing, -blur, -sharpen, -modulate, -rotate and JPEG and PNG encoding"),
@@ -535,7 +536,7 @@ func (o *options) image(in, out string) (*goimgtools.Image, error) {
 	if *o.stripICC {
 		im.StripICC()
 	}
-	if *o.density != 0 {
+	if *o.density != -1 {
 		im.Density(*o.density)
 	}
 	if *o.toSRGB {
@@ -859,7 +860,7 @@ func (o *options) image(in, out string) (*goimgtools.Image, error) {
 	case "png":
 		im.PNG(goimgtools.PNGOptions{CompressionLevel: *o.pngLevel, Colors: *o.pngColors, NoDither: *o.noDither})
 	case "webp":
-		im.WebP(goimgtools.WebPOptions{Quality: *o.quality, Lossless: *o.lossless, Effort: *o.webpEffort, NearLossless: *o.webpNear, Exact: *o.webpExact, AlphaQuality: *o.webpAlphaQ, Mixed: *o.webpMixed})
+		im.WebP(goimgtools.WebPOptions{Quality: *o.quality, Lossless: *o.lossless, Effort: *o.webpEffort, NearLossless: *o.webpNear, Exact: *o.webpExact, AlphaQuality: *o.webpAlphaQ, Mixed: *o.webpMixed, Parallel: *o.webpParallel})
 	case "gif":
 		im.GIF(goimgtools.GIFOptions{Colors: *o.gifColors, NoDither: *o.noDither, FixedPalette: *o.gifFixed, Lossy: *o.gifLossy, Effort: *o.gifEffort})
 	case "bmp":

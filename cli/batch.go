@@ -17,10 +17,9 @@ import (
 
 const batchUsage = `usage: goimgtools batch [options] input-dir output-dir
 
-Processes every image in input-dir (by file extension: .jpg .jpeg .png
-.webp .gif .bmp .tif .tiff) with the options of the single-file mode and
-writes each one to the
-same name under output-dir. With -format the extension becomes that
+Processes every image in input-dir (by file extension, of every format
+"goimgtools formats" lists as read) with the options of the single-file
+mode and writes each one to the same name under output-dir. With -format the extension becomes that
 format's; without it every file keeps its own format. A file that fails is
 reported and the others go on.
 

@@ -13,11 +13,10 @@ import (
 // (undoing the sRGB curve) as the rows are read, and encoded again as the
 // rows of the result are made, so that what the kernel averages is light.
 func ScaleLinear(src pipeline.Source, dw, dh int, q *draw.Kernel, ew, eh float64) (pipeline.Source, error) {
-	s, err := ScaleExtent(src, dw, dh, q, ew, eh)
+	sc, err := newScaler(src, dw, dh, q, ew, eh, true)
 	if err != nil {
 		return nil, err
 	}
-	sc := s.(*scaler)
 	sc.lin = linTables()
 	if sc.deep {
 		// Its table encodes to 8 bits.
@@ -29,7 +28,7 @@ func ScaleLinear(src pipeline.Source, dw, dh int, q *draw.Kernel, ew, eh float64
 			sc.band = image.NewRGBA(image.Rect(0, 0, dw, sc.n))
 		}
 	}
-	return s, nil
+	return sc, nil
 }
 
 // linTable converts between sRGB levels and linear light.

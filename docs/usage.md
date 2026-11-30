@@ -153,14 +153,14 @@ When no output format is specified and no extension is available, the output for
 
 | Method | Description |
 |---|---|
-| `KeepExif()` | Copies the input's EXIF data (camera, time, GPS) to the output. Discarded by default |
+| `KeepExif()` | Copies the input's EXIF data (camera, time, GPS) to the output, an animated WebP or APNG included. Discarded by default |
 | `SetExif(ExifFields{...})` | Writes text fields into the output's EXIF block (`Copyright`, `Artist`, `ImageDescription`, `Software`, `DateTime`), as sharp's `withExif` / `withExifMerge`: into the input's block with `KeepExif()`, everything else in it left where it is, else into a block of their own. JPEG, PNG, WebP and TIFF |
 | `KeepXmp()` | Copies the input's XMP packet (Adobe's metadata: keywords, rating, rights, edit history) to JPEG, PNG, WebP and TIFF output, as sharp's `keepXmp`. Discarded by default |
 | `KeepIptc()` | Copies the input's IPTC record (the press's metadata: caption, keywords, byline, copyright notice) to JPEG and TIFF output; read from JPEG, TIFF and Photoshop files. Discarded by default |
-| `StripICC()` | Discards the ICC colour profile. Preserved by default, since wide-gamut photographs would otherwise show a colour shift |
+| `StripICC()` | Discards the ICC colour profile. Preserved by default, since wide-gamut photographs would otherwise show a colour shift; an animation kept by `Animated()` is converted to sRGB instead, unless this is called |
 | `Density(dpi)` | Records a resolution of `dpi` pixels per inch (1–65535) in the output: in the JFIF segment of a JPEG, the pHYs chunk of a PNG, the resolution tags of a TIFF, the header of a BMP, and the resolution fields of a kept EXIF block (WebP and GIF have no place of their own for it). By default the input's resolution is kept, also when the image is resized, as libvips and sharp keep it; `Density(0)` records none |
 | `ToSRGB()` | Converts colours to sRGB using the input's colour profile (primaries and tone curves, or lookup tables); the output carries no profile. Colours are then correct even in programs that ignore profiles, and the file is slightly smaller. Applied automatically when converting to GIF or BMP, which cannot carry a profile. A CMYK image (JPEG, TIFF) is always turned into sRGB through its profile when it is decoded, as sharp does; one without a profile through libvips's CMYK profile, as sharp |
-| `MemoryLimit(bytes)` | Working memory limit; 64MB by default. PNG output at the default level takes about 2MB of it for its compressor (less for small images), levels 8 and 9 3MB and 5.6MB, level 10 about 50MB for each thread compressing (with the default limit it compresses on one thread), level 6 and below little |
+| `MemoryLimit(bytes)` | Working memory limit; 64MB by default (only `WebPOptions.Parallel`, when asked for, takes more). PNG output at the default level takes about 2MB of it for its compressor (less for small images), levels 8 and 9 3MB and 5.6MB, level 10 about 50MB for each thread compressing (with the default limit it compresses on one thread), level 6 and below little |
 | `Threads(n)` | Maximum number of cores used by a single run; default 1, up to the number of CPU cores (see [CPU and threads](performance.md#cpu-and-threads)) |
 | `SetDefaultThreads(n)` | Program-wide default thread count (used by runs that do not call `Threads`), so that it need not be specified at every call site |
 | `TempDir(dir)` | Directory for temporary files; the system temporary directory by default |
@@ -203,7 +203,7 @@ Classification rule: an error reported by a decoder is classified as `ErrFormat`
 
 **Permissions of the written file.** `ToFile` first writes to a hidden file in the same directory and renames it once all steps have succeeded, so no partially written result is left behind. This file is created with the permissions of an ordinary new file (typically `0644` on Linux, determined by the process umask); when it replaces an existing file, it retains that file's permissions. It is not created with the owner-only `0600` permissions used for temporary files, since a web server running as another user would otherwise be unable to read the processed image.
 
-**Concurrency and total memory.** Each run has its own memory budget, independent of other runs; the library itself does not limit the number of concurrent runs. Processing N images concurrently uses approximately N times the memory and CPU of a single image (typically 6–15MB per image, at most `MemoryLimit`). To bound the total, limit concurrency with a semaphore:
+**Concurrency and total memory.** Each run has its own memory budget, independent of other runs; the library itself does not limit the number of concurrent runs. Processing N images concurrently uses approximately N times the memory and CPU of a single image (typically 6–15MB per image, at most `MemoryLimit`, more with `WebPOptions.Parallel`). To bound the total, limit concurrency with a semaphore:
 
 ```go
 var slots = make(chan struct{}, 4) // at most 4 images concurrently

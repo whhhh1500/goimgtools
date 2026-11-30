@@ -2,11 +2,13 @@ package tests
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/gif"
 	"math"
+	"path/filepath"
 	"testing"
 
 	. "github.com/whhhh1500/goimgtools"
@@ -365,6 +367,84 @@ func TestAnimatedWebPMixed(t *testing.T) {
 	for i := range shown {
 		if p := framePSNR(rgbaOf(shown[i]), want[i]); p < 25 {
 			t.Errorf("dithered frame %d: PSNR %.1f", i, p)
+		}
+	}
+}
+
+// TestAnimatedWebPParallel: with Parallel the ways of writing a frame are
+// encoded at the same time, each with memory of its own: the file is the
+// one written without, under a low memory limit too, where in one budget
+// an encoder would fail for what another took; and nothing is left
+// behind, after a failure either.
+func TestAnimatedWebPParallel(t *testing.T) {
+	for _, in := range []struct {
+		name string
+		data []byte
+	}{
+		{"dithered", encodeAll(t, ditheredAnimation(400, 300, 2))},
+		{"transparent", encodeAll(t, movingAnimation(400, 300, 2, true))},
+	} {
+		for _, c := range []struct {
+			o     WebPOptions
+			limit int64
+		}{
+			{WebPOptions{Quality: 75}, 4 << 20},
+			{WebPOptions{Quality: 75, Effort: 7}, 4 << 20},
+			{WebPOptions{Quality: 75, Mixed: true}, 6 << 20},
+			{WebPOptions{Quality: 75, Mixed: true}, 0},
+		} {
+			run := func(o WebPOptions, threads int) ([]byte, error) {
+				dir := t.TempDir()
+				b, err := FromBytes(in.data).MemoryLimit(c.limit).TempDir(dir).Threads(threads).Animated().WebP(o).ToBytes()
+				if left, _ := filepath.Glob(filepath.Join(dir, "*")); len(left) != 0 {
+					t.Errorf("%s %+v, %d threads: temp files left: %v", in.name, c, threads, left)
+				}
+				return b, err
+			}
+			want, err := run(c.o, 1)
+			if err != nil {
+				t.Fatalf("%s %+v: %v", in.name, c, err)
+			}
+			c.o.Parallel = true
+			for _, threads := range []int{2, 8} {
+				if got, err := run(c.o, threads); err != nil || !bytes.Equal(got, want) {
+					t.Errorf("%s %+v, %d threads: %d bytes rather than %d (%v)", in.name, c, threads, len(got), len(want), err)
+				}
+			}
+		}
+		dir := t.TempDir()
+		_, err := FromBytes(in.data).MemoryLimit(1 << 20).TempDir(dir).Threads(4).Animated().WebP(WebPOptions{Mixed: true, Parallel: true}).ToBytes()
+		if !errors.Is(err, ErrMemoryLimit) {
+			t.Errorf("%s, limit of 1MB: %v", in.name, err)
+		}
+		if left, _ := filepath.Glob(filepath.Join(dir, "*")); len(left) != 0 {
+			t.Errorf("%s, limit of 1MB: temp files left: %v", in.name, left)
+		}
+	}
+}
+
+// TestAnimationThreads: an animation is the same file however many threads
+// it is written with (for WebP every one beyond the first helps).
+func TestAnimationThreads(t *testing.T) {
+	in := encodeAll(t, ditheredAnimation(240, 160, 3))
+	for name, set := range map[string]func(m *Image) *Image{
+		"webp":          func(m *Image) *Image { return m.WebP(WebPOptions{Quality: 75}) },
+		"webp lossless": func(m *Image) *Image { return m.WebP(WebPOptions{Lossless: true}) },
+		"png":           func(m *Image) *Image { return m.PNG() },
+		"gif":           func(m *Image) *Image { return m.GIF() },
+		"gif resized":   func(m *Image) *Image { return m.Resize(1100, 0).Blur(1).GIF(GIFOptions{Effort: 1}) },
+	} {
+		var want []byte
+		for threads := 1; threads <= 4; threads++ {
+			got, err := set(FromBytes(in).Threads(threads).Animated()).ToBytes()
+			if err != nil {
+				t.Fatalf("%s, %d threads: %v", name, threads, err)
+			}
+			if threads == 1 {
+				want = got
+			} else if !bytes.Equal(got, want) {
+				t.Errorf("%s: another file with %d threads", name, threads)
+			}
 		}
 	}
 }

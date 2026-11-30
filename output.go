@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"image"
 	"image/color"
 	"io"
 	"math"
@@ -98,6 +99,7 @@ func (m *Image) StripICC() *Image { m.stripICC = true; return m }
 // have, the width in pixels divided by dpi inches. JPEG (JFIF), PNG (pHYs),
 // TIFF and BMP record it; WebP and GIF have no place for it. When the EXIF
 // block is kept (KeepExif), its resolution fields are set to it too.
+// An APNG records it as a PNG does.
 // Without Density, the resolution of the input is kept (as libvips and
 // sharp do), also when the image is resized. Density(0) records none
 // (TIFF, which must, records 72; a kept EXIF block is left as it is).
@@ -211,24 +213,44 @@ func (m *Image) manageColour(src pipeline.Source, icc []byte, format string) (pi
 	if def := formatNamed(format); !m.toSRGB && (def == nil || !def.noProfile) {
 		return src, icc
 	}
+	if c := newSRGBFrom(icc); c != nil {
+		if out, ok := c.convert(src); ok {
+			return out, nil
+		}
+	}
+	return src, icc
+}
+
+// srgbFrom converts images with one colour profile to sRGB: the frames of
+// an animation share one, as it takes tables to make.
+type srgbFrom struct {
+	channels int
+	t        *iccprof.Transform
+}
+
+// newSRGBFrom returns the conversion from the profile icc, nil when this
+// package cannot convert from it.
+func newSRGBFrom(icc []byte) *srgbFrom {
 	p, err := iccprof.Parse(icc)
-	if err != nil {
-		return src, icc // not one this package can convert from
+	if err != nil || p.Channels() != 1 && p.Channels() != 3 {
+		return nil
 	}
-	switch {
-	case p.Channels() == 1 && src.ColorModel() == color.GrayModel:
-		// A grey image stays grey.
-		if t := p.ToSRGB(); !t.Identity() {
-			src = ops.GrayToSRGB(src, t)
-		}
-	case p.Channels() == 3:
-		if t := p.ToSRGB(); !t.Identity() {
-			src = ops.ToSRGB(src, t)
-		}
+	return &srgbFrom{p.Channels(), p.ToSRGB()}
+}
+
+// convert returns src in sRGB. It reports false, with src as it is, for
+// pixels the profile cannot describe.
+func (c *srgbFrom) convert(src pipeline.Source) (pipeline.Source, bool) {
+	switch model := src.ColorModel(); {
+	case c.channels == 1 && model == color.Gray16Model:
+		return src, false
+	case c.t.Identity():
+	case c.channels == 1 && model == color.GrayModel:
+		src = ops.GrayToSRGB(src, c.t) // a grey image stays grey
 	default:
-		return src, icc
+		src = ops.ToSRGB(src, c.t)
 	}
-	return src, nil
+	return src, true
 }
 
 // BMP selects BMP output. The file is written bottom row first, so the rows
@@ -388,7 +410,7 @@ type WebPOptions struct {
 	// how much, 100 nothing (a lossless file), 80 to 99 a channel at most
 	// 1 level, 60 to 79 2, 40 to 59 4, 20 to 39 8 and below 16; 0 means
 	// the default, 75. Alpha 0 and 255 stay as they are. It needs no
-	// Lossless. On photographs 60 makes the file 37% smaller than lossless
+	// Lossless, and with both it is near-lossless. On photographs 60 makes the file 37% smaller than lossless
 	// (6 Kodak photographs), and 2.9% smaller than cwebp -near_lossless 60
 	// (7.3% on 23 photographs, screenshots and drawings), in about twice the
 	// time of lossless, as libwebp takes; screenshots and drawings, which
@@ -425,6 +447,18 @@ type WebPOptions struct {
 	// NearLossless. Under a memory limit the lossless encoder may code a
 	// frame larger, so which frames are lossless can depend on the limit.
 	Mixed bool
+	// Parallel encodes the ways a frame of a lossy animation (Animated) can
+	// be written at the same time, on the cores Threads allows, rather than
+	// one after another: less time for more memory, which is why it has to
+	// be asked for. Each way but the first gets working memory of its own,
+	// as much as MemoryLimit, so that none runs short for another: a run
+	// can take up to three times the limit (four with Mixed), though with
+	// the default one it takes far less. It helps most where every way is
+	// tried for every frame (Effort 7 and above); with Mixed most of the
+	// time is the lossless encoder's, which is one of the ways. On one
+	// thread, for a still image and for a lossless animation it does
+	// nothing.
+	Parallel bool
 }
 
 // WebP selects WebP output: lossy by default, like a JPEG that can also
@@ -869,6 +903,13 @@ func (m *Image) write(w io.Writer, ext string) (err error) {
 		}
 		if keeps && m.maxBytes == 0 {
 			defer f.Close()
+			if format == "webp" {
+				// The frames are decoded and encoded on one goroutine: no
+				// core is kept for another stage. (Helpers make neither an
+				// APNG nor a GIF faster with two or three threads, and an
+				// APNG now and then takes twice the memory with them.)
+				env.SetHelpers(m.threadCount() - 1)
+			}
 			return m.writeAnimated(w, f, env, inFormat, format)
 		}
 		var err error
@@ -907,7 +948,7 @@ func (m *Image) write(w io.Writer, ext string) (err error) {
 		f.Close()
 		return fmt.Errorf("goimgtools: ToProfile: %s output cannot carry a colour profile", format)
 	}
-	src, closer, inFormat, meta, err := m.buildFrom(env, true, f, inFormat, false, m.takesYCbCr(format))
+	src, closer, inFormat, meta, err := m.buildFrom(env, true, f, inFormat, false, format)
 	if err != nil {
 		return err
 	}
@@ -1026,27 +1067,43 @@ func (m *Image) encodeWith(w io.Writer, src pipeline.Source, format string, opti
 	return def.encode(w, src, o)
 }
 
-// optionsFor returns the output options that belong to format: the ones
-// given together with it, and none when the format was decided by the file
-// name or the input.
-// takesYCbCr reports whether a JPEG's pixels go to the encoder of format
-// untouched, an encoder that takes YCbCr as it is (JPEG, lossy WebP): no
-// operation, no conversion of colour. The chroma then goes from the file
-// into the new one without being brought to full size and back.
-func (m *Image) takesYCbCr(format string) bool {
-	if len(m.chain) != 0 || m.toSRGB {
+// takesYCbCr reports whether the encoder of format is to be given the
+// pixels of a JPEG whose chroma is sampled as in as they are, YCbCr, if the
+// operations leave the image as it is (untouched): the chroma then goes
+// from the file into the new one without being brought to full size and
+// back. That is so for a JPEG and a lossy WebP, with no conversion of
+// colour on the way, and for a JPEG only when it keeps the chroma no finer
+// than the file does: to make it finer the encoder repeats the samples,
+// where the decoder interpolates them (4:2:0 to 4:4:4 at quality 95: 3.7dB
+// better on a Kodak photograph). A WebP is always 4:2:0, and from finer
+// chroma its sharp conversion does better than the averages the encoder
+// makes of it; it is still given those when there is no operation, as it
+// always was.
+func (m *Image) takesYCbCr(format string, in image.YCbCrSubsampleRatio) bool {
+	if m.toSRGB || len(m.toProfile) > 0 {
 		return false
 	}
 	switch format {
 	case "jpeg":
-		return true
+		o, _ := m.optionsFor("jpeg").(JPEGOptions)
+		switch o.ChromaSubsampling {
+		case Chroma444:
+			return in == image.YCbCrSubsampleRatio444
+		case Chroma422:
+			return in == image.YCbCrSubsampleRatio444 || in == image.YCbCrSubsampleRatio422
+		}
+		// (4:1:1 and 4:1:0 have a quarter of the width.)
+		return in != image.YCbCrSubsampleRatio411 && in != image.YCbCrSubsampleRatio410
 	case "webp":
 		o, _ := m.optionsFor("webp").(WebPOptions)
-		return !o.Lossless
+		return !o.Lossless && !o.NearLossless && (len(m.chain) == 0 || in == image.YCbCrSubsampleRatio420)
 	}
 	return false
 }
 
+// optionsFor returns the output options that belong to format: the ones
+// given together with it, and none when the format was decided by the file
+// name or the input.
 func (m *Image) optionsFor(format string) any {
 	if m.format == format {
 		return m.options

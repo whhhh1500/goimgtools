@@ -399,6 +399,15 @@ func Scale(src pipeline.Source, dw, dh int, q *draw.Kernel) (pipeline.Source, er
 // the size of src) instead of all of them. It is used after Shrink, where
 // ew × eh is the original size divided by the shrink factor.
 func ScaleExtent(src pipeline.Source, dw, dh int, q *draw.Kernel, ew, eh float64) (pipeline.Source, error) {
+	s, err := newScaler(src, dw, dh, q, ew, eh, false)
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// newScaler is ScaleExtent; linear tells that ScaleLinear is to set lin.
+func newScaler(src pipeline.Source, dw, dh int, q *draw.Kernel, ew, eh float64, linear bool) (*scaler, error) {
 	sb := src.Bounds()
 	if !(ew > 0 && ew <= float64(sb.Dx()) && eh > 0 && eh <= float64(sb.Dy())) {
 		return nil, errors.New("goimgtools: resize extent outside the image")
@@ -490,7 +499,7 @@ func ScaleExtent(src pipeline.Source, dw, dh int, q *draw.Kernel, ew, eh float64
 			s.band = image.NewRGBA(image.Rect(0, 0, dw, s.n))
 		}
 	}
-	if err := s.share(fpp); err != nil {
+	if err := s.share(fpp, linear); err != nil {
 		s.env.Budget.Release(s.reserved)
 		return nil, err
 	}
@@ -498,12 +507,35 @@ func ScaleExtent(src pipeline.Source, dw, dh int, q *draw.Kernel, ew, eh float64
 	return s, nil
 }
 
+// shareAll shares the rows however little work there is, for tests.
+var shareAll bool
+
+// worthSharing reports whether there is enough work in a source row to
+// share it out. Every row is handed to the helpers anew, which takes some
+// microseconds, so sharing rows of little work takes longer than not (at
+// 2400 to 1200 columns a quarter longer for colour with transparency, two
+// thirds for grey). Work is counted in the levels read and the products of
+// the two passes, and took 0.6ns each for opaque colour of 8 bits with
+// SIMD, 0.4ns for grey of 8 bits and 0.9 to 1.9ns for the others; about
+// 28 microseconds of it was the least that sharing paid for.
+func (s *scaler) worthSharing(linear bool) bool {
+	work := int64(s.sb.Dx()) + int64(len(s.hz.contribs)) + int64(s.dw)*int64(len(s.vt.contribs))/int64(s.sb.Dy())
+	least := int64(28000)
+	switch {
+	case s.gray && !s.deep:
+		least = 80000
+	case !s.gray && !s.deep && !linear && useSIMD && pipeline.IsOpaque(s.src):
+		least = 46000
+	}
+	return work >= least || shareAll
+}
+
 // share sets the parts up when the pipeline has helpers and the rows are
-// wide enough to be worth sharing: parts of at least 512 destination
-// columns, each with a row of the source columns its columns take.
-func (s *scaler) share(fpp int64) error {
+// worth sharing (worthSharing): parts of at least 512 destination columns,
+// each with a row of the source columns its columns take.
+func (s *scaler) share(fpp int64, linear bool) error {
 	parts := min(s.env.Helpers()+1, s.dw/512)
-	if parts < 2 {
+	if parts < 2 || !s.worthSharing(linear) {
 		return nil
 	}
 	var need int64

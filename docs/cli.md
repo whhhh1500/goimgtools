@@ -113,6 +113,7 @@ Operations run in a fixed order: rotate → flip → trim → crop → resize �
 | `-webp-exact` | Keep the colour of fully transparent pixels exactly (by default it is dropped, as libwebp, sharp and Pillow drop it, which makes images with transparency smaller) |
 | `-webp-alpha-quality N` | Lossy WebP: the quality of the transparency, 1–99: its values reduced to fewer levels (2–16 up to 70), 0 and 255 kept; by default (100) it is kept exactly |
 | `-webp-mixed` | Lossy WebP animation (with `-animated`): every frame is also encoded without loss and the smaller kept, as libwebp's `allow_mixed`, sharp's `mixed` and gif2webp's `-mixed`; animations of flat colours come out far smaller; it takes 3 to 38 times as long (see [Compression](compression.md)) |
+| `-webp-parallel` | Lossy WebP animation (with `-animated` and `-threads` 2 or more): the ways each frame can be written are encoded at the same time, for more memory: each but the first may take as much as `-mem` again, up to three times `-mem` in all (four with `-webp-mixed`); the file is the same (see [CPU and threads](performance.md#cpu-and-threads)) |
 | `-png-level N`, `-gif-colors N`, `-gif-fixed-palette`, `-tiff-compression none\|deflate\|lzw\|jpeg`, `-tiff-predictor`, `-tiff-tile N`, `-tiff-pyramid` | Format-specific options (a JPEG TIFF takes `-quality`; tiles of N pixels a side; a pyramid of halves after the image; `-png-level` also sets the level of the PNG images of ICO and ICNS, 9 by default) |
 | `-gif-lossy N` | GIF: lossy compression, the colour difference 1–255 it may accept (16–32 for photographic animations, 8–16 for dithered stills; see [Compression](compression.md)) |
 | `-gif-effort N` | GIF: 1 (fastest) to 9 (smallest, the default): how often the palette is refined and how many ways each frame of an animation is coded |
@@ -122,7 +123,7 @@ Operations run in a fixed order: rotate → flip → trim → crop → resize �
 | `-keep-exif`, `-keep-xmp`, `-keep-iptc`, `-strip-icc` | Metadata |
 | `-lut FILE.cube` | Give every pixel the colour a lookup cube has for it (`ColorLUT`) |
 | `-exif-copyright TEXT`, `-exif-artist TEXT`, `-exif-description TEXT` | Write these EXIF fields (into the kept block with `-keep-exif`, else a block of their own) |
-| `-density DPI` | Record a resolution of DPI pixels per inch in the output (JPEG, PNG, TIFF, BMP); by default the input's is kept |
+| `-density DPI` | Record a resolution of DPI pixels per inch in the output (JPEG, PNG, TIFF, BMP), 0 for none; by default the input's is kept |
 | `-srgb` | Convert colours to sRGB using the colour profile; the output contains no profile (applied automatically when converting to GIF or BMP) |
 | `-profile p3\|adobe-rgb\|FILE` | Convert the colours into this ICC profile and write it: Display P3, Adobe RGB (1998), or a profile file |
 | `-mem MB`, `-threads N`, `-tmp directory` | Memory limit (default 64), number of threads (default 1, at most the number of CPU cores; see [CPU and threads](performance.md#cpu-and-threads)), temporary directory |
@@ -134,7 +135,7 @@ Operations run in a fixed order: rotate → flip → trim → crop → resize �
 goimgtools batch -resize 1920x1920 -no-enlarge -quality 80 -format jpeg in_dir out_dir
 ```
 
-Applies the same processing to every image in the input directory (`.jpg .jpeg .png .webp .gif .bmp .tif .tiff`) and writes each result to a file of the same name in the output directory. All single-file options are supported, together with the following:
+Applies the same processing to every image in the input directory (by file extension, of every format `goimgtools formats` lists as read) and writes each result to a file of the same name in the output directory. All single-file options are supported, together with the following:
 
 | Option | Description |
 |---|---|
@@ -145,7 +146,7 @@ Applies the same processing to every image in the input directory (`.jpg .jpeg .
 
 - When `-format` is given, the extension is changed to match that format; otherwise each file retains its original format.
 - A failure on one file is reported and processing continues with the remaining files; the exit code is non-zero if any file fails.
-- Each file uses at most `-mem` of working memory and `-threads` cores; the total is this multiplied by the concurrency. With unlimited concurrency and many files, memory and CPU usage multiply accordingly.
+- Each file uses at most `-mem` of working memory (more with `-webp-parallel`) and `-threads` cores; the total is this multiplied by the concurrency. With unlimited concurrency and many files, memory and CPU usage multiply accordingly.
 
 Measurements on 42 real photographs (250 million pixels in total, 20 cores), resized to 1920 and converted to JPEG:
 

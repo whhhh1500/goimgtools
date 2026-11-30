@@ -32,6 +32,7 @@ type encoder struct {
 	cr     [nFilter][]uint8
 	pr     []uint8
 	bw     *bufio.Writer
+	kept   *zKept // see Options
 }
 
 // The absolute value of a byte interpreted as a signed int8. Without a
@@ -395,7 +396,7 @@ func (e *encoder) writeImage(w io.Writer, cb int, level int) error {
 
 	// Compressed in blocks, on the helpers of the pipeline where it has
 	// any; the same file either way (see zBlocks).
-	zw, err := newZBlocks(w, level, e.env, int64(b.Dy())*int64(sz))
+	zw, err := newZBlocks(w, level, e.env, int64(b.Dy())*int64(sz), e.kept)
 	if zw != nil {
 		defer zw.release()
 	}
@@ -576,6 +577,11 @@ func (e *encoder) writeImage(w io.Writer, cb int, level int) error {
 					}
 				}
 			case cbG16:
+				// (The strips of 16 bits hold the bytes of the file.)
+				if g, ok := m.(*image.Gray16); ok {
+					copy(cr[0][1:], g.Pix[(y-sb.Min.Y)*g.Stride:][:2*b.Dx()])
+					break
+				}
 				for x := b.Min.X; x < b.Max.X; x++ {
 					c := color.Gray16Model.Convert(m.At(x, y)).(color.Gray16)
 					cr[0][i+0] = uint8(c.Y >> 8)
@@ -584,6 +590,19 @@ func (e *encoder) writeImage(w io.Writer, cb int, level int) error {
 				}
 			case cbTC16:
 				// We have previously verified that the alpha value is fully opaque.
+				var pix []uint8
+				switch s := m.(type) {
+				case *image.RGBA64:
+					pix = s.Pix[(y-sb.Min.Y)*s.Stride:][:8*b.Dx()]
+				case *image.NRGBA64:
+					pix = s.Pix[(y-sb.Min.Y)*s.Stride:][:8*b.Dx()]
+				}
+				if pix != nil {
+					for out := cr[0][1:]; len(pix) >= 8; pix, out = pix[8:], out[6:] {
+						copy(out[:6], pix[:6])
+					}
+					break
+				}
 				for x := b.Min.X; x < b.Max.X; x++ {
 					r, g, b, _ := m.At(x, y).RGBA()
 					cr[0][i+0] = uint8(r >> 8)
@@ -595,6 +614,10 @@ func (e *encoder) writeImage(w io.Writer, cb int, level int) error {
 					i += 6
 				}
 			case cbTCA16:
+				if s, ok := m.(*image.NRGBA64); ok {
+					copy(cr[0][1:], s.Pix[(y-sb.Min.Y)*s.Stride:][:8*b.Dx()])
+					break
+				}
 				// Convert from image.Image (which is alpha-premultiplied) to PNG's non-alpha-premultiplied.
 				for x := b.Min.X; x < b.Max.X; x++ {
 					c := color.NRGBA64Model.Convert(m.At(x, y)).(color.NRGBA64)

@@ -88,6 +88,22 @@ func (t turnOp) apply(src pipeline.Source, r *run) (pipeline.Source, error) {
 	return ops.Orient(src, t.orientation(r)), nil
 }
 
+// untouched reports whether the operations leave the image as it is: there
+// are none, or only turns that do not turn this one (AutoOrient when it is
+// upright already, Rotate(0)). A hook around an operation is given the
+// pixels, as they always were.
+func (m *Image) untouched(r *run) bool {
+	if len(m.chain) > 0 && len(m.hooks) > 0 {
+		return false
+	}
+	for _, op := range m.chain {
+		if t, ok := op.(turnOp); !ok || t.orientation(r) != ops.Upright {
+			return false
+		}
+	}
+	return true
+}
+
 // resizeSpec is the size a Resize asks for.
 type resizeSpec struct {
 	width, height int

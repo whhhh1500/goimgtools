@@ -90,6 +90,41 @@ type zBlocks struct {
 	pendN   int
 	pending []*zBlock
 	prepaid bool // the first compressor is reserved already
+
+	kept *zKept // at level 7, what is taken from and left for other streams
+}
+
+// zKept is what one stream of level 7 leaves for the next: its
+// compressors, blocks and window. The frames of an APNG are each
+// compressed several times, and making all that anew every time was most
+// of the memory allocated: a garbage collection that was slow to finish
+// took what had been allocated meanwhile to be in use, and let the heap
+// grow to several times its size. What is kept is counted in the budget
+// when a stream takes it, not in between (where it was garbage before).
+// As it is made for the largest stream, it takes more than a small one
+// needs: with less than keptLeast of the budget free it is not used.
+type zKept struct {
+	blk    int // the size of the blocks' buffers: enough for every stream
+	comps  []blockCompressor
+	blocks []*zBlock
+	tail   []byte
+}
+
+// keptLeast is several times what a compressor and its blocks take.
+const keptLeast = 6 << 20
+
+// drop lets go of what is kept.
+func (k *zKept) drop() { *k = zKept{blk: k.blk} }
+
+// take moves what the stream, which has ended well and uses none of it any
+// more, has made to k.
+func (k *zKept) take(z *zBlocks) {
+	for len(z.comps) > 0 {
+		k.comps = append(k.comps, <-z.comps)
+	}
+	k.blocks = append(k.blocks, z.free...)
+	k.tail = z.tail[:0]
+	z.free, z.tail = nil, nil
 }
 
 const (
@@ -319,8 +354,9 @@ func (r recorder) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// newZBlocks starts the zlib stream of total bytes of data.
-func newZBlocks(w io.Writer, level int, env *pipeline.Env, total int64) (*zBlocks, error) {
+// newZBlocks starts the zlib stream of total bytes of data. kept may be
+// nil.
+func newZBlocks(w io.Writer, level int, env *pipeline.Env, total int64, kept *zKept) (*zBlocks, error) {
 	size := zBlockBytes
 	if level == zopfliLevel {
 		size = zopfliBlock
@@ -330,9 +366,22 @@ func newZBlocks(w io.Writer, level int, env *pipeline.Env, total int64) (*zBlock
 	if p, ok := nearLevels[level]; ok {
 		z.newComp, z.compBytes = func() blockCompressor { return deflate.New(p) }, p.Bytes()
 	} else if lazyLevel(level) {
+		if kept != nil && env.Budget.Limit()-env.Budget.Used() >= keptLeast {
+			z.kept, z.blk, z.tail = kept, kept.blk, kept.tail
+			kept.tail = nil
+		} else if kept != nil {
+			kept.drop()
+		}
 		p := lazyParams
 		p.MaxInput = z.blk
-		z.newComp, z.compBytes = func() blockCompressor { return deflate.New(p) }, p.Bytes()
+		z.newComp, z.compBytes = func() blockCompressor {
+			if z.kept != nil && len(kept.comps) > 0 {
+				c := kept.comps[len(kept.comps)-1]
+				kept.comps = kept.comps[:len(kept.comps)-1]
+				return c
+			}
+			return deflate.New(p)
+		}, p.Bytes()
 	} else if level == zopfliLevel {
 		n, ways, runs := z.blk, z.ways, tenRuns(total)
 		z.newComp, z.compBytes = func() blockCompressor { return newTenCompressor(n, runs, env, ways) }, tenBytes(n)
@@ -475,7 +524,6 @@ func (z *zBlocks) block() (*zBlock, error) {
 	if n := len(z.free); n > 0 {
 		b = z.free[n-1]
 		z.free = z.free[:n-1]
-		b.out, b.writes, b.bits, b.last, b.err = b.out[:0], b.writes[:0], 0, false, nil
 	} else {
 		// The dictionary, the data and its output.
 		need := int64(zWindow + 2*z.blk + zOutSlack)
@@ -491,8 +539,15 @@ func (z *zBlocks) block() (*zBlock, error) {
 			return z.block()
 		}
 		z.held += need
-		b = &zBlock{buf: make([]byte, 0, zWindow+z.blk), out: make([]byte, 0, z.blk+zOutSlack)}
+		if z.kept != nil && len(z.kept.blocks) > 0 {
+			n := len(z.kept.blocks)
+			b = z.kept.blocks[n-1]
+			z.kept.blocks = z.kept.blocks[:n-1]
+		} else {
+			b = &zBlock{buf: make([]byte, 0, zWindow+z.blk), out: make([]byte, 0, z.blk+zOutSlack)}
+		}
 	}
+	b.out, b.writes, b.bits, b.last, b.err = b.out[:0], b.writes[:0], 0, false, nil
 	b.buf = append(b.buf[:0], z.tail...)
 	b.dict = len(z.tail)
 	return b, nil
@@ -802,6 +857,9 @@ func (z *zBlocks) Close() error {
 	var sum [4]byte
 	binary.BigEndian.PutUint32(sum[:], z.sum.Sum32())
 	_, z.err = z.w.Write(sum[:])
+	if z.err == nil && z.kept != nil {
+		z.kept.take(z)
+	}
 	return z.err
 }
 

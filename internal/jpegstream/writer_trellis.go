@@ -217,11 +217,13 @@ func (t *trellisTables) trellisDC(dc []dcChoice, blocks []*qblock, prev int32, s
 		}
 		qval := (x + q/2) / q
 		for k := 0; k < nc; k++ {
-			v := qval - int32(nc/2) + int32(k)
-			v = max(-(1<<11 - 1), min(1<<11-1, v)) // 8-bit samples: DC of 11 bits
-			d := float64(v*q - x)
+			// With 8-bit samples a DC is -1024 to 1023, so that a
+			// difference of two has at most 11 bits, the most there is a
+			// code for (a black block beside a white one, at step 1).
+			v := sign * (qval - int32(nc/2) + int32(k))
+			v = max(-1<<10, min(1<<10-1, v))
+			d := float64(v*q - c.x)
 			dist := float64(d * d * c.weight)
-			v *= sign
 			cand[bi*nc+k] = v
 			if bi == 0 {
 				acc[k] = float64(t.dcBits(v-prev)) + dist

@@ -3,11 +3,13 @@ package cli
 import (
 	"archive/zip"
 	"bytes"
+	"flag"
 	"image"
 	"image/color"
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -707,4 +709,49 @@ func TestAnimatedColours(t *testing.T) {
 	if !bytes.Equal(got, want) || !bytes.Contains(got, []byte("VP8L")) {
 		t.Error("-webp-mixed: not the library's file with Mixed, or no lossless frame in it")
 	}
+
+	// -webp-parallel is WebPOptions.Parallel: the same file.
+	if _, _, err := cli("-animated", "-webp-mixed", "-webp-parallel", "-threads", "4", "-mem", "12", "-quality", "80", in, out); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = os.ReadFile(out); !bytes.Equal(got, want) {
+		t.Error("-webp-parallel: another file")
+	}
+}
+
+// TestDensity: -density records a resolution, 0 none, and without it the
+// input's is kept.
+func TestDensity(t *testing.T) {
+	dir := t.TempDir()
+	in, out := filepath.Join(dir, "in.png"), filepath.Join(dir, "out.png")
+	if err := goimgtools.FromImage(image.NewGray(image.Rect(0, 0, 8, 8))).Density(300).ToFile(in); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		args []string
+		want float64
+	}{{nil, 300}, {[]string{"-density", "72"}, 72}, {[]string{"-density", "0"}, 0}} {
+		if _, _, err := cli(append(c.args, in, out)...); err != nil {
+			t.Fatal(err)
+		}
+		info, err := goimgtools.Open(out).Metadata()
+		if err != nil || math.Abs(info.Density-c.want) > 0.1 {
+			t.Errorf("%v: %v pixels per inch, want %v (%v)", c.args, info.Density, c.want, err)
+		}
+	}
+	if _, _, err := cli("-density", "-5", in, out); err == nil {
+		t.Error("-density -5: no error")
+	}
+}
+
+// TestHelpText: no flag's help has a tab in it (a "\t" where a word in
+// back quotes was meant).
+func TestHelpText(t *testing.T) {
+	fs := flag.NewFlagSet("goimgtools", flag.ContinueOnError)
+	register(fs)
+	fs.VisitAll(func(f *flag.Flag) {
+		if strings.Contains(f.Usage, "\t") {
+			t.Errorf("-%s: %q", f.Name, f.Usage)
+		}
+	})
 }
