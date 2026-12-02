@@ -68,21 +68,20 @@ func (s *stream) UseLevel(w, h int) bool {
 		if best != nil && best.d.config.Width <= c.Width {
 			continue
 		}
-		ns, err := openDecoder(s.r, s.env, d)
-		if err != nil {
-			continue
+		if ns, err := newStream(s.r, s.env, d); err == nil {
+			best = ns
 		}
-		if best != nil {
-			best.Close()
-		}
-		best = ns
 	}
 	if best == nil {
 		return false
 	}
 	nd, od := best.d, s.d
 	nd.icc, nd.xmp, nd.iptc, nd.exif, nd.xres, nd.resUnit = od.icc, od.xmp, od.iptc, od.exif, od.xres, od.resUnit
+	// The level is chosen by the headers alone, and its buffers take the
+	// place of the image's: which one is read does not depend on the memory
+	// limit. Without the memory for them, Next fails.
 	s.Close()
 	*s = *best
+	s.err = s.alloc()
 	return true
 }

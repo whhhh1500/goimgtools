@@ -107,7 +107,7 @@ func (t *frameTee) local(infos []frameInfo) bool {
 // writeLocal writes the animation from the frames as stored (their rows of
 // RGBA, one frame under the other), each frame with a palette of its own:
 // every pixel as it is. A frame written as what changed is
-// written whichever way of the three bestFrame tries codes smallest, of
+// written whichever way of the three (see waysOf) codes smallest, of
 // those whose colours fit in a palette; the colours of the pixels left as
 // they were are what the picture shows. plan says how each frame is
 // written, as EncodeAnimation decides it.
@@ -122,6 +122,7 @@ func (t *frameTee) writeLocal(w io.Writer, env *pipeline.Env, stored *pipeline.S
 		return err
 	}
 	defer env.Budget.Release(need)
+	defer aw.shareTrials(env)()
 	screen := make([]uint32, px) // what the picture shows
 	keys := make([]uint32, 0, px)
 	row := make([]byte, 4*fw)
@@ -150,42 +151,33 @@ func (t *frameTee) writeLocal(w io.Writer, env *pipeline.Env, stored *pipeline.S
 		}
 		// The ways to write the frame, as colour keys: as it is, and, for
 		// a frame of changes, with no transparency or with it over runs.
-		ways := [][]uint32{keys}
+		keyed := [][]uint32{keys}
 		if k > 0 && infos[k].diff && prevDisposal == disposalNone {
 			wayBufs[0], wayBufs[1] = waysOf(keys, rect, screen, fw, wayBufs[0], wayBufs[1])
-			ways = append(ways, wayBufs[0], wayBufs[1])
+			keyed = append(keyed, wayBufs[0], wayBufs[1])
 		}
-		var best []byte
-		var bestPal color.Palette
-		bestTI, bestSize, bestPolicy := -1, -1, 0
-		for i, way := range ways {
-			pal, ti := paletteOf(way, colours)
+		var ways []way
+		for i, keys := range keyed {
+			pal, ti := paletteOf(keys, colours)
 			if len(pal) > 256 {
 				continue
 			}
 			pix := bufs[i][:0]
-			for _, c := range way {
+			for _, c := range keys {
 				pix = append(pix, colours.get(c))
 			}
 			bufs[i] = pix
-			for policy := range clearPolicies {
-				if policy > 0 && (o.Lossy > 0 || aw.effort >= 1 && aw.effort <= 8) {
-					break
-				}
-				size, err := aw.codedSize(pal, true, rect, ti, pix, policy, bestSize)
-				if err != nil {
-					return err
-				}
-				if bestSize < 0 || size < bestSize {
-					best, bestPal, bestTI, bestSize, bestPolicy = pix, pal, ti, size, policy
-				}
-			}
+			ways = append(ways, way{pix, pal, ti})
 		}
-		if bestSize < 0 {
+		if len(ways) == 0 {
 			return errLocalPalette
 		}
-		info := FrameInfo{Delay: delay, Disposal: disposal, Transparent: bestTI >= 0, TransparentIndex: byte(max(bestTI, 0)), ClearPolicy: bestPolicy}
-		if err := aw.WriteFrame(&pixelsSource{rect: rect, pal: bestPal, pix: best, env: env}, info); err != nil {
+		best, policy, err := aw.smallest(true, rect, ways)
+		if err != nil {
+			return err
+		}
+		info := FrameInfo{Delay: delay, Disposal: disposal, Transparent: best.ti >= 0, TransparentIndex: byte(max(best.ti, 0)), ClearPolicy: policy}
+		if err := aw.WriteFrame(&pixelsSource{rect: rect, pal: best.pal, pix: best.pix, env: env}, info); err != nil {
 			return err
 		}
 		for y := rect.Min.Y; y < rect.Max.Y; y++ {
@@ -207,7 +199,7 @@ func (t *frameTee) writeLocal(w io.Writer, env *pipeline.Env, stored *pipeline.S
 
 // waysOf returns a frame of changes (its unchanged pixels transparent) with
 // those pixels as the picture shows them instead, and with transparency
-// only over stretches of them of more than one colour (see bestFrame).
+// only over stretches of them of more than one colour (see waysOfIndices).
 // The two are written into the storage of into1 and into2 when it is large
 // enough (the frames of an animation one after another).
 func waysOf(keys []uint32, r image.Rectangle, screen []uint32, sw int, into1, into2 []uint32) (opaque, runs []uint32) {

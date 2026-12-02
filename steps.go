@@ -287,7 +287,10 @@ func applyHooked(list []operation, src pipeline.Source, r *run, pre preShrunk) (
 		if i == 0 {
 			p = pre
 		}
-		do := func(in pipeline.Source) (pipeline.Source, error) { return applyOne(op, in, r, p) }
+		do := func(in pipeline.Source) (pipeline.Source, error) {
+			r.before(list, i)
+			return applyOne(op, in, r, p)
+		}
 		guarded := &onceSource{Source: src}
 		var made pipeline.Source // what the step itself made, for cleaning up
 		used := false

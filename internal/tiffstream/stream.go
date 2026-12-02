@@ -43,6 +43,7 @@ type stream struct {
 	blockCounts      []uint
 	blockMaxDataSize int64
 	rowBytes         int // bytes in one decompressed row of a block
+	converted        int // bytes in that row as convert makes it, if it does
 
 	band     image.Image // reusable strip buffer, n rows
 	n        int         // rows per output strip
@@ -97,11 +98,19 @@ func open(r io.ReaderAt, env *pipeline.Env) (_ *stream, err error) {
 	if err != nil {
 		return nil, err
 	}
-	return openDecoder(r, env, d)
+	s, err := newStream(r, env, d)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.alloc(); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
-// openDecoder is open of the directory d has read.
-func openDecoder(r io.ReaderAt, env *pipeline.Env, d *decoder) (_ *stream, err error) {
+// newStream is the stream of the image of the directory d has read, without
+// its buffers (see alloc).
+func newStream(r io.ReaderAt, env *pipeline.Env, d *decoder) (_ *stream, err error) {
 
 	blockPadding := false
 	blockWidth := d.config.Width
@@ -245,28 +254,32 @@ func openDecoder(r io.ReaderAt, env *pipeline.Env, d *decoder) (_ *stream, err e
 		numSamples = 2
 	}
 	s.rowBytes = int((int64(blockWidth)*int64(numSamples)*int64(d.bpp) + 7) / 8)
-	var converted int64 // a row as convert makes it, beside the row as stored
 	if st := d.stored; st != nil {
-		converted = int64(s.rowBytes)
+		s.converted = s.rowBytes
 		s.rowBytes = int((int64(blockWidth)*int64(st.rowBits()) + 7) / 8)
 	}
+	return s, nil
+}
 
+// alloc allocates the buffers of the stream.
+func (s *stream) alloc() error {
+	d := s.d
 	// A stripped image is handed out in strips of about 256KB, whatever the
 	// TIFF's own strip size. A tiled image is handed out one tile row at a
 	// time, because the tiles of a row are decoded one after another.
 	proto := s.newImage(image.Rect(0, 0, 1, 1))
-	if blockPadding {
-		s.n = min(blockHeight, d.config.Height)
+	if s.blockPadding {
+		s.n = min(s.blockHeight, d.config.Height)
 	} else {
 		s.n = pipeline.StripRows(pipeline.BandBytes(proto, image.Rect(0, 0, d.config.Width, 1)), d.config.Height)
 	}
 	full := image.Rect(0, 0, d.config.Width, s.n)
 	rowCap := max(s.rowBytes, drainChunk)
-	need := pipeline.BandBytes(proto, full) + int64(rowCap) + converted
+	need := pipeline.BandBytes(proto, full) + int64(rowCap) + int64(s.converted)
 	switch d.firstVal(tCompression) {
 	case cG3, cG4:
 		// The CCITT reader keeps two rows of one byte per pixel.
-		need += 2 * int64(blockWidth)
+		need += 2 * int64(s.blockWidth)
 	case cDeflate, cDeflateOld:
 		need += inflate.Size + zbufSize
 	case cLZW:
@@ -274,14 +287,14 @@ func openDecoder(r io.ReaderAt, env *pipeline.Env, d *decoder) (_ *stream, err e
 	case cZstd:
 		need += s.zstdWindow() + zstdRoom
 	}
-	if err := env.Budget.Reserve(need, "tiff strip buffers"); err != nil {
-		return nil, err
+	if err := s.env.Budget.Reserve(need, "tiff strip buffers"); err != nil {
+		return err
 	}
 	s.reserved = need
 	s.band = s.newImage(full)
 	s.row = make([]byte, rowCap)
-	s.crow = make([]byte, converted)
-	return s, nil
+	s.crow = make([]byte, s.converted)
+	return nil
 }
 
 // newImage allocates the image type x/image's Decode picks for the mode.

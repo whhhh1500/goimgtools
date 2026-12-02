@@ -461,10 +461,45 @@ func TestPlaceholderCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, _ := inspect.BlurHash(goimgtools.Open(a), 3, 2)
-	th, _ := inspect.ThumbHash(goimgtools.Open(a))
-	if want := b + "  " + base64.StdEncoding.EncodeToString(th) + "  " + a + "\n"; out != want {
-		t.Errorf("printed %q, want %q", out, want)
+	want := func(files ...string) (s string) {
+		for _, f := range files {
+			b, err := inspect.BlurHash(goimgtools.Open(f), 3, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			th, err := inspect.ThumbHash(goimgtools.Open(f))
+			if err != nil {
+				t.Fatal(err)
+			}
+			s += b + "  " + base64.StdEncoding.EncodeToString(th) + "  " + f + "\n"
+		}
+		return s
+	}
+	if w := want(a); out != w {
+		t.Errorf("printed %q, want %q", out, w)
+	}
+	// The picture is decoded once for both codes, which are those of the
+	// file all the same: every kind of pixels, larger and smaller than the
+	// picture they are computed from, and a JPEG reduced as it is decoded.
+	var files []string
+	for _, size := range []image.Point{{260, 170}, {40, 90}} {
+		for name, m := range testutil.Images(size.X, size.Y) {
+			f := filepath.Join(dir, fmt.Sprintf("%s-%d.png", name, size.X))
+			writePNG(t, f, m)
+			files = append(files, f)
+		}
+	}
+	j := filepath.Join(dir, "large.jpg")
+	if err := goimgtools.Open(a).Resize(900, 600).ToFile(j); err != nil {
+		t.Fatal(err)
+	}
+	files = append(files, j)
+	out, _, err = cli(append([]string{"placeholder", "-components", "3x2"}, files...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := want(files...); out != w {
+		t.Errorf("printed\n%s\nwant\n%s", out, w)
 	}
 	for _, args := range [][]string{{"placeholder"}, {"placeholder", "-components", "10x1", a}, {"placeholder", filepath.Join(dir, "none.png")}} {
 		if _, _, err := cli(args...); err == nil {

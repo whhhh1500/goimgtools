@@ -729,7 +729,8 @@ func TestFrameRows(t *testing.T) {
 // TestSameWithHelpers: with helpers (k-means over the histogram and over
 // the pixels shared out among workers) the palette and the indexes are the
 // same as without, opaque or not, dithered or not, also when the limit
-// leaves no room to read rows ahead.
+// leaves no room to read rows ahead; and once the palette is chosen no
+// more stays reserved than without.
 func TestSameWithHelpers(t *testing.T) {
 	w, h := 640, 480
 	opaque := image.NewRGBA(image.Rect(0, 0, w, h))
@@ -743,7 +744,7 @@ func TestSameWithHelpers(t *testing.T) {
 			alpha.SetNRGBA(x, y, color.NRGBA{c.R, c.G, c.B, uint8(x * 300 / w)})
 		}
 	}
-	run := func(m image.Image, helpers int, limit int64, noDither bool) ([]byte, color.Palette) {
+	run := func(m image.Image, helpers int, limit int64, noDither bool) ([]byte, color.Palette, int64) {
 		env := pipeline.NewEnv(limit, t.TempDir())
 		env.SetHelpers(helpers)
 		q, err := Quantize(testutil.ChoppedEnv(m, 32, env), &Options{NoDither: noDither})
@@ -752,6 +753,7 @@ func TestSameWithHelpers(t *testing.T) {
 		}
 		var pix []byte
 		var pal color.Palette
+		var held int64
 		for {
 			s, err := q.Next()
 			if err == io.EOF {
@@ -759,6 +761,9 @@ func TestSameWithHelpers(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatal(err)
+			}
+			if pix == nil {
+				held = env.Budget.Used()
 			}
 			p := s.(*image.Paletted)
 			pal = p.Palette
@@ -770,16 +775,19 @@ func TestSameWithHelpers(t *testing.T) {
 		if u := env.Budget.Used(); u != 0 {
 			t.Errorf("%d bytes still reserved", u)
 		}
-		return pix, pal
+		return pix, pal, held
 	}
 	for name, m := range map[string]image.Image{"opaque": opaque, "alpha": alpha} {
 		for _, noDither := range []bool{false, true} {
-			want, wantPal := run(m, 0, 0, noDither)
+			want, wantPal, alone := run(m, 0, 0, noDither)
 			for _, helpers := range []int{1, 3} {
 				for _, limit := range []int64{0, 3 << 20} {
-					got, pal := run(m, helpers, limit, noDither)
+					got, pal, held := run(m, helpers, limit, noDither)
 					if !bytes.Equal(got, want) || fmt.Sprint(pal) != fmt.Sprint(wantPal) {
 						t.Errorf("%s, dither %v, %d helpers, limit %d: other result", name, !noDither, helpers, limit)
+					}
+					if limit == 0 && held != alone {
+						t.Errorf("%s, dither %v, %d helpers: %d bytes reserved, %d without", name, !noDither, helpers, held, alone)
 					}
 				}
 			}

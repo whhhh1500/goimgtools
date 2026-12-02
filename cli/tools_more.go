@@ -239,11 +239,7 @@ func placeholder(args []string, stdout, stderr io.Writer) error {
 	}
 	failed := 0
 	for _, f := range fl.Args() {
-		b, err := inspect.BlurHash(goimgtools.Open(f), cx, cy)
-		var th []byte
-		if err == nil {
-			th, err = inspect.ThumbHash(goimgtools.Open(f))
-		}
+		b, th, err := placeholders(f, cx, cy)
 		if err != nil {
 			failed++
 			fmt.Fprintf(stdout, "%s: %v\n", f, err)
@@ -255,6 +251,23 @@ func placeholder(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("placeholder: %d of %d files could not be read", failed, fl.NArg())
 	}
 	return nil
+}
+
+// placeholders returns the BlurHash and the ThumbHash of a file. The
+// picture is decoded and reduced once, as package inspect reduces it for
+// either code, which leaves the reduced one as it is.
+func placeholders(file string, cx, cy int) (string, []byte, error) {
+	small, err := goimgtools.Open(file).AutoOrient().
+		Resize(100, 100, goimgtools.ResizeOptions{Kernel: goimgtools.KernelBox, FastShrinkOnLoad: true, WithoutEnlargement: true}).ToImage()
+	if err != nil {
+		return "", nil, err
+	}
+	b, err := inspect.BlurHash(goimgtools.FromImage(small), cx, cy)
+	if err != nil {
+		return "", nil, err
+	}
+	th, err := inspect.ThumbHash(goimgtools.FromImage(small))
+	return b, th, err
 }
 
 // pages writes several images as the pages of one PDF document.

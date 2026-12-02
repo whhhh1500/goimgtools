@@ -840,7 +840,12 @@ func (m *Image) writeAnimated(w io.Writer, f *input, env *pipeline.Env, input, f
 	if fixed {
 		return m.writeFixedFrames(w, centi, &seq.n, loop, g)
 	}
-	return gifstream.EncodeAnimation(w, env, gifstream.AnimOptions{
+	// The encoder's work is shared once every frame has been read, when no
+	// other stage works: it has every core beyond the first. The stages
+	// before it do not, as some of them need more memory the more they have.
+	shared := *env
+	shared.SetHelpers(m.threadCount() - 1)
+	return gifstream.EncodeAnimation(w, &shared, gifstream.AnimOptions{
 		Frames: frames, LoopCount: loop, Colors: g.Colors, NoDither: g.NoDither, Lossy: g.Lossy, Effort: g.Effort,
 	}, centi)
 }

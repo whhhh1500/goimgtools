@@ -346,7 +346,8 @@ type TIFFOptions struct {
 	// sample of the pixel to its left (horizontal differencing), which
 	// makes photographs compress much better with TIFFDeflate and TIFFLZW
 	// (sharp's predictor "horizontal", its default). It does nothing for
-	// uncompressed and paletted images.
+	// uncompressed images and those written with a palette (a palette with
+	// transparency is written as RGB with alpha).
 	Predictor bool
 	// Quality is the JPEG quality of TIFFJPEG, 1 to 100; 0 means 80, as
 	// sharp's.
@@ -905,9 +906,10 @@ func (m *Image) write(w io.Writer, ext string) (err error) {
 			defer f.Close()
 			if format == "webp" {
 				// The frames are decoded and encoded on one goroutine: no
-				// core is kept for another stage. (Helpers make neither an
-				// APNG nor a GIF faster with two or three threads, and an
-				// APNG now and then takes twice the memory with them.)
+				// core is kept for another stage. (Helpers do not make an
+				// APNG faster with two or three threads, and now and then
+				// it takes twice the memory with them; for a GIF, see
+				// writeAnimated.)
 				env.SetHelpers(m.threadCount() - 1)
 			}
 			return m.writeAnimated(w, f, env, inFormat, format)

@@ -21,13 +21,20 @@ import (
 // TestBMPAndTIFFOutput: the files are the ones the x/image encoders write
 // for the same pixels, whether chosen by method or by file extension; but a
 // TIFF of an opaque image, which is RGB where x/image writes RGBA (three
-// samples a pixel, the same pixels).
+// samples a pixel, the same pixels), and of an image with transparency in
+// its palette, which is what x/image writes for the same pixels as NRGBA
+// (of the palette it loses the transparency).
 func TestBMPAndTIFFOutput(t *testing.T) {
 	imgs := testutil.Images(97, 61)
+	imgs["paletted-opaque"] = opaquePalette(imgs["paletted"])
 	dir := t.TempDir()
-	for _, name := range []string{"nrgba", "rgba-opaque", "gray", "gray16", "paletted", "nrgba64"} {
+	for _, name := range []string{"nrgba", "rgba-opaque", "gray", "gray16", "paletted", "paletted-opaque", "nrgba64"} {
 		in := pngBytes(t, imgs[name])
 		dec := decodePNG(t, in)
+		tdec := dec
+		if name == "paletted" {
+			tdec = toNRGBA(dec)
+		}
 		enc := func(f func(*bytes.Buffer) error) []byte {
 			var b bytes.Buffer
 			if err := f(&b); err != nil {
@@ -43,10 +50,10 @@ func TestBMPAndTIFFOutput(t *testing.T) {
 			{"BMP()", func() ([]byte, error) { return FromBytes(in).BMP().ToBytes() },
 				enc(func(b *bytes.Buffer) error { return bmp.Encode(b, dec) })},
 			{"TIFF()", func() ([]byte, error) { return FromBytes(in).TIFF().ToBytes() },
-				enc(func(b *bytes.Buffer) error { return tiff.Encode(b, dec, nil) })},
+				enc(func(b *bytes.Buffer) error { return tiff.Encode(b, tdec, nil) })},
 			{"TIFF(deflate)", func() ([]byte, error) {
 				return FromBytes(in).TIFF(TIFFOptions{Compression: TIFFDeflate}).ToBytes()
-			}, enc(func(b *bytes.Buffer) error { return tiff.Encode(b, dec, &tiff.Options{Compression: tiff.Deflate}) })},
+			}, enc(func(b *bytes.Buffer) error { return tiff.Encode(b, tdec, &tiff.Options{Compression: tiff.Deflate}) })},
 			{".bmp", func() ([]byte, error) {
 				p := filepath.Join(dir, name+".bmp")
 				if err := FromBytes(in).ToFile(p); err != nil {
@@ -60,7 +67,7 @@ func TestBMPAndTIFFOutput(t *testing.T) {
 					return nil, err
 				}
 				return os.ReadFile(p)
-			}, enc(func(b *bytes.Buffer) error { return tiff.Encode(b, dec, nil) })},
+			}, enc(func(b *bytes.Buffer) error { return tiff.Encode(b, tdec, nil) })},
 		}
 		for _, c := range cases {
 			got, err := c.got()

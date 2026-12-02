@@ -30,6 +30,9 @@ import (
 // budget; the compressed tiles of each level go to working storage until
 // the image is whole, since a level's place in the file follows the ones
 // before it.
+//
+// With helpers, several tiles are compressed at a time, each in a tileSlot
+// of its own, and written in order: the file is the same.
 
 const tNewSubfileType = 254
 
@@ -59,17 +62,42 @@ type tileLevel struct {
 type tiler struct {
 	env       *pipeline.Env
 	tile, spp int
-	comp      uint32
-	predict   bool
-	quality   int
-	sub       int    // jpegstream's Subsample420 or Subsample444
-	block     []byte // the samples of a tile
-	rgba      []byte // a colour tile as the JPEG encoder takes it
-	zw        *zlib.Writer
-	lw        *lzw.Writer
-	jbuf      bytes.Buffer
-	tables    []byte
-	levels    []*tileLevel
+	// straight: the samples are RGBA not multiplied by alpha (ExtraSamples
+	// 2), whose levels are made weighing the colours by it.
+	straight bool
+	comp     uint32
+	predict  bool
+	quality  int
+	sub      int // jpegstream's Subsample420 or Subsample444
+	tables   []byte
+	levels   []*tileLevel
+	// The tiles being compressed, in slots used in turn: the next tile goes
+	// into slots[next], and the busy ones before it are being compressed,
+	// or waiting to be written, the oldest first. There is one slot until
+	// the first row of tiles is there (see moreSlots); a tile compressed in
+	// a single slot goes straight to where it is written.
+	slots      []*tileSlot
+	next, busy int
+	asked      bool  // moreSlots was called
+	held       int64 // the slots but the first
+}
+
+// tileSlot is a tile, and what compresses it.
+type tileSlot struct {
+	t      *tiler
+	env    *pipeline.Env // the JPEG encoder's
+	level  *tileLevel
+	block  []byte // the samples
+	rgba   []byte // a colour tile as the JPEG encoder takes it
+	zw     *zlib.Writer
+	lw     *lzw.Writer
+	tables []byte // of the JPEG
+	// The tile compressed and the parts of it still to be written, when it
+	// is a JPEG or there are several slots.
+	out   bytes.Buffer
+	parts [2][]byte
+	wait  func()
+	err   error
 }
 
 // encodeTiled writes src as a tiled TIFF, with the reduced levels of a
@@ -170,10 +198,8 @@ func encodeTiled(w io.Writer, src pipeline.Source, o *Options) error {
 			up.pair, up.half = make([]byte, up.w*t.spp), make([]byte, l.w*t.spp)
 		}
 	}
-	t.block = make([]byte, tile*tile*t.spp)
-	if t.comp == cJPEG && !gray {
-		t.rgba = make([]byte, tile*tile*4)
-	}
+	t.slots = []*tileSlot{t.newSlot(env)}
+	defer t.endSlots()
 
 	// The rows, as the samples written.
 	rd := &stripReader{src: src, b: b, y: b.Min.Y}
@@ -209,6 +235,7 @@ func encodeTiled(w io.Writer, src pipeline.Source, o *Options) error {
 					genericRow(conv, m, y)
 					px, extra = conv, 1
 				}
+				t.straight = extra == 2
 				switch t.spp {
 				case 4:
 					copy(row, px)
@@ -243,6 +270,12 @@ func encodeTiled(w io.Writer, src pipeline.Source, o *Options) error {
 			}
 		}
 	}
+	for t.busy > 0 {
+		if err := t.collect(); err != nil {
+			return err
+		}
+	}
+	t.endSlots()
 
 	// The file: the header, the tiles of each level, the directories.
 	at := int64(8)
@@ -407,7 +440,10 @@ func (t *tiler) add(l *tileLevel, row []byte) error {
 }
 
 // pairUp makes of the row kept of level l and the row after it a row of
-// the level below.
+// the level below: each pixel the mean of four, rounded; of RGBA not
+// multiplied by alpha, the colours weighted by their alphas and both
+// truncated, as libvips shrinks an image with alpha (so that the colour of
+// a transparent pixel does not show at the edges).
 func (t *tiler) pairUp(l *tileLevel, row []byte) error {
 	l.havePair = false
 	nx, out := l.next, l.half
@@ -418,6 +454,20 @@ func (t *tiler) pairUp(l *tileLevel, row []byte) error {
 		if 2*x+1 >= l.w {
 			s = 0
 		}
+		if t.spp == 4 && t.straight {
+			a1, a2, a3, a4 := int(a[3]), int(a[s+3]), int(b[3]), int(b[s+3])
+			sum := a1 + a2 + a3 + a4
+			o := out[4*x : 4*x+4]
+			if sum == 0 {
+				o[0], o[1], o[2], o[3] = 0, 0, 0, 0
+				continue
+			}
+			for c := 0; c < 3; c++ {
+				o[c] = uint8((a1*int(a[c]) + a2*int(a[s+c]) + a3*int(b[c]) + a4*int(b[s+c])) / sum)
+			}
+			o[3] = uint8(sum / 4)
+			continue
+		}
 		for c := 0; c < t.spp; c++ {
 			out[x*t.spp+c] = uint8((int(a[c]) + int(a[s+c]) + int(b[c]) + int(b[s+c]) + 2) >> 2)
 		}
@@ -425,72 +475,200 @@ func (t *tiler) pairUp(l *tileLevel, row []byte) error {
 	return t.add(nx, out)
 }
 
-// flush writes the tiles of the rows level l holds: each tile whole, what
-// is beyond the image a repeat of its last column and row.
+// newSlot returns a slot whose JPEG encoder has env.
+func (t *tiler) newSlot(env *pipeline.Env) *tileSlot {
+	s := &tileSlot{t: t, env: env, block: make([]byte, t.tile*t.tile*t.spp)}
+	if t.comp == cJPEG && t.spp == 3 {
+		s.rgba = make([]byte, 4*t.tile*t.tile)
+	}
+	return s
+}
+
+// What a zlib.Writer and an lzw.Writer take up, about, and what a spill
+// reserves when it goes to its file.
+const (
+	zlibBytes  = 1100 << 10
+	lzwBytes   = 84 << 10
+	spillBytes = 256 << 10
+)
+
+// maxSlotBytes is what the slots but the first may take up together: the
+// tiles may be large.
+const maxSlotBytes = 10 << 20
+
+// moreSlots makes a slot for each helper besides the first slot, as far as
+// there are tiles for them and memory (maxSlotBytes): a slot is made only
+// while what is reserved, with the slot and what the levels' spills may
+// still reserve, stays within half the limit, so that the stages before
+// this one have room for what they may still need.
+func (t *tiler) moreSlots() {
+	t.asked = true
+	if t.comp == cNone {
+		return // nothing to share
+	}
+	tiles, later := 0, int64(0)
+	for _, l := range t.levels {
+		tiles += ((l.w + t.tile - 1) / t.tile) * ((l.h + t.tile - 1) / t.tile)
+		if l.spill != nil {
+			later += spillBytes
+		}
+	}
+	// The samples, and the tile compressed: of noise up to 1.4 times the
+	// samples (LZW, JPEG of quality 100), in a buffer that may have grown
+	// to twice that.
+	need := 4*int64(len(t.slots[0].block)) + int64(len(t.slots[0].rgba))
+	switch t.comp {
+	case cDeflate:
+		need += zlibBytes
+	case cLZW:
+		need += lzwBytes
+	}
+	// With several slots the tiles are what the helpers share, and the JPEG
+	// encoders get none: they reserve nothing then, where they would take
+	// it from each other.
+	env := *t.env
+	env.SetHelpers(0)
+	b := t.env.Budget
+	for n := min(t.env.Helpers()+1, tiles); len(t.slots) < n; {
+		if t.held+need > maxSlotBytes || b.Used()+need+later > b.Limit()/2 || b.Reserve(need, "tiff tile") != nil {
+			return
+		}
+		t.held += need
+		t.slots[0].env = &env
+		t.slots = append(t.slots, t.newSlot(&env))
+	}
+}
+
+// endSlots waits for the tiles being compressed, which are not written if
+// there still are any (after an error), and gives back the slots.
+func (t *tiler) endSlots() {
+	if t.busy > 0 {
+		defer t.endSlots() // for the others, after a panic of this one too
+		t.oldest().wait()
+		return
+	}
+	t.env.Budget.Release(t.held)
+	t.slots, t.held = nil, 0
+}
+
+// oldest takes the slot of the tile that has been compressed the longest
+// off the busy ones.
+func (t *tiler) oldest() *tileSlot {
+	s := t.slots[(t.next-t.busy+len(t.slots))%len(t.slots)]
+	t.busy--
+	return s
+}
+
+// flush has the tiles of the rows level l holds compressed and written.
 func (t *tiler) flush(l *tileLevel) error {
-	n, tile, spp := l.w*t.spp, t.tile, t.spp
-	for x0 := 0; x0 < l.w; x0 += tile {
-		cols := min(tile, l.w-x0)
-		for r := 0; r < tile; r++ {
-			src := l.band[min(r, l.rows-1)*n+x0*spp:][:cols*spp]
-			dst := t.block[r*tile*spp:][:tile*spp]
-			copy(dst, src)
-			for k := cols * spp; k < len(dst); k++ {
-				dst[k] = dst[k-spp]
+	if !t.asked {
+		t.moreSlots()
+	}
+	for x0 := 0; x0 < l.w; x0 += t.tile {
+		if t.busy == len(t.slots) {
+			if err := t.collect(); err != nil {
+				return err
 			}
 		}
-		at := l.sp.Size()
-		if err := t.write(l.sp); err != nil {
-			return err
+		s := t.slots[t.next]
+		s.level = l
+		s.fill(x0)
+		s.out.Reset()
+		if len(t.slots) == 1 {
+			at := l.sp.Size()
+			s.err = s.compress(l.sp)
+			if err := t.put(s, at); err != nil {
+				return err
+			}
+			continue
 		}
-		if l.sp.Size() > math.MaxUint32 {
-			return errTooLarge
-		}
-		l.offsets = append(l.offsets, uint32(at))
-		l.counts = append(l.counts, uint32(l.sp.Size()-at))
+		s.wait = t.env.Go(func() {
+			s.err = s.compress(&s.out)
+			if t.comp != cJPEG {
+				s.parts[0] = s.out.Bytes()
+			}
+		})
+		t.next = (t.next + 1) % len(t.slots)
+		t.busy++
 	}
 	l.y += l.rows
 	l.rows = 0
 	return nil
 }
 
-// write compresses the tile in t.block into sp.
-func (t *tiler) write(sp io.Writer) error {
-	tile, spp := t.tile, t.spp
+// collect waits for the oldest tile being compressed and writes it.
+func (t *tiler) collect() error {
+	s := t.oldest()
+	s.wait()
+	return t.put(s, s.level.sp.Size())
+}
+
+// put writes what is left to write of the tile of s, compressed, which
+// begins at at where those of its level go.
+func (t *tiler) put(s *tileSlot, at int64) error {
+	l := s.level
+	if s.err != nil {
+		return s.err
+	}
+	for _, p := range s.parts {
+		if _, err := l.sp.Write(p); err != nil {
+			return err
+		}
+	}
+	if t.tables == nil {
+		t.tables = s.tables
+	} else if !bytes.Equal(t.tables, s.tables) {
+		return errors.New("goimgtools: tiff: the JPEG tiles have different tables")
+	}
+	if l.sp.Size() > math.MaxUint32 {
+		return errTooLarge
+	}
+	l.offsets = append(l.offsets, uint32(at))
+	l.counts = append(l.counts, uint32(l.sp.Size()-at))
+	return nil
+}
+
+// fill copies the tile at column x0 of the rows the level holds: whole,
+// what is beyond the image a repeat of its last column and row.
+func (s *tileSlot) fill(x0 int) {
+	l, tile, spp := s.level, s.t.tile, s.t.spp
+	n, cols := l.w*spp, min(tile, l.w-x0)
+	for r := 0; r < tile; r++ {
+		src := l.band[min(r, l.rows-1)*n+x0*spp:][:cols*spp]
+		dst := s.block[r*tile*spp:][:tile*spp]
+		copy(dst, src)
+		for k := cols * spp; k < len(dst); k++ {
+			dst[k] = dst[k-spp]
+		}
+	}
+}
+
+// compress compresses the tile in s.block into w; a JPEG into s.out, what
+// is to be written of it left in s.parts.
+func (s *tileSlot) compress(w io.Writer) error {
+	t, tile, spp := s.t, s.t.tile, s.t.spp
 	switch t.comp {
 	case cNone:
-		_, err := sp.Write(t.block)
+		_, err := w.Write(s.block)
 		return err
 	case cJPEG:
-		var img image.Image = &image.Gray{Pix: t.block, Stride: tile, Rect: image.Rect(0, 0, tile, tile)}
+		var img image.Image = &image.Gray{Pix: s.block, Stride: tile, Rect: image.Rect(0, 0, tile, tile)}
 		if spp == 3 {
-			for i, j := 0, 0; i < len(t.block); i, j = i+3, j+4 {
-				t.rgba[j], t.rgba[j+1], t.rgba[j+2], t.rgba[j+3] = t.block[i], t.block[i+1], t.block[i+2], 0xff
+			for i, j := 0, 0; i < len(s.block); i, j = i+3, j+4 {
+				s.rgba[j], s.rgba[j+1], s.rgba[j+2], s.rgba[j+3] = s.block[i], s.block[i+1], s.block[i+2], 0xff
 			}
-			img = &image.RGBA{Pix: t.rgba, Stride: 4 * tile, Rect: image.Rect(0, 0, tile, tile)}
+			img = &image.RGBA{Pix: s.rgba, Stride: 4 * tile, Rect: image.Rect(0, 0, tile, tile)}
 		}
-		t.jbuf.Reset()
-		if err := jpegstream.Encode(&t.jbuf, &tileSource{img: img, env: t.env}, &jpegstream.Options{Quality: t.quality, Subsampling: t.sub}); err != nil {
+		if err := jpegstream.Encode(&s.out, &tileSource{img: img, env: s.env}, &jpegstream.Options{Quality: t.quality, Subsampling: t.sub}); err != nil {
 			return err
 		}
-		tables, head, scan, err := splitTables(t.jbuf.Bytes())
-		if err != nil {
-			return err
-		}
-		if t.tables == nil {
-			t.tables = tables
-		} else if !bytes.Equal(t.tables, tables) {
-			return errors.New("goimgtools: tiff: the JPEG tiles have different tables")
-		}
-		if _, err := sp.Write(head); err != nil {
-			return err
-		}
-		_, err = sp.Write(scan)
+		var err error
+		s.tables, s.parts[0], s.parts[1], err = splitTables(s.out.Bytes())
 		return err
 	}
 	if t.predict {
 		for r := 0; r < tile; r++ {
-			row := t.block[r*tile*spp:][:tile*spp]
+			row := s.block[r*tile*spp:][:tile*spp]
 			for i := len(row) - 1; i >= spp; i-- {
 				row[i] -= row[i-spp]
 			}
@@ -498,21 +676,21 @@ func (t *tiler) write(sp io.Writer) error {
 	}
 	var wc io.WriteCloser
 	if t.comp == cLZW {
-		if t.lw == nil {
-			t.lw = lzw.NewWriter(sp)
+		if s.lw == nil {
+			s.lw = lzw.NewWriter(w)
 		} else {
-			t.lw.Reset(sp)
+			s.lw.Reset(w)
 		}
-		wc = t.lw
+		wc = s.lw
 	} else {
-		if t.zw == nil {
-			t.zw = zlib.NewWriter(sp)
+		if s.zw == nil {
+			s.zw = zlib.NewWriter(w)
 		} else {
-			t.zw.Reset(sp)
+			s.zw.Reset(w)
 		}
-		wc = t.zw
+		wc = s.zw
 	}
-	if _, err := wc.Write(t.block); err != nil {
+	if _, err := wc.Write(s.block); err != nil {
 		return err
 	}
 	return wc.Close()

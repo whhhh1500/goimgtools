@@ -117,7 +117,7 @@ func newGrid(imgs []*Image, o JoinOptions, env *pipeline.Env) (*gridSource, erro
 			w, h = src.Bounds().Dx(), src.Bounds().Dy()
 		} else {
 			var err error
-			if w, h, err = m.OutputSize(); err != nil {
+			if w, h, err = m.size(env); err != nil {
 				return nil, fmt.Errorf("goimgtools: Join: image %d: %w", i, err)
 			}
 		}

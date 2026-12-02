@@ -451,10 +451,12 @@ func (q *quantized) polish(cent [][4]float64, solid int) error {
 	bufs := [][]byte{q.row}
 	if workers > 1 {
 		batch = polishBatch
-		if err := q.reserve(int64(batch)*int64(len(q.row)), "quantizer rows"); err != nil {
+		need := int64(batch) * int64(len(q.row))
+		if err := q.env.Budget.Reserve(need, "quantizer rows"); err != nil {
 			// No room for the rows: one at a time, on this goroutine.
 			workers, batch = 1, 1
 		} else {
+			defer q.env.Budget.Release(need)
 			bufs = make([][]byte, batch)
 			for i := range bufs {
 				bufs[i] = make([]byte, len(q.row))

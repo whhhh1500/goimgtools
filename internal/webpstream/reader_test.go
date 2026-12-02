@@ -43,8 +43,10 @@ func testFiles(t testing.TB) map[string][]byte {
 	return files
 }
 
-// reference decodes with golang.org/x/image/webp. panicked reports that the
-// reference decoder itself panicked.
+// reference decodes with golang.org/x/image/webp, and makes a lossless image
+// opaque whose header says it has no alpha (the documented difference; only
+// a damaged file has other alpha). panicked reports that the reference
+// decoder itself panicked.
 func reference(data []byte) (m image.Image, err error, panicked bool) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -52,7 +54,66 @@ func reference(data []byte) (m image.Image, err error, panicked bool) {
 		}
 	}()
 	m, err = webp.Decode(bytes.NewReader(data))
+	if n, ok := m.(*image.NRGBA); ok && err == nil {
+		if at := alphaBit(data); at >= 0 && data[at]&0x10 == 0 {
+			for i := 3; i < len(n.Pix); i += 4 {
+				n.Pix[i] = 0xff
+			}
+		}
+	}
 	return m, err, false
+}
+
+// alphaBit is where the byte of the VP8L chunk's header is whose bit 4 says
+// that the image has alpha, or -1 in a file without one.
+func alphaBit(data []byte) int {
+	for p := int64(12); p+13 <= int64(len(data)); {
+		if string(data[p:p+4]) == "VP8L" {
+			return int(p) + 12
+		}
+		n := int64(binary.LittleEndian.Uint32(data[p+4:]))
+		p += 8 + n + n&1
+	}
+	return -1
+}
+
+// TestAlphaHint: a lossless image is opaque when its header says that it has
+// no alpha, whole and scaled, as libwebp's has_alpha has dwebp and libvips
+// leave it out; also when alpha is coded.
+func TestAlphaHint(t *testing.T) {
+	for name, hints := range map[string][]bool{"tux.lossless.webp": {true, false}, "gopher-doc.8bpp.lossless.webp": {false}} {
+		data := bytes.Clone(testFiles(t)[name])
+		at := alphaBit(data)
+		if hints[0] != (data[at]&0x10 != 0) {
+			t.Fatalf("%s: alpha %v in the header", name, !hints[0])
+		}
+		for i, hint := range hints {
+			if i > 0 {
+				data[at] ^= 0x10
+			}
+			for _, scale := range []bool{false, true} {
+				env := pipeline.NewEnv(0, t.TempDir())
+				src, err := Open(bytes.NewReader(data), int64(len(data)), env)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if b := src.Bounds(); scale && !src.(*source).ScaleOnLoad(b.Dx()/3, b.Dy()/3) {
+					t.Fatalf("%s: not scaled", name)
+				}
+				if got := pipeline.IsOpaque(src); got == hint {
+					t.Errorf("%s: opaque %v where the header says alpha %v", name, got, hint)
+				}
+				m, err := pipeline.Collect(src)
+				src.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := m.(*image.NRGBA).Opaque(); got == hint {
+					t.Errorf("%s (scaled %v): pixels opaque %v where the header says alpha %v", name, scale, got, hint)
+				}
+			}
+		}
+	}
 }
 
 // stream decodes with this package and checks the Source bookkeeping.
@@ -210,9 +271,12 @@ func TestXImageFiles(t *testing.T) {
 				if src.Bounds() != image.Rect(0, 0, cfg.Width, cfg.Height) || src.ColorModel() != ref.ColorModel() {
 					t.Errorf("header says %v %v, want %dx%d %v", src.Bounds(), src.ColorModel(), cfg.Width, cfg.Height, ref.ColorModel())
 				}
-				_, lossy := ref.(*image.YCbCr)
-				if pipeline.IsOpaque(src) != lossy {
-					t.Errorf("Opaque() = %v, want %v", pipeline.IsOpaque(src), lossy)
+				_, opaque := ref.(*image.YCbCr)
+				if at := alphaBit(data); at >= 0 {
+					opaque = data[at]&0x10 == 0
+				}
+				if pipeline.IsOpaque(src) != opaque {
+					t.Errorf("Opaque() = %v, want %v", pipeline.IsOpaque(src), opaque)
 				}
 				// Strips must be contiguous, full width, and no taller than asked.
 				y := 0

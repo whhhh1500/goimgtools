@@ -147,7 +147,7 @@ func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, 
 		return nil, nil, "", none, err
 	}
 	meta := pipeline.MetaOf(src)
-	r := &run{exifOrient: pipeline.ExifOrientation(meta.Exif), sizeOnly: sizeOnly, maxPixels: m.outputLimit(), hooks: m.hooks}
+	r := &run{exifOrient: pipeline.ExifOrientation(meta.Exif), sizing: sizeOnly, maxPixels: m.outputLimit(), hooks: m.hooks}
 	// A JPEG that the chain starts by reducing to half its size or less
 	// can be made smaller while it is decoded, when the resize allows it.
 	// Also when only the size is wanted: with MethodLibvips the size of
@@ -221,7 +221,7 @@ func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, 
 				if w, h := vipsWebPScale(src, z.spec, turn); w > 0 {
 					j.ScaleOnLoad(w, h)
 				}
-			case z.spec.o.Method == MethodDefault && !z.spec.o.LinearLight && pipeline.IsOpaque(src):
+			case z.spec.o.Method == MethodDefault && !z.spec.o.LinearLight && storedModel(src) == color.YCbCrModel:
 				// Only a lossy WebP without alpha: libwebp scales the
 				// colours of one with alpha without weighing them by it,
 				// and decoding a lossless one takes most of the time.
@@ -266,7 +266,7 @@ func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, 
 	// cannot be read, or not a CMYK one) through libvips's CMYK profile, as
 	// libvips and sharp take it. An image made in memory without a profile
 	// keeps the values color.CMYK gives.
-	if !sizeOnly && src.ColorModel() == color.CMYKModel {
+	if (!sizeOnly || sizedByPixels(m.chain)) && src.ColorModel() == color.CMYKModel {
 		p, err := iccprof.Parse(meta.ICC)
 		if err != nil || p.Channels() != 4 {
 			p = nil
@@ -289,7 +289,7 @@ func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, 
 			}
 		}
 	}
-	if top && m.ctx != nil {
+	if (top || sizeOnly) && m.ctx != nil {
 		src = cancelable{src, m.ctx}
 	}
 	if top && m.threadCount() >= 2 {
@@ -342,20 +342,23 @@ func (m *Image) Metadata() (info Info, err error) {
 		format = f.kind
 	}
 	b, meta := src.Bounds(), pipeline.MetaOf(src)
-	model := src.ColorModel()
-	// A decoder that converts the pixels (lossy WebP's Y'CbCr into RGB)
-	// tells how they are stored.
+	kind, bits := colorOf(storedModel(src))
+	return Info{Format: format, Width: b.Dx(), Height: b.Dy(), HasAlpha: !pipeline.IsOpaque(src), Color: kind, Bits: bits,
+		Orientation: pipeline.ExifOrientation(meta.Exif), HasICC: len(meta.ICC) > 0, HasExif: len(meta.Exif) > 0,
+		HasXmp: len(meta.Xmp) > 0, HasIptc: len(meta.Iptc) > 0, Density: meta.Density}, nil
+}
+
+// storedModel is how the pixels of src, as decode gives it, are stored: a
+// decoder that converts them (lossy WebP's Y'CbCr into RGB) tells.
+func storedModel(src pipeline.Source) color.Model {
 	inner := src
 	if d, ok := src.(*decoded); ok {
 		inner = d.Source
 	}
 	if s, ok := inner.(interface{ StoredColorModel() color.Model }); ok {
-		model = s.StoredColorModel()
+		return s.StoredColorModel()
 	}
-	kind, bits := colorOf(model)
-	return Info{Format: format, Width: b.Dx(), Height: b.Dy(), HasAlpha: !pipeline.IsOpaque(src), Color: kind, Bits: bits,
-		Orientation: pipeline.ExifOrientation(meta.Exif), HasICC: len(meta.ICC) > 0, HasExif: len(meta.Exif) > 0,
-		HasXmp: len(meta.Xmp) > 0, HasIptc: len(meta.Iptc) > 0, Density: meta.Density}, nil
+	return src.ColorModel()
 }
 
 // colorOf names how a colour model stores a pixel, and with how many bits
@@ -380,10 +383,23 @@ func colorOf(m color.Model) (kind string, bits int) {
 }
 
 // OutputSize reports the width and height the result will have, after
-// every operation of the recipe, without decoding the pixels.
+// every operation of the recipe. The pixels are not decoded unless they
+// may decide the size, as with Trim and with an operation of the caller's
+// (Pipe, RegisterOperation). The operations before these are then done:
+// for Trim all pixels are read; for an operation of the caller's only if
+// it reads them when it is set up, or one before it does, as Normalize.
+// An operation with another image that can be read only once (FromReader)
+// is left out, as that image would be used up: where it changes what is
+// cropped, the size reported is not that of the result.
 func (m *Image) OutputSize() (width, height int, err error) {
 	defer guard(&err)
-	src, closer, _, _, err := m.build(nil, true)
+	return m.size(nil)
+}
+
+// size is OutputSize, for an overlay with the parent's env (nil for a
+// top-level image).
+func (m *Image) size(env *pipeline.Env) (width, height int, err error) {
+	src, closer, _, _, err := m.build(env, true)
 	if err != nil {
 		return 0, 0, err
 	}

@@ -27,6 +27,15 @@ func wtImages(w, h int) map[string]image.Image {
 	draw.Draw(rgba64, rect, ms["nrgba64"], image.Point{}, draw.Src)
 	draw.Draw(cmyk, rect, ms["rgba-opaque"], image.Point{}, draw.Src)
 	ms["rgba64"], ms["cmyk"] = rgba64, cmyk
+	// The paletted image of testutil.Images has alpha in its palette; this
+	// one has none.
+	opaque := *ms["paletted"].(*image.Paletted)
+	opaque.Palette = append(color.Palette(nil), opaque.Palette...)
+	for i, c := range opaque.Palette {
+		r, g, b, _ := c.RGBA()
+		opaque.Palette[i] = color.RGBA{uint8(r >> 8), uint8(g >> 8), uint8(b >> 8), 255}
+	}
+	ms["paletted-opaque"] = &opaque
 	return ms
 }
 
@@ -61,8 +70,24 @@ var wtOptions = []struct {
 	{"deflate+pred", &Options{Compression: Deflate}, &tiff.Options{Compression: tiff.Deflate, Predictor: true}},
 }
 
+// wtRef is the reference's file of m; of a paletted image with alpha in its
+// palette, which the reference loses, that of the same pixels as NRGBA.
 func wtRef(t *testing.T, m image.Image, o *tiff.Options) []byte {
 	t.Helper()
+	if p, ok := m.(*image.Paletted); ok {
+		for _, c := range p.Palette {
+			if _, _, _, a := c.RGBA(); a != 0xffff {
+				n := image.NewNRGBA(p.Rect)
+				for y := p.Rect.Min.Y; y < p.Rect.Max.Y; y++ {
+					for x := p.Rect.Min.X; x < p.Rect.Max.X; x++ {
+						n.Set(x, y, p.At(x, y))
+					}
+				}
+				m = n
+				break
+			}
+		}
+	}
 	var buf bytes.Buffer
 	if err := tiff.Encode(&buf, m, o); err != nil {
 		t.Fatal(err)

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/draw"
 	"math"
+	"runtime"
 	"testing"
 
 	"golang.org/x/image/tiff"
@@ -56,14 +58,35 @@ func level(data []byte, off uint32) []byte {
 
 // halved is the image at half the size: each sample the mean of the four
 // above it (rounded half up), the last column and row of an odd size left
-// out, in the samples a tiled file holds (grey, RGB or RGBA as written).
-func halved(pix []byte, w, h, spp int) ([]byte, int, int) {
+// out, in the samples a tiled file holds (grey, RGB or RGBA as written); of
+// RGBA not multiplied by alpha (straight), as libvips takes it: the colours
+// weighted by the alphas, and both truncated.
+func halved(pix []byte, w, h, spp int, straight bool) ([]byte, int, int) {
 	nw, nh := max(1, w/2), max(1, h/2)
 	out := make([]byte, nw*nh*spp)
 	for y := 0; y < nh; y++ {
 		y1 := min(2*y+1, h-1)
 		for x := 0; x < nw; x++ {
 			x1 := min(2*x+1, w-1)
+			if straight {
+				four := []int{(2*y*w + 2*x) * 4, (2*y*w + x1) * 4, (y1*w + 2*x) * 4, (y1*w + x1) * 4}
+				sum := 0
+				for _, i := range four {
+					sum += int(pix[i+3])
+				}
+				if sum == 0 {
+					continue // all zero
+				}
+				for c := 0; c < 3; c++ {
+					v := 0
+					for _, i := range four {
+						v += int(pix[i+3]) * int(pix[i+c])
+					}
+					out[(y*nw+x)*4+c] = uint8(v / sum)
+				}
+				out[(y*nw+x)*4+3] = uint8(sum / 4)
+				continue
+			}
 			for c := 0; c < spp; c++ {
 				out[(y*nw+x)*spp+c] = uint8((int(pix[(2*y*w+2*x)*spp+c]) + int(pix[(2*y*w+x1)*spp+c]) +
 					int(pix[(y1*w+2*x)*spp+c]) + int(pix[(y1*w+x1)*spp+c]) + 2) >> 2)
@@ -211,7 +234,8 @@ func TestTiled(t *testing.T) {
 										t.Errorf("%s: x/image reads another image: %v", what, err)
 									}
 								}
-								want, w, h = halved(want, w, h, spp)
+								_, straight := m.(*image.NRGBA)
+								want, w, h = halved(want, w, h, spp, straight && spp == 4)
 							}
 							levels := 1
 							for lw, lh := size.X, size.Y; pyramid && (lw > tile || lh > tile); lw, lh = max(1, lw/2), max(1, lh/2) {
@@ -291,4 +315,201 @@ func TestTiledMemory(t *testing.T) {
 		t.Logf("peak %dKB for an image of %dKB", peak>>10, w*h*3>>10)
 	}
 	wtCheckClean(t, "a large pyramid", env)
+}
+
+// endingSource is a source whose strips end with an error, or a panic,
+// after left of them.
+type endingSource struct {
+	pipeline.Source
+	left  int
+	panic bool
+}
+
+func (e *endingSource) Env() *pipeline.Env { return pipeline.EnvOf(e.Source) }
+func (e *endingSource) Opaque() bool       { return true }
+func (e *endingSource) Next() (image.Image, error) {
+	if e.left--; e.left < 0 {
+		if e.panic {
+			panic("the source ends")
+		}
+		return nil, errors.New("the source ends")
+	}
+	return e.Source.Next()
+}
+
+// TestTiledSlots: there is a slot for each helper besides the first, if
+// there are tiles for it and room in half the limit and in maxSlotBytes.
+func TestTiledSlots(t *testing.T) {
+	for _, c := range []struct {
+		comp           uint32
+		tile, w        int
+		helpers        int
+		limit          int64
+		spills, expect int
+	}{
+		{cDeflate, 64, 640, 0, 0, 0, 1},
+		{cDeflate, 64, 640, 3, 0, 0, 4},
+		{cLZW, 64, 640, 7, 0, 0, 8},
+		{cJPEG, 64, 640, 3, 0, 0, 4},
+		{cNone, 64, 640, 3, 0, 0, 1},
+		{cDeflate, 64, 128, 7, 0, 0, 2},
+		{cDeflate, 64, 640, 3, 2200 << 10, 0, 1}, // a slot takes 1148KB
+		{cDeflate, 64, 640, 3, 2400 << 10, 0, 2},
+		{cDeflate, 64, 640, 3, 2400 << 10, 1, 1},
+		{cDeflate, 256, 6000, 5, 0, 0, 6},
+		{cDeflate, 512, 6000, 7, 0, 0, 3}, // a slot takes 4172KB
+		{cLZW, 512, 6000, 7, 0, 0, 4},
+		{cLZW, 1024, 6000, 7, 0, 0, 1},
+	} {
+		env := pipeline.NewEnv(c.limit, "")
+		env.SetHelpers(c.helpers)
+		tl := &tiler{env: env, tile: c.tile, spp: 3, comp: c.comp, levels: []*tileLevel{{w: c.w, h: 64}}}
+		for range c.spills {
+			tl.levels = append(tl.levels, &tileLevel{w: 1, h: 1, spill: pipeline.NewSpill(env)})
+		}
+		tl.slots = []*tileSlot{tl.newSlot(env)}
+		tl.moreSlots()
+		if len(tl.slots) != c.expect {
+			t.Errorf("%+v: %d slots", c, len(tl.slots))
+		}
+		tl.endSlots()
+		if u := env.Budget.Used(); u != 0 {
+			t.Errorf("%+v: %d bytes still reserved", c, u)
+		}
+	}
+}
+
+// TestEndSlotsPanic: after a panic in the oldest tiles, those after them
+// are waited for too before what the slots take is given back.
+func TestEndSlotsPanic(t *testing.T) {
+	env := pipeline.NewEnv(0, "")
+	env.SetHelpers(3)
+	tl := &tiler{env: env, tile: 64, spp: 3, comp: cDeflate, levels: []*tileLevel{{w: 640, h: 64}}}
+	tl.slots = []*tileSlot{tl.newSlot(env)}
+	tl.moreSlots()
+	release, done := make(chan struct{}), make(chan struct{})
+	for i, work := range []func(){
+		func() { panic("first") },
+		func() { defer close(release); panic("second") },
+		func() { <-release; defer close(done); runtime.Gosched() },
+	} {
+		tl.slots[i].wait = env.Go(work)
+		tl.next, tl.busy = i+1, i+1
+	}
+	func() {
+		defer func() {
+			if _, ok := recover().(*pipeline.PanicError); !ok {
+				t.Error("no PanicError")
+			}
+		}()
+		tl.endSlots()
+	}()
+	select {
+	case <-done:
+	default:
+		t.Error("the last tile was not waited for")
+	}
+	if u := env.Budget.Used(); tl.busy != 0 || u != 0 {
+		t.Errorf("%d slots busy, %d bytes still reserved", tl.busy, u)
+	}
+}
+
+// TestTiledHelpers: with helpers the tiles are compressed at the same time,
+// and the file is the same; under any memory limit too, which it keeps to
+// or not as without helpers. Nothing is left over after an error or a
+// panic.
+func TestTiledHelpers(t *testing.T) {
+	const w, h = 400, 260
+	colour := testutil.Natural(w, h, 3)
+	grey := image.NewGray(colour.Rect)
+	draw.Draw(grey, grey.Rect, colour, image.Point{}, draw.Src)
+	dir := t.TempDir()
+	encode := func(m image.Image, o Options, limit int64, helpers int) ([]byte, int64, error) {
+		t.Helper()
+		env := pipeline.NewEnv(limit, dir)
+		env.SetHelpers(helpers)
+		var out bytes.Buffer
+		err := Encode(&out, opaqueSource{testutil.ChoppedEnv(m, 37, env)}, &o)
+		wtCheckClean(t, fmt.Sprintf("%+v, limit %d, %d helpers", o, limit, helpers), env)
+		return out.Bytes(), env.Budget.Peak(), err
+	}
+	for _, o := range []Options{
+		{},
+		{Compression: Deflate},
+		{Compression: Deflate, Predictor: true},
+		{Compression: LZW, Predictor: true},
+		{Compression: JPEG, Quality: 75},
+		{Compression: JPEG, Quality: 95},
+	} {
+		for name, m := range map[string]image.Image{"colour": colour, "grey": grey} {
+			for _, o.Tile = range []int{32, 128} {
+				for _, o.Pyramid = range []bool{false, true} {
+					what := fmt.Sprintf("%s, %+v", name, o)
+					want, _, err := encode(m, o, 0, 0)
+					if err != nil {
+						t.Fatalf("%s: %v", what, err)
+					}
+					for _, helpers := range []int{1, 3, 7} {
+						got, _, err := encode(m, o, 0, helpers)
+						if err != nil || !bytes.Equal(got, want) {
+							t.Errorf("%s, %d helpers: another file (%v)", what, helpers, err)
+						}
+
+					}
+
+				}
+			}
+		}
+	}
+
+	// The limits in small steps: room for a tile more, but not for what is
+	// needed after it, would be a narrow range of them.
+	small := testutil.Natural(200, 130, 4)
+	for _, o := range []Options{{Compression: Deflate}, {Compression: LZW}, {Compression: JPEG, Quality: 95}} {
+		for _, o.Pyramid = range []bool{false, true} {
+			o.Tile = 32
+			for limit := int64(300 << 10); limit < 4<<20; limit += limit / 40 {
+				want, alone, err := encode(small, o, limit, 0)
+				got, peak, err2 := encode(small, o, limit, 3)
+				if (err == nil) != (err2 == nil) || err == nil && !bytes.Equal(got, want) {
+					t.Errorf("%+v, limit %d: %v with helpers, %v without", o, limit, err2, err)
+				}
+				if peak > max(alone, limit/2) && err2 == nil {
+					t.Errorf("%+v, limit %d: %d bytes reserved at the peak, %d without helpers", o, limit, peak, alone)
+				}
+			}
+		}
+	}
+	o := Options{Compression: Deflate, Tile: 64, Pyramid: true}
+	want, _, err := encode(colour, o, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, helpers := range []int{1, 3} {
+		for limit := 0; limit < len(want); limit += len(want) / 20 {
+			env := pipeline.NewEnv(0, t.TempDir())
+			env.SetHelpers(helpers)
+			if err := Encode(&wtFailWriter{left: limit}, opaqueSource{testutil.ChoppedEnv(colour, 37, env)}, &o); err == nil {
+				t.Errorf("a writer that fails after %d bytes: no error", limit)
+			}
+			wtCheckClean(t, "a failing writer", env)
+		}
+		for strips := 0; strips < h/37; strips += 2 {
+			for _, fail := range []bool{false, true} {
+				env := pipeline.NewEnv(0, t.TempDir())
+				env.SetHelpers(helpers)
+				func() {
+					defer func() {
+						if v := recover(); (v != nil) != fail {
+							t.Errorf("a source that ends after %d strips: panic %v", strips, v)
+						}
+					}()
+					if err := Encode(&bytes.Buffer{}, &endingSource{testutil.ChoppedEnv(colour, 37, env), strips, fail}, &o); err == nil {
+						t.Errorf("a source that ends after %d strips: no error", strips)
+					}
+				}()
+				wtCheckClean(t, "a source that ends", env)
+			}
+		}
+	}
 }

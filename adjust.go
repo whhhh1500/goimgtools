@@ -295,8 +295,8 @@ type TrimOptions struct {
 //
 // Which edges go is only known once the whole image has been seen: it is
 // kept in working storage (a temporary file beyond its share of the limit)
-// and read once more. For the same reason OutputSize reads the pixels when
-// the recipe has a Trim.
+// and read once more. For the same reason OutputSize does the operations
+// before a Trim and reads the pixels when the recipe has one.
 func (m *Image) Trim(threshold float64, opts ...TrimOptions) *Image {
 	m.atMostOne("Trim", len(opts))
 	if !(threshold >= 0 && threshold <= 255) {

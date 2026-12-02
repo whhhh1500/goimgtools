@@ -265,6 +265,29 @@ func dropAlpha(dst, src []byte, bps int) {
 	}
 }
 
+// hasAlpha reports whether a colour of pal is not opaque.
+func hasAlpha(pal color.Palette) bool {
+	for _, c := range pal {
+		if _, _, _, a := c.RGBA(); a != 0xffff {
+			return true
+		}
+	}
+	return false
+}
+
+// fillLUT sets lut to the colours of pal, not multiplied by their alpha, and
+// to opaque black past its end (the colour the colour map of a palette
+// image gives those).
+func fillLUT(lut *[256][4]uint8, pal color.Palette) {
+	for i := range lut {
+		lut[i] = [4]uint8{3: 0xff}
+		if i < len(pal) {
+			c := color.NRGBAModel.Convert(pal[i]).(color.NRGBA)
+			lut[i] = [4]uint8{c.R, c.G, c.B, c.A}
+		}
+	}
+}
+
 // genericRow writes row y of m as 8-bit RGBA, the way the reference
 // encoder's At() loop does. RGBA64At is by contract the same value as
 // At().RGBA() without the interface allocation.
@@ -320,9 +343,11 @@ func writePix(w io.Writer, pix []byte, nrows, length, stride int) error {
 // Gray16, RGBA, NRGBA, RGBA64 and NRGBA64 strips keep their pixel format,
 // every other pixel type is written as 8-bit RGBA through At().RGBA(). The
 // differences: an image known to be opaque (pipeline.IsOpaque) is written as
-// RGB, without the alpha the reference writes, as libtiff's writers do;
-// and an image wider or taller than 65535 gets its size written as a LONG,
-// where the reference truncates it to a SHORT.
+// RGB, without the alpha the reference writes, as libtiff's writers do; an
+// image whose palette has colours that are not opaque is written as RGBA
+// (unassociated alpha), where the reference loses their alpha; and an image
+// wider or taller than 65535 gets its size written as a LONG, where the
+// reference truncates it to a SHORT.
 //
 // The file is a single strip of pixel data followed by the directory, with
 // the directory's offset in the header. Uncompressed rows go straight to w.
@@ -388,6 +413,13 @@ func Encode(w io.Writer, src pipeline.Source, o *Options) error {
 	if rgb {
 		bpp = bpp / 4 * 3
 	}
+	// A TIFF palette has no alpha: an image whose palette has some is
+	// written as RGBA, its colours looked up in lut.
+	var lut *[256][4]uint8
+	p0, paletted := first.(*image.Paletted)
+	if paletted && !pipeline.IsOpaque(src) && hasAlpha(p0.Palette) {
+		paletted, bpp, lut = false, 4, new([256][4]uint8)
+	}
 	rowLen := int64(dx) * int64(bpp)
 	// imageLen is the length of the pixel data in bytes.
 	// The offset of the IFD is imageLen + 8 header bytes.
@@ -396,7 +428,6 @@ func Encode(w io.Writer, src pipeline.Source, o *Options) error {
 		return errTooLarge
 	}
 
-	_, paletted := first.(*image.Paletted)
 	predict := o != nil && o.Predictor && compression != cNone && !paletted
 	// The rows of a strip: all of them, or about stripBytes of data in a
 	// large compressed image.
@@ -416,7 +447,7 @@ func Encode(w io.Writer, src pipeline.Source, o *Options) error {
 		defer env.Budget.Release(int64(dx) * int64(inBpp))
 		wide = make([]byte, dx*inBpp)
 	}
-	if swap || generic || rgb {
+	if swap || generic || rgb || lut != nil {
 		n := int64(max(1, min(dy, encChunk/int(rowLen))))
 		if err := env.Budget.Reserve(n*rowLen, "tiff rows"); err != nil {
 			return err
@@ -538,16 +569,23 @@ func Encode(w io.Writer, src pipeline.Source, o *Options) error {
 		pix, stride, _ := encPix(m)
 		if p, ok := m.(*image.Paletted); ok && len(p.Palette) > len(pal) {
 			pal = p.Palette
+			if lut != nil {
+				fillLUT(lut, pal)
+			}
 		}
 		switch {
 		case sb.Dy() == 0:
-		case !swap && !generic && !rgb:
+		case !swap && !generic && !rgb && lut == nil:
 			err = writePix(dst, pix, sb.Dy(), int(rowLen), stride)
 		default:
 			fill := 0
 			for y := 0; y < sb.Dy() && err == nil; y++ {
 				row := conv[fill : fill+int(rowLen)]
 				switch {
+				case lut != nil:
+					for x, i := range pix[y*stride:][:dx] {
+						copy(row[4*x:4*x+4], lut[i][:])
+					}
 				case rgb && swap:
 					swap16(wide, pix[y*stride:y*stride+dx*inBpp])
 					dropAlpha(row, wide, 2)
@@ -625,6 +663,10 @@ func Encode(w io.Writer, src pipeline.Source, o *Options) error {
 
 	switch first.(type) {
 	case *image.Paletted:
+		if lut != nil {
+			extraSamples = 2 // Unassociated alpha.
+			break
+		}
 		photometricInterpretation = pPaletted
 		samplesPerPixel = 1
 		bitsPerSample = []uint32{8}

@@ -1004,8 +1004,9 @@ func (d *decoder) lz77Param(symbol uint32) (uint32, error) {
 
 // Decoder decodes one VP8L image row by row.
 type Decoder struct {
-	d    decoder
-	w, h int32
+	d     decoder
+	w, h  int32
+	alpha bool // see HasAlpha
 
 	started     bool
 	nTransforms int
@@ -1044,10 +1045,11 @@ func (z *Decoder) DecodeHeader() (w, h int, err error) {
 		return 0, 0, err
 	}
 	height++
-	_, err = d.read(1) // Read and ignore the hasAlpha hint.
+	alpha, err := d.read(1) // The hasAlpha hint, for the caller (HasAlpha).
 	if err != nil {
 		return 0, 0, err
 	}
+	z.alpha = alpha != 0
 	version, err := d.read(3)
 	if err != nil {
 		return 0, 0, err
@@ -1058,6 +1060,10 @@ func (z *Decoder) DecodeHeader() (w, h int, err error) {
 	z.w, z.h = int32(width), int32(height)
 	return int(width), int(height), nil
 }
+
+// HasAlpha is what the header says of the alpha: false when every pixel is
+// opaque. It is a hint: NextRow gives the alpha coded whatever it says.
+func (z *Decoder) HasAlpha() bool { return z.alpha }
 
 // SetSize sets the image size for a bit-stream that has no header (the alpha
 // plane of a lossy image). Both must be in [1, 16384].

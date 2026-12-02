@@ -41,6 +41,9 @@ func TestTIFFCompression(t *testing.T) {
 	imgs := testutil.Images(523, 397)
 	photo := photoLike(700, 520) // 1.4MB of RGBA
 	imgs["photo"] = toNRGBA(photo)
+	// Written with its palette, without the predictor; the other one, with
+	// transparency in its palette, is written as RGBA.
+	imgs["paletted-opaque"] = opaquePalette(imgs["paletted"])
 	sizes := map[string]int{}
 	for name, m := range imgs {
 		// The pixels as stored without compression.
@@ -64,8 +67,7 @@ func TestTIFFCompression(t *testing.T) {
 					}
 				}
 				strips, pred := tiffStrips(t, data)
-				_, paletted := m.(*image.Paletted)
-				if want := uint16(0); p && !paletted {
+				if want := uint16(0); p && name != "paletted-opaque" {
 					if pred != 2 {
 						t.Errorf("%s %v: Predictor %d, want 2", name, c, pred)
 					}

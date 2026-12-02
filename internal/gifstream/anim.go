@@ -286,11 +286,11 @@ type AnimWriter struct {
 	frames int
 	closed bool
 	err    error
-	// probe codes a frame to count its bytes (codedSize): one encoder for
-	// every trial, its LZW tables used again.
-	probe   *encoder
-	counted byteCounter
-	effort  int
+	effort int
+	// probes code frames to count their bytes (codedSize), one for each
+	// trial made at a time on the helpers of env (see shareTrials).
+	probes []*probe
+	env    *pipeline.Env
 }
 
 // NewAnimWriter checks cfg and writes the header, the logical screen

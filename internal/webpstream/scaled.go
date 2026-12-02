@@ -188,6 +188,7 @@ func (s *source) nextScaledLossless() (image.Image, error) {
 	copy(pix, s.sy.q)
 	s.sy.drop(n)
 	unpremultiply(pix)
+	s.dropAlpha(pix)
 	y0 := s.y
 	s.y += n
 	return &image.NRGBA{Pix: pix, Stride: 4 * w, Rect: image.Rect(0, y0, w, s.y)}, nil

@@ -15,7 +15,9 @@
 //   - lossy images with an alpha channel (VP8X + ALPH) come out as
 //     *image.NYCbCrA strips; the alpha plane is read (uncompressed) or
 //     decoded (VP8L-compressed) row by row alongside the color data;
-//   - lossless (VP8L) images come out as *image.NRGBA strips.
+//   - lossless (VP8L) images come out as *image.NRGBA strips, opaque when
+//     their header says they have no alpha (x/image ignores it and keeps
+//     the alpha coded, which differs only in files whose header is wrong).
 //
 // The input has to be an io.ReaderAt: a lossy image is several
 // arithmetic-coded partitions that are consumed in parallel, and the alpha
@@ -92,7 +94,8 @@ type source struct {
 	// A lossy image.
 	lossy bool
 	vd    *vp8.Decoder
-	// Its alpha plane, if hasAlpha.
+	// hasAlpha: a lossy image has an alpha plane (the fields below), or
+	// the header of a lossless one says that it has alpha.
 	hasAlpha   bool
 	alphaOff   int64 // file offset of the alpha data, after the flags byte
 	alphaEnd   int64
@@ -396,15 +399,28 @@ func (s *source) vp8l(r io.ReaderAt, pos, avail int64, want image.Point) error {
 		// A small header followed by a huge VP8L chunk.
 		return errInvalidFormat
 	}
-	s.ld = ld
+	s.ld, s.hasAlpha = ld, ld.HasAlpha()
 	s.bounds = image.Rect(0, 0, w, h)
 	s.model = color.NRGBAModel
 	return nil
 }
 
 // Opaque reports whether the image is known to have no transparency: a
-// lossy image without an alpha chunk.
-func (s *source) Opaque() bool { return s.lossy && !s.hasAlpha }
+// lossy image without an alpha chunk, or a lossless one whose header says
+// it has none.
+func (s *source) Opaque() bool { return !s.hasAlpha }
+
+// dropAlpha makes the pixels of a lossless image whose header says it has
+// no alpha opaque, whatever alpha is coded, as dwebp and libvips leave it
+// out.
+func (s *source) dropAlpha(pix []byte) {
+	if s.hasAlpha {
+		return
+	}
+	for i := 3; i < len(pix); i += 4 {
+		pix[i] = 0xff
+	}
+}
 
 func (s *source) reserve(n int64, what string) error {
 	if err := s.env.Budget.Reserve(n, what); err != nil {
@@ -621,6 +637,7 @@ func (s *source) nextLossless() (image.Image, error) {
 		}
 		copy(s.band[(y-y0)*4*w:], row)
 	}
+	s.dropAlpha(s.band[:(y1-y0)*4*w])
 	s.y = y1
 	return &image.NRGBA{
 		Pix:    s.band[:(y1-y0)*4*w],

@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"slices"
 
 	"golang.org/x/image/draw"
 
@@ -30,10 +31,11 @@ type operation interface {
 type run struct {
 	// exifOrient is the EXIF orientation of the input, 1 to 8.
 	exifOrient int
-	// sizeOnly is set when only the size of the result is wanted
-	// (OutputSize): an operation that does not change it leaves the source
-	// alone.
-	sizeOnly bool
+	// sizing is set when only the size of the result is wanted
+	// (OutputSize), and then sizeOnly for the steps whose pixels it does
+	// not depend on (see before): an operation that does not change the
+	// size leaves the source alone.
+	sizing, sizeOnly bool
 	// maxPixels is the largest image a step may make (LimitOutputPixels);
 	// zero for no limit.
 	maxPixels int64
@@ -50,6 +52,46 @@ func (r *run) fits(w, h int) error {
 		return fmt.Errorf("%w: the chain makes an image of %dx%d, more than the limit of %d pixels (see LimitOutputPixels)", ErrPixelLimit, w, h, r.maxPixels)
 	}
 	return nil
+}
+
+// before sets sizeOnly for step i of list. When only the size is wanted, a
+// step need not make its pixels unless a step after it goes by them; and
+// one with another image that can be read only once does not, as that
+// image would be used up (the size may then not be that of the result).
+func (r *run) before(list []operation, i int) {
+	r.sizeOnly = r.sizing && (!sizedByPixels(list[i+1:]) || readsOnce(list[i]))
+}
+
+// sizedByPixels reports whether the size a step of list makes may depend on
+// the pixels: that of Trim, and of an operation of the caller's (but not
+// one made by Pixels).
+func sizedByPixels(list []operation) bool {
+	for _, op := range list {
+		switch o := op.(type) {
+		case trimOp, namedOp:
+			return true
+		case customOp:
+			if !o.pixels {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// readsOnce reports whether op has another image that can be read only
+// once (FromReader), or that has such an image itself.
+func readsOnce(op operation) bool {
+	var m *Image
+	switch o := op.(type) {
+	case compositeOp:
+		m = o.overlay
+	case joinOp:
+		m = o.mask
+	case booleanOp:
+		m = o.operand
+	}
+	return m != nil && (m.once || slices.ContainsFunc(m.chain, readsOnce))
 }
 
 // preShrunk says that the decoder has already reduced the image for the
@@ -519,7 +561,8 @@ type compositeOp struct {
 
 func (c compositeOp) apply(src pipeline.Source, r *run) (pipeline.Source, error) {
 	// The overlay changes neither the size nor the kind of the result, so
-	// asking for the size does not open (or use up) the overlay.
+	// asking for the size does not open the overlay, unless a step after
+	// this one goes by the pixels, and never uses one up.
 	if r.sizeOnly {
 		return src, nil
 	}
@@ -668,6 +711,7 @@ func applyOps(list []operation, src pipeline.Source, r *run, pre preShrunk) (_ p
 	for i := 0; i < len(list); {
 		var next pipeline.Source
 		var err error
+		r.before(list, i)
 		turn, end := turnsFrom(list, i, r)
 		z, resizeNext := resizeOp{}, false
 		if end < len(list) {

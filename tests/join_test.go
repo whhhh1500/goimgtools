@@ -2,11 +2,14 @@ package tests
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"image"
 	"image/color"
 	"testing"
 
 	. "github.com/whhhh1500/goimgtools"
+	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
 // TestJoin: each image lands in its cell, as large as the largest, at the
@@ -89,5 +92,41 @@ func TestJoinFromReader(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Error("another grid with FromReader images")
+	}
+}
+
+// TestJoinEnv: the images are read with the memory limit and the directory
+// for temporary files of the whole, to learn their size too.
+func TestJoinEnv(t *testing.T) {
+	dir := t.TempDir()
+	type opened struct {
+		limit int64
+		dir   string
+	}
+	var got []opened
+	src := FromSource(func(env *pipeline.Env) (pipeline.Source, error) {
+		got = append(got, opened{env.Budget.Limit(), env.TempDir})
+		return pipeline.FromImage(noisyPhoto(30, 20, false), env), nil
+	})
+	out, err := Join([]*Image{src, src}).MemoryLimit(5 << 20).TempDir(dir).PNG().ToBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := FromBytes(out).Metadata(); err != nil || info.Width != 60 || info.Height != 20 {
+		t.Errorf("the grid: %+v, %v", info, err)
+	}
+	if len(got) != 4 { // each for its size and for its pixels
+		t.Errorf("opened %d times", len(got))
+	}
+	for _, g := range got {
+		if g != (opened{5 << 20, dir}) {
+			t.Errorf("opened with a limit of %d and the directory %q", g.limit, g.dir)
+		}
+	}
+	// An image's own context ends reading it for its size.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Join([]*Image{src.Clone().Trim(10).WithContext(ctx)}).PNG().ToBytes(); !errors.Is(err, context.Canceled) {
+		t.Errorf("with a context that is done: %v", err)
 	}
 }

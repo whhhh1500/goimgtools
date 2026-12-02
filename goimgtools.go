@@ -231,9 +231,13 @@ func (m *Image) pixelLimit() int64 {
 // steps that can split their work: Resize, Blur, Sharpen, Modulate,
 // Rotate, JPEG encoding and PNG compression. The frames of an animated
 // WebP (Animated) are decoded and encoded on one core, so there every core
-// beyond the first is shared that way. However the work is split,
-// no more than n of the run's goroutines work at a time. Each extra thread costs a few strips of memory (under 1MB each),
-// counted in the memory limit. The output does not depend on it.
+// beyond the first is shared that way; so it is in the encoder of an
+// animated GIF, which starts once every frame has been read. However the
+// work is split, no more than n of the run's goroutines work at a time.
+// Each extra thread costs some memory, counted in the memory limit: most
+// often a few strips (under 1MB each), several MB where it compresses the
+// tiles of a TIFF (10MB reserved at most for all of them). The output does
+// not depend on it.
 func (m *Image) Threads(n int) *Image { m.threads = n; return m }
 
 // defaultThreads is what SetDefaultThreads was given; 0 stands for 1.

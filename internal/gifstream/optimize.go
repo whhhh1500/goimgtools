@@ -8,6 +8,7 @@ import (
 	"image/draw"
 	"io"
 	"math"
+	"sync/atomic"
 
 	"github.com/whhhh1500/goimgtools/internal/quant"
 	"github.com/whhhh1500/goimgtools/pipeline"
@@ -184,12 +185,13 @@ func EncodeAnimation(w io.Writer, env *pipeline.Env, o AnimOptions, next func() 
 	}
 	rows := &indexRows{src: q, cur: p0}
 	// What the picture shows after each frame, and room for the ways of
-	// writing a frame of changes (see bestFrame).
+	// writing a frame of changes (see waysOfIndices).
 	work := int64(fw) * int64(fh) * 4
 	if err := env.Budget.Reserve(work, "animation picture"); err != nil {
 		return err
 	}
 	defer env.Budget.Release(work)
+	defer aw.shareTrials(env)()
 	screen := make([]byte, fw*fh)
 	for i := range screen {
 		screen[i] = byte(max(ti, 0))
@@ -208,15 +210,18 @@ func EncodeAnimation(w io.Writer, env *pipeline.Env, o AnimOptions, next func() 
 			return fmt.Errorf("frame %d: %w", k+1, err)
 		}
 		bufs[0] = pix
-		ways := [][]byte{pix}
+		ways := []way{{pix, pal, ti}}
 		if k > 0 && cur.diff && ti >= 0 && prevDisposal == disposalNone && rect.Dx() > 0 {
 			// Unchanged pixels may also be written as what the picture
 			// shows: the same frame on screen.
-			ways = aw.waysOfIndices(rect, byte(ti), screen, fw, &bufs)
+			opaque, runs := waysOfIndices(rect, byte(ti), screen, fw, &bufs)
+			ways = append(ways, way{opaque, pal, ti}, way{runs, pal, ti})
 		}
-		if pix, info.ClearPolicy, err = aw.smallest(pal, false, rect, ti, ways); err != nil {
+		best, policy, err := aw.smallest(false, rect, ways)
+		if err != nil {
 			return fmt.Errorf("frame %d: %w", k+1, err)
 		}
+		pix, info.ClearPolicy = best.pix, policy
 		if err := aw.WriteFrame(&pixelsSource{rect: rect, pal: pal, pix: pix, env: env}, info); err != nil {
 			return fmt.Errorf("frame %d: %w", k+1, err)
 		}
@@ -255,17 +260,16 @@ func readFrame(f *frameRows, dst []byte) ([]byte, error) {
 	}
 }
 
-// waysOfIndices returns the ways a frame of changes, pix (in bufs[0]),
-// whose unchanged pixels are transparent, may be written: so, with no
-// transparency at all (the pixels the picture already shows), or with
+// waysOfIndices returns the other ways a frame of changes (in bufs[0]),
+// whose unchanged pixels are transparent, may be written: with no
+// transparency at all (the pixels the picture already shows), and with
 // transparency only over stretches of unchanged pixels of more than one
 // colour, which make runs the colours alone would not (as gifsicle's
 // optimizer does). All three show the same picture.
-func (aw *AnimWriter) waysOfIndices(r image.Rectangle, ti byte, screen []byte, sw int, bufs *[3][]byte) [][]byte {
+func waysOfIndices(r image.Rectangle, ti byte, screen []byte, sw int, bufs *[3][]byte) (opaque, runs []byte) {
 	pix := bufs[0]
-	n := len(pix)
-	opaque := append(bufs[1][:0], pix...)
-	runs := append(bufs[2][:0], pix...)
+	opaque = append(bufs[1][:0], pix...)
+	runs = append(bufs[2][:0], pix...)
 	bufs[1], bufs[2] = opaque, runs
 	w := r.Dx()
 	same, start := 0, 0
@@ -294,7 +298,7 @@ func (aw *AnimWriter) waysOfIndices(r image.Rectangle, ti byte, screen []byte, s
 			runs[i] = shown
 		}
 	}
-	return [][]byte{pix, opaque[:n], runs[:n]}
+	return opaque, runs
 }
 
 // clearPolicies are the fractions (in 1/256) of the pixels per code when
@@ -302,67 +306,131 @@ func (aw *AnimWriter) waysOfIndices(r image.Rectangle, ti byte, screen []byte, s
 // policy 0 is the encoder of compress/lzw, which clears it when it fills.
 var clearPolicies = [...]uint32{0, 0, 128, 192, 224}
 
-// smallest returns the way of writing a frame that codes smallest, and the
-// clear policy (lossless only) it codes smallest with; local says the
-// palette is the frame's own, whose table is counted.
-func (aw *AnimWriter) smallest(pal color.Palette, local bool, r image.Rectangle, ti int, ways [][]byte) ([]byte, int, error) {
-	var best []byte
-	bestPolicy, bestSize := 0, -1
-	policies := len(clearPolicies)
-	if aw.effort >= 1 && aw.effort <= 8 {
-		policies = 1 // compress/lzw's alone
+// way is a way of writing a frame: its pixels, their palette and the
+// transparent index (-1 for none).
+type way struct {
+	pix []byte
+	pal color.Palette
+	ti  int
+}
+
+// maxWays is how many ways of writing a frame there are at most.
+const maxWays = 3
+
+// probe codes frames to count their bytes (codedSize). A new encoder for
+// each trial took a table of 64KB each time (some fifteen a frame); this
+// one keeps its tables.
+type probe struct {
+	e       *encoder
+	counted byteCounter
+}
+
+// About what a probe takes up, without loss and with.
+const (
+	probeBytes      = 150 << 10
+	lossyProbeBytes = 300 << 10
+)
+
+// shareTrials makes the probes: one, and one for each helper of env, as far
+// as there are trials for them and half the memory limit has room (the
+// palette search may need more as the frames are read). The function it
+// returns gives back what they take.
+func (aw *AnimWriter) shareTrials(env *pipeline.Env) (done func()) {
+	need := int64(probeBytes)
+	if aw.e.lossy > 0 {
+		need = lossyProbeBytes
 	}
-	for _, way := range ways {
-		for policy := 0; policy < policies; policy++ {
-			if policy > 0 && aw.e.lossy > 0 {
+	aw.env = env
+	b, held := env.Budget, int64(0)
+	for n := min(env.Helpers()+1, maxWays*aw.policies()); len(aw.probes) < n; {
+		if len(aw.probes) > 0 { // the first is made in any case
+			if b.Used()+need > b.Limit()/2 || b.Reserve(need, "gif trial") != nil {
 				break
 			}
-			size, err := aw.codedSize(pal, local, r, ti, way, policy, bestSize)
-			if err != nil {
-				return nil, 0, err
+			held += need
+		}
+		p := new(probe)
+		p.e = newEncoder(&p.counted, aw.e.width, aw.e.height, nil)
+		aw.probes = append(aw.probes, p)
+	}
+	return func() { b.Release(held) }
+}
+
+// policies is how many of clearPolicies are tried.
+func (aw *AnimWriter) policies() int {
+	if aw.e.lossy > 0 || aw.effort >= 1 && aw.effort <= 8 {
+		return 1 // compress/lzw's alone
+	}
+	return len(clearPolicies)
+}
+
+// smallest returns the one of the ways of writing a frame that codes
+// smallest (the first of them, if several do), and the clear policy
+// (lossless only) it codes smallest with; local says that the palettes are
+// the frame's own, whose table is counted. The trials are made at the same
+// time, as far as there are probes and helpers. One stops when it comes to
+// more than the smallest so far, but not when it is as small: so the first
+// of the smallest is found whichever trial is done first.
+func (aw *AnimWriter) smallest(local bool, r image.Rectangle, ways []way) (way, int, error) {
+	policies := aw.policies()
+	n := len(ways) * policies
+	var sizes [maxWays * len(clearPolicies)]int
+	var errs [len(sizes)]error
+	var next, least atomic.Int64 // least is 0 until there is a size
+	aw.env.Parallel(min(n, len(aw.probes)), func(k int) {
+		for i := int(next.Add(1)) - 1; i < n; i = int(next.Add(1)) - 1 {
+			limit := 0
+			if l := least.Load(); l > 0 {
+				limit = int(l) + 1
 			}
-			if bestSize < 0 || size < bestSize {
-				best, bestPolicy, bestSize = way, policy, size
+			sizes[i], errs[i] = aw.codedSize(aw.probes[k], ways[i/policies], local, r, i%policies, limit)
+			for l := least.Load(); l == 0 || int64(sizes[i]) < l; l = least.Load() {
+				if least.CompareAndSwap(l, int64(sizes[i])) {
+					break
+				}
 			}
 		}
+	})
+	best := 0
+	for i := range n {
+		if errs[i] != nil {
+			return way{}, 0, errs[i]
+		}
+		if sizes[i] < sizes[best] {
+			best = i
+		}
 	}
-	return best, bestPolicy, nil
+	return ways[best/policies], best % policies, nil
 }
 
 // boundTrials lets codedSize stop at its limit; tests turn it off to
 // compare.
 var boundTrials = true
 
-// codedSize is how many bytes the pixels of a frame take, coded as
+// codedSize is how many bytes the pixels of a frame take, coded by p as
 // AnimWriter codes them; or, when limit is positive and they come to at
 // least that many, some number not below it (the coding stops there:
 // the way cannot be the smallest).
-func (aw *AnimWriter) codedSize(pal color.Palette, local bool, r image.Rectangle, ti int, pix []byte, policy, limit int) (int, error) {
-	global := pal
+func (aw *AnimWriter) codedSize(p *probe, w way, local bool, r image.Rectangle, policy, limit int) (int, error) {
+	global := w.pal
 	if local {
 		global = nil
 	}
-	// A new encoder for each trial took a table of 64KB each time (some
-	// fifteen a frame); this one keeps its tables.
-	e := aw.probe
-	if e == nil {
-		e = newEncoder(&aw.counted, aw.e.width, aw.e.height, nil)
-		aw.probe = e
-	}
-	aw.counted.n = 0
+	e := p.e
+	p.counted.n = 0
 	e.err, e.globalPalette, e.lossy, e.clearPolicy = nil, global, aw.e.lossy, policy
-	e.beginImage(pal, r, 0, 0, ti)
-	for len(pix) > 0 {
+	e.beginImage(w.pal, r, 0, 0, w.ti)
+	for pix := w.pix; len(pix) > 0; {
 		n := min(len(pix), 16<<10)
 		e.writePixels(pix[:n])
 		pix = pix[n:]
-		if limit > 0 && boundTrials && aw.counted.n >= limit {
+		if limit > 0 && boundTrials && p.counted.n >= limit {
 			break
 		}
 	}
 	e.endImage()
 	e.flush()
-	return aw.counted.n, e.err
+	return p.counted.n, e.err
 }
 
 // byteCounter counts what is written to it; it is a writer as the encoder
