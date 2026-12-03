@@ -68,8 +68,26 @@ func TestJPEGCompression(t *testing.T) {
 			if q >= 90 {
 				sub = jpegstream.Subsample444
 			}
+			// 16-bit grey is written as its high bytes, as grey: the same
+			// file as that of those bytes (it was colour under the tags of
+			// grey, which libtiff cannot read).
+			refSrc := m
+			if g16, ok := m.(*image.Gray16); ok {
+				g8 := image.NewGray(g16.Rect)
+				for i := range g8.Pix {
+					g8.Pix[i] = g16.Pix[2*i]
+				}
+				refSrc = g8
+				var b8 bytes.Buffer
+				if err := Encode(&b8, testutil.Chopped(g8, 7), &Options{Compression: JPEG, Quality: q}); err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(b8.Bytes(), buf.Bytes()) {
+					t.Errorf("%s q%d: not the file of its high bytes as 8-bit grey", name, q)
+				}
+			}
 			var ref bytes.Buffer
-			if err := jpegstream.Encode(&ref, testutil.Chopped(m, 64), &jpegstream.Options{Quality: q, Subsampling: sub}); err != nil {
+			if err := jpegstream.Encode(&ref, testutil.Chopped(refSrc, 64), &jpegstream.Options{Quality: q, Subsampling: sub}); err != nil {
 				t.Fatal(err)
 			}
 			got, want := decodeAll(t, buf.Bytes(), false), decodeAll(t, ref.Bytes(), true)

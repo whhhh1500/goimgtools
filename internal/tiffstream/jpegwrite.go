@@ -282,13 +282,34 @@ func (f *rowFeed) next() image.Image {
 		if cb.Max.Y <= f.until {
 			m := f.cur
 			f.cur, f.pos = nil, cb.Max.Y
-			return m
+			return gray8(m)
 		}
 		head := subImage(f.cur, image.Rect(cb.Min.X, cb.Min.Y, cb.Max.X, f.until))
 		f.cur, f.pos = subImage(f.cur, image.Rect(cb.Min.X, f.until, cb.Max.X, cb.Max.Y)), f.until
-		return head
+		return gray8(head)
 	}
 	return nil
+}
+
+// gray8 makes a 16-bit grey strip 8-bit, the high byte of each sample as for
+// tiles: the JPEG encoder takes only 8-bit strips for grey, and would write
+// a 16-bit one as colour under the tags of grey. The strip may be the
+// caller's image, so the samples are copied.
+func gray8(m image.Image) image.Image {
+	p, ok := m.(*image.Gray16)
+	if !ok {
+		return m
+	}
+	r := p.Rect
+	g := image.NewGray(r)
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		src := p.Pix[p.PixOffset(r.Min.X, y):][:2*r.Dx()]
+		dst := g.Pix[g.PixOffset(r.Min.X, y):][:r.Dx()]
+		for x := range dst {
+			dst[x] = src[2*x]
+		}
+	}
+	return g
 }
 
 // subImage is the part r of a strip.

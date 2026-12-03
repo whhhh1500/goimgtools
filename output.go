@@ -276,7 +276,9 @@ func (m *Image) PNM() *Image { m.format, m.options = "pnm", nil; return m }
 // colour-mapped for one of at most 256 colours, otherwise true colour, 24
 // bits when the image is known to be opaque and 32 with alpha otherwise;
 // as Pillow writes it with compression "tga_rle" and orientation 1, to the
-// byte.
+// byte, but for a palette with transparency: its colour map has 32-bit
+// entries to keep the transparency, which Pillow drops (and Pillow 12.1
+// cannot read such a map; ffmpeg can).
 func (m *Image) TGA() *Image { m.format, m.options = "tga", nil; return m }
 
 // ICNSOptions are the optional settings of ICNS.

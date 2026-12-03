@@ -3,7 +3,8 @@
 // grey images, run-length compressed or not, stored from either corner, a
 // band of rows at a time. Files are written run-length compressed from the
 // top row down, as Pillow writes them with compression "tga_rle" and
-// orientation 1, to the byte.
+// orientation 1, to the byte, but for a palette with transparency: its
+// colour map has 32-bit entries, where Pillow drops the transparency.
 package tgastream
 
 import (

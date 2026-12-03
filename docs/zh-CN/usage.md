@@ -125,7 +125,7 @@ err := goimgtools.Open("in.jpg").
 | `GIF(GIFOptions{Colors, NoDither, FixedPalette, Lossy, Effort})` | 最多 256 色，按图像内容选取；`FixedPalette` 改用标准库的固定调色板；`Effort` 1（最快）到 9（默认：调色板细化三遍，动图每帧试五种编码）在时间与大小之间取舍 |
 | `BMP()` | |
 | `QOI()` | QOI（"Quite OK Image"）：无损、8 位、RGB 或 RGBA，读写速度接近直接复制像素；文件与参考编码器相同（与 Pillow 相同，只是颜色空间标为 sRGB） |
-| `TGA()` | Truevision TGA（Targa），游戏贴图常用：RLE 压缩、自上而下；灰度、调色板（至多 256 色）或真彩（不透明 24 位，带透明 32 位）；与 Pillow 以 compression `"tga_rle"`、orientation 1 写出的文件逐字节相同 |
+| `TGA()` | Truevision TGA（Targa），游戏贴图常用：RLE 压缩、自上而下；灰度、调色板（至多 256 色）或真彩（不透明 24 位，带透明 32 位）；与 Pillow 以 compression `"tga_rle"`、orientation 1 写出的文件逐字节相同；带透明的调色板例外，其调色板项为 32 位以保留透明（Pillow 会丢掉透明，且 Pillow 12.1 读不了这样的调色板，ffmpeg 能读） |
 | `ToProfile(icc)` | 把颜色转换到 ICC 配置 `icc` 的色彩空间（须是由原色与色调曲线描述的 RGB 配置：`ProfileDisplayP3()`、`ProfileAdobeRGB()` 或文件中的），并随输出写入；输入有自己的配置时直接从它转换，sRGB 表现不了的颜色得以保留；与 LittleCMS 相差不超过 1 级 |
 | `ICNS(ICNSOptions{Sizes, CompressionLevel})` | macOS 图标：不超过原图的各标准尺寸（或给 `Sizes`，取自 16、32、64、128、256、512、1024）的正方形 PNG，图像按比例放入、居中，四周透明；每张同时充当一半尺寸的 Retina 图；带目录，同 iconutil 的写法；PNG 默认 9 级，可由 `CompressionLevel` 另定（7 级约快四倍，文件大一成左右） |
 | `Pages(images).PDF()` | 多页 PDF，每张图一页、按顺序，各自按自己的配方在写到它那一页时读取（内存只占一页）；命令行 `goimgtools pages a.jpg b.png out.pdf` |
