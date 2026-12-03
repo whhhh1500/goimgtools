@@ -260,6 +260,17 @@ func (d *decoder) scanRow(my int) error {
 					if bx*8 >= d.width || by*8 >= d.height {
 						continue
 					}
+					// In a scan of one component an MCU is one block, and
+					// only the blocks within the image are coded: the
+					// restart interval counts those (section A.2.2), so a
+					// marker can come between the blocks of an MCU of the
+					// frame.
+					if d.ri > 0 && mcu > 0 && mcu%d.ri == 0 {
+						if err := d.restart(&expectedRST, &dc); err != nil {
+							return err
+						}
+					}
+					mcu++
 				}
 
 				// Load the previous partially decoded coefficients, if
@@ -422,34 +433,46 @@ func (d *decoder) scanRow(my int) error {
 				}
 			} // for j
 		} // for i
+		if nComp == 1 {
+			continue // counted block by block above
+		}
 		mcu++
 		if d.ri > 0 && mcu%d.ri == 0 && mcu < mxx*myy {
-			// For well-formed input, the RST[0-7] restart marker follows
-			// immediately. For corrupt input, call findRST to try to
-			// resynchronize.
-			if err := d.readFull(d.tmp[:2]); err != nil {
+			if err := d.restart(&expectedRST, &dc); err != nil {
 				return err
-			} else if d.tmp[0] != 0xff || d.tmp[1] != expectedRST {
-				if err := d.findRST(expectedRST); err != nil {
-					return err
-				}
 			}
-			expectedRST++
-			if expectedRST == rst7Marker+1 {
-				expectedRST = rst0Marker
-			}
-			// Reset the Huffman decoder.
-			d.bits = bits{}
-			// Reset the DC components, as per section F.2.1.3.1.
-			dc = [maxComponents]int32{}
-			// Reset the progressive decoder state, as per section G.1.2.2.
-			d.eobRun = 0
 		}
 	} // for mx
 	st.mcu, st.expectedRST, st.dc, st.blockCount = mcu, expectedRST, dc, blockCount
 	if d.idct != nil {
 		return d.idctRow()
 	}
+	return nil
+}
+
+// restart reads the RST marker that ends a restart interval and resets the
+// decoder for the next one.
+func (d *decoder) restart(expectedRST *uint8, dc *[maxComponents]int32) error {
+	// For well-formed input, the RST[0-7] restart marker follows
+	// immediately. For corrupt input, call findRST to try to
+	// resynchronize.
+	if err := d.readFull(d.tmp[:2]); err != nil {
+		return err
+	} else if d.tmp[0] != 0xff || d.tmp[1] != *expectedRST {
+		if err := d.findRST(*expectedRST); err != nil {
+			return err
+		}
+	}
+	*expectedRST++
+	if *expectedRST == rst7Marker+1 {
+		*expectedRST = rst0Marker
+	}
+	// Reset the Huffman decoder.
+	d.bits = bits{}
+	// Reset the DC components, as per section F.2.1.3.1.
+	*dc = [maxComponents]int32{}
+	// Reset the progressive decoder state, as per section G.1.2.2.
+	d.eobRun = 0
 	return nil
 }
 

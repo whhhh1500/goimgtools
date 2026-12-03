@@ -507,14 +507,18 @@ func (s *stream) openBlock(i, j int) (err error) {
 		}
 		s.br = io.NewSectionReader(d.r, offset, n)
 		s.blockLen = n
-	case cG3:
-		inv := d.firstVal(tPhotometricInterpretation) == pWhiteIsZero
+	case cG3, cG4:
+		// Like libtiff, a black run decodes to 1 bits and a white run to 0
+		// bits whatever the photometric interpretation, which then says
+		// what the bits mean: the usual fax file says WhiteIsZero, while
+		// Pillow and libvips write BlackIsZero. (Invert makes the ccitt
+		// reader write a black run as 1 bits.)
+		mode := ccitt.Group3
+		if d.firstVal(tCompression) == cG4 {
+			mode = ccitt.Group4
+		}
 		order := ccittFillOrder(d.firstVal(tFillOrder))
-		s.br = ccitt.NewReader(io.NewSectionReader(d.r, offset, n), order, ccitt.Group3, blkW, blkH, &ccitt.Options{Invert: inv, Align: false})
-	case cG4:
-		inv := d.firstVal(tPhotometricInterpretation) == pWhiteIsZero
-		order := ccittFillOrder(d.firstVal(tFillOrder))
-		s.br = ccitt.NewReader(io.NewSectionReader(d.r, offset, n), order, ccitt.Group4, blkW, blkH, &ccitt.Options{Invert: inv, Align: false})
+		s.br = ccitt.NewReader(io.NewSectionReader(d.r, offset, n), order, mode, blkW, blkH, &ccitt.Options{Invert: true, Align: false})
 	case cLZW:
 		sr := io.NewSectionReader(d.r, offset, n)
 		if s.lz == nil {

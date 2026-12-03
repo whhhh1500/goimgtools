@@ -39,6 +39,8 @@
 - 文件头标明没有 alpha 的无损 WebP，不论由谁写出，都被当作可能有透明：`Metadata` 报告 `HasAlpha`，`EnsureAlpha(0.5)` 不起作用，`Blur` 用 `MethodLibvips` 时可能让它略微透明（alpha 为 253），写成的 TIFF 有四个通道。现在与 sharp 一样视为不透明，结果与同一张图的 PNG 相同：一张 400×267 的照片以 sigma 2.71 模糊后写成的 PNG 由 32,634 字节变为 29,297 字节，写成的 Deflate TIFF 由 272,722 字节变为 270,664 字节。这样的文件若仍编入了 alpha，则不采用，与 `dwebp` 相同。
 - 带 `FastShrinkOnLoad` 时，若内存上限接近能用的最低值，金字塔 TIFF 可能得出不同的图：某一层与原图、之前选中的层同时放不下时，会被跳过而改用另一层。现在只按文件头选层，选中的层在内存里取代原图：6000×4000 的金字塔缩到 700 宽，在 7MB 到 64MB 之间试过的各个上限下文件都相同（此前 8MB 与 10MB 各得出另一个结果）；缩到 1500 宽时，最低上限由 8MB 降为 7MB。默认上限下的输出不变。
 - 带透明的图写成金字塔 TIFF（`TIFFOptions.Pyramid`、`-tiff-pyramid`）时，各缩小层取四个像素的平均却不按 alpha 给颜色加权，透明像素的颜色因此渗到边缘：透明黑底上的黄色圆（红色 250），第一层边缘的红色平均只有 125、最低 63，看图软件读缩小层或用 `FastShrinkOnLoad` 时就会看到。现在与 libvips 一样按 alpha 给颜色加权：四张图（抠图、软边的奇数尺寸、alpha 各异、不透明）的每一层都与 sharp 逐字节相同。原尺寸那层、不透明的图，以及颜色已乘上 alpha 的图都不变。
+- 以 CCITT Group 3 或 Group 4 压缩、PhotometricInterpretation 为 BlackIsZero 的 TIFF（Pillow 与 libvips 都这样写）读出来是负片，黑白颠倒。现在按 libtiff 的方式读取各位，黑色游程为 1，再由 PhotometricInterpretation 决定它是黑还是白：这类文件读出的图与 Pillow、sharp 相同，传真文件（WhiteIsZero）不变。
+- 带重启标记、色度宽度减半（4:2:0、4:2:2）的渐进式 JPEG（Pillow 用 `restart_marker_blocks` 写出的就是这种）读不了（"missing 0xff00 sequence"）：只含一个分量的扫描中，重启间隔按整帧的 MCU 计数，而不是按该分量在图像范围内的块计数。现在这类文件解码出的像素与 Pillow 相同（试过 15 个，44×2 到 407×508，间隔 6 到 30 个 MCU），试过的另外 25 个带重启标记的 JPEG 也相同。基线 JPEG、灰度与 4:4:4 的不受影响。
 - 使用 Windows 换行的 PAM 文件，像素读取错位一个字节。
 - IIIF 瓦片（`TileIIIF`、`TileIIIF3`）设置 `Overlap` 时返回错误：其地址不支持重叠（文档此前已写明应为 0）。
 - 命令行：`-density 0` 不记录分辨率，与 `Density(0)` 相同（此前会保留输入的）；`-exif-copyright`、`-exif-artist`、`-exif-description` 的帮助中有一个词变成了制表符，`batch` 的帮助只列出了所处理格式的一部分。
