@@ -5,8 +5,10 @@
 // Package gifstream is Go's image/gif decoder (go1.27) changed to emit the
 // first frame as horizontal strips instead of one full-size image. Header,
 // extension, colour table and block parsing are the standard library's code,
-// unchanged, so the result is identical to gif.Decode's: the first frame
-// only, as *image.Paletted strips with the frame's bounds and palette.
+// unchanged, so the pixels are those of gif.Decode: the first frame, as
+// *image.Paletted strips with its palette. A frame smaller than the logical
+// screen is put at its place on it, the rest transparent (gif.Decode returns
+// the frame alone; see onScreen).
 //
 // Changes from the standard library are limited to: the streaming entry
 // point (Open / Next / Close), readImageDescriptor being split into
@@ -258,8 +260,9 @@ type stream struct {
 }
 
 // Open reads the GIF header and everything up to the first frame's pixel
-// data, and returns a Source that decodes that frame on demand, exactly as
-// gif.Decode would. env may be nil.
+// data, and returns a Source that decodes that frame on demand, as gif.Decode
+// would, on the logical screen (onScreen) and with the data left after its
+// last pixel skipped (finish). env may be nil.
 func Open(r io.Reader, env *pipeline.Env) (pipeline.Source, error) {
 	if env == nil {
 		env = pipeline.NewEnv(0, "")
@@ -291,7 +294,11 @@ func Open(r io.Reader, env *pipeline.Env) (pipeline.Source, error) {
 			}
 
 		case sImageDescriptor:
-			return d.openImage(env)
+			src, err := d.openImage(env)
+			if err != nil {
+				return nil, err
+			}
+			return onScreen(src.(*stream), d.width, d.height), nil
 
 		case sTrailer:
 			return nil, fmt.Errorf("gif: missing image data")
@@ -637,21 +644,37 @@ func (s *stream) finish() error {
 	// before the LZW decoder saw an explicit end code), provided that
 	// the io.ReadFull call above successfully read len(m.Pix) bytes.
 	// See https://golang.org/issue/9856 for an example GIF.
+	//
+	// goimgtools: data left after the last pixel, more codes or more
+	// sub-blocks, is skipped up to the block terminator, and a file that
+	// ends there instead ends the frame, as Pillow reads it; gif.Decode
+	// reports too much image data, or the end of the file. Such files
+	// exist (the earth.gif of Tk's demos has both).
 	if n, err := lzwr.Read(d.tmp[256:257]); n != 0 || (err != io.EOF && err != io.ErrUnexpectedEOF) {
-		if err != nil {
-			return fmt.Errorf("gif: reading image data: %v", err)
-		}
-		return errTooMuch
+		return skipBlocks(br)
 	}
 
 	// In practice, some GIFs have an extra byte in the data sub-block
 	// stream, which we ignore. See https://golang.org/issue/16146.
 	if err := br.close(); err == errTooMuch {
-		return errTooMuch
-	} else if err != nil {
+		return skipBlocks(br)
+	} else if err != nil && err != io.ErrUnexpectedEOF {
 		return fmt.Errorf("gif: reading image data: %v", err)
 	}
 	return nil
+}
+
+// skipBlocks skips the sub-blocks of image data that follow the last pixel,
+// up to the block terminator or the end of the file.
+func skipBlocks(br *blockReader) error {
+	for br.err == nil {
+		br.i = br.j
+		br.fill()
+	}
+	if br.err == io.EOF || br.err == io.ErrUnexpectedEOF {
+		return nil
+	}
+	return fmt.Errorf("gif: reading image data: %v", br.err)
 }
 
 // readInterlaced reads the whole interlaced frame into the spill buffer in

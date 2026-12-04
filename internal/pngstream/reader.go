@@ -961,6 +961,12 @@ func (d *decoder) parseChunk(atStart bool) error {
 		d.stage = dsSeenPLTE
 		return d.parsePLTE(length)
 	case "tRNS":
+		if d.cb == cbGA8 || d.cb == cbGA16 || d.cb == cbTCA8 || d.cb == cbTCA16 {
+			// goimgtools: not allowed with an alpha channel, and ignored,
+			// as Pillow reads such files (Tencent's APNG stickers carry
+			// one; image/png rejects them).
+			break
+		}
 		if cbPaletted(d.cb) {
 			if d.stage != dsSeenPLTE {
 				return chunkOrderError

@@ -421,7 +421,8 @@ func TestAnimLoopCountSingleFrame(t *testing.T) {
 
 // TestAnimTruncated cuts files short: at every length near the start, the
 // end and each frame's image descriptor, and at many lengths in between.
-// The pipeline must fail exactly where gif.DecodeAll fails.
+// The pipeline must fail exactly where gif.DecodeAll fails (as refDecodeAll
+// adapts it: the data after a frame's last pixel skipped).
 func TestAnimTruncated(t *testing.T) {
 	gifs, interlaced := animations()
 	rnd := rand.New(rand.NewSource(5))
@@ -436,7 +437,7 @@ func TestAnimTruncated(t *testing.T) {
 			}
 			failed := 0
 			for _, n := range cuts {
-				_, wantErr := gif.DecodeAll(bytes.NewReader(data[:n]))
+				_, wantErr := refDecodeAll(data[:n])
 				_, err := copyAnimation(data[:n], env)
 				if (err != nil) != (wantErr != nil) {
 					t.Fatalf("%s cut at %d of %d: error %v, gif.DecodeAll: %v", name, n, len(data), err, wantErr)
@@ -454,7 +455,8 @@ func TestAnimTruncated(t *testing.T) {
 }
 
 // TestAnimCorrupted damages files at random places. Whether the result is
-// an error must agree with gif.DecodeAll, and so must what is decoded when
+// an error must agree with gif.DecodeAll (as refDecodeAll adapts it), and so
+// must what is decoded when
 // it is not.
 func TestAnimCorrupted(t *testing.T) {
 	gifs, interlaced := animations()
@@ -471,7 +473,7 @@ func TestAnimCorrupted(t *testing.T) {
 				bad := append([]byte(nil), data...)
 				at := rnd.Intn(len(bad))
 				bad[at] ^= byte(1 << rnd.Intn(8))
-				ref, wantErr := gif.DecodeAll(bytes.NewReader(bad))
+				ref, wantErr := refDecodeAll(bad)
 				got, err := copyAnimation(bad, env)
 				if env.Budget.Used() != 0 {
 					t.Fatalf("%s byte %d: %d bytes still reserved", name, at, env.Budget.Used())

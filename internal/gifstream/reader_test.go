@@ -35,6 +35,10 @@ func decodeStream(data []byte, env *pipeline.Env) (image.Image, int, error) {
 
 func collect(src pipeline.Source) (image.Image, int, error) {
 	b := src.Bounds()
+	if src.ColorModel() == color.NRGBAModel {
+		// A frame of 256 colours on a larger screen.
+		return collectNRGBA(src)
+	}
 	pal, ok := src.ColorModel().(color.Palette)
 	if !ok {
 		return nil, 0, fmt.Errorf("ColorModel is %T, want color.Palette", src.ColorModel())
@@ -77,12 +81,68 @@ func collect(src pipeline.Source) (image.Image, int, error) {
 	return out, strips, nil
 }
 
+// collectNRGBA is collect for NRGBA strips.
+func collectNRGBA(src pipeline.Source) (image.Image, int, error) {
+	b := src.Bounds()
+	out := image.NewNRGBA(b)
+	y, strips := b.Min.Y, 0
+	for {
+		s, err := src.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, strips, err
+		}
+		strips++
+		p, ok := s.(*image.NRGBA)
+		if !ok {
+			return nil, strips, fmt.Errorf("strip is %T", s)
+		}
+		sb := p.Bounds()
+		if sb.Min.X != b.Min.X || sb.Max.X != b.Max.X || sb.Min.Y != y || sb.Max.Y > b.Max.Y || sb.Dy() == 0 {
+			return nil, strips, fmt.Errorf("strip %v does not continue at row %d of %v", sb, y, b)
+		}
+		for ; y < sb.Max.Y; y++ {
+			copy(out.Pix[out.PixOffset(b.Min.X, y):][:4*b.Dx()], p.Pix[p.PixOffset(b.Min.X, y):][:4*b.Dx()])
+		}
+	}
+	if y != b.Max.Y {
+		return nil, strips, fmt.Errorf("strips end at row %d of %v", y, b)
+	}
+	if _, err := src.Next(); err != io.EOF {
+		return nil, strips, fmt.Errorf("Next after io.EOF: %v", err)
+	}
+	return out, strips, nil
+}
+
+// sameFrame reports whether got shows the source frame m at its place.
+func sameFrame(m *image.Paletted, got image.Image) bool {
+	if g, ok := got.(*image.Paletted); ok && g.Rect == m.Rect {
+		return bytes.Equal(g.Pix, m.Pix)
+	}
+	for y := m.Rect.Min.Y; y < m.Rect.Max.Y; y++ {
+		for x := m.Rect.Min.X; x < m.Rect.Max.X; x++ {
+			if color.NRGBAModel.Convert(got.At(x, y)) != color.NRGBAModel.Convert(m.At(x, y)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func same(want, got image.Image) error {
 	if reflect.TypeOf(want) != reflect.TypeOf(got) {
 		return fmt.Errorf("type %T, want %T", got, want)
 	}
 	if want.Bounds() != got.Bounds() {
 		return fmt.Errorf("bounds %v, want %v", got.Bounds(), want.Bounds())
+	}
+	if w, ok := want.(*image.NRGBA); ok {
+		if !bytes.Equal(w.Pix, got.(*image.NRGBA).Pix) {
+			return fmt.Errorf("pixels differ")
+		}
+		return nil
 	}
 	w, g := want.(*image.Paletted), got.(*image.Paletted)
 	if len(w.Palette) != len(g.Palette) {
@@ -99,12 +159,12 @@ func same(want, got image.Image) error {
 	return nil
 }
 
-// compare decodes data with gif.Decode and with the streaming decoder and
-// requires the same image, or an error from both. It reports whether the
-// reference decoded the data.
+// compare decodes data with the reference (gif.Decode as refDecode adapts
+// it) and with the streaming decoder and requires the same image, or an
+// error from both. It reports whether the reference decoded the data.
 func compare(t *testing.T, name string, data []byte) bool {
 	t.Helper()
-	want, werr := gif.Decode(bytes.NewReader(data))
+	want, werr := refDecode(data)
 	got, _, gerr := decodeStream(data, nil)
 	if (werr == nil) != (gerr == nil) {
 		t.Errorf("%s: gif.Decode error %v, stream error %v", name, werr, gerr)
@@ -304,7 +364,7 @@ func TestGenerated(t *testing.T) {
 		for i, v := range variants() {
 			name := fmt.Sprintf("%dx%d/%v", size.X, size.Y, v)
 			data, m := makeGIF(t, size.X, size.Y, v, int64(i))
-			want, err := gif.Decode(bytes.NewReader(data))
+			want, err := refDecode(data)
 			if err != nil {
 				t.Fatalf("%s: gif.Decode: %v", name, err)
 			}
@@ -313,7 +373,9 @@ func TestGenerated(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: Open: %v", name, err)
 			}
-			if got := pipeline.IsOpaque(src); got != !v.transparent {
+			// An offset frame leaves the rest of the screen transparent.
+			offset := m.Rect != image.Rect(0, 0, size.X, size.Y) // not at 1×1
+			if got := pipeline.IsOpaque(src); got != (!v.transparent && !offset) {
 				t.Errorf("%s: Opaque() = %t", name, got)
 			}
 			if pipeline.EnvOf(src) != env {
@@ -329,7 +391,7 @@ func TestGenerated(t *testing.T) {
 			if err := same(want, got); err != nil {
 				t.Errorf("%s: %v", name, err)
 			}
-			if !bytes.Equal(got.(*image.Paletted).Pix, m.Pix) || got.Bounds() != m.Bounds() {
+			if !sameFrame(m, got) || got.Bounds() != image.Rect(0, 0, size.X, size.Y) {
 				t.Errorf("%s: decoded image differs from the source image", name)
 			}
 			if size.Y > 600 && strips < 2 {
@@ -444,7 +506,8 @@ func handGIF(sw, sh, gctBits int, extra []byte, left, top, w, h int, fields byte
 
 // TestHandMade covers the inputs the encoder cannot produce: empty frames,
 // bad pixel values, wrong amounts of data, sloppy block terminators,
-// extensions and so on. Every case must agree with gif.Decode.
+// extensions and so on. Every case must agree with the reference (gif.Decode,
+// with the data after the last pixel skipped: refDecode).
 func TestHandMade(t *testing.T) {
 	pix := func(n, mod int) []byte {
 		p := make([]byte, n)
@@ -461,7 +524,7 @@ func TestHandMade(t *testing.T) {
 	type tc struct {
 		name string
 		data []byte
-		ok   bool // gif.Decode is expected to accept it
+		ok   bool // the reference is expected to accept it
 	}
 	netscape := append([]byte{sExtension, eApplication, 11}, "NETSCAPE2.0\x03\x01\x05\x00\x00"...)
 	comment := append([]byte{sExtension, eComment, 5}, "hello\x00"...)
@@ -488,7 +551,7 @@ func TestHandMade(t *testing.T) {
 		{"empty 0x5", handGIF(20, 10, 1, nil, 4, 2, 0, 5, 0, nil, 2, data(2, 0, 4), trailer), true},
 		{"empty 5x0", handGIF(20, 10, 1, nil, 4, 2, 5, 0, 0, nil, 2, data(2, 0, 4), trailer), true},
 		{"empty 5x0 interlaced", handGIF(20, 10, 1, nil, 4, 2, 5, 0, fInterlace, nil, 2, data(2, 0, 4), trailer), true},
-		{"empty with pixels", handGIF(20, 10, 1, nil, 0, 0, 0, 0, 0, nil, 2, data(2, 3, 4), trailer), false},
+		{"empty with pixels", handGIF(20, 10, 1, nil, 0, 0, 0, 0, 0, nil, 2, data(2, 3, 4), trailer), true},
 		{"empty beyond screen", handGIF(20, 10, 1, nil, 30, 0, 0, 0, 0, nil, 2, data(2, 0, 4), trailer), false},
 		{"empty screen", handGIF(0, 0, 1, nil, 0, 0, 0, 0, 0, nil, 2, data(2, 0, 4), trailer), true},
 		{"pixel out of range", handGIF(20, 10, 0, nil, 0, 0, 20, 10, 0, nil, 2, data(2, 200, 4), trailer), false},
@@ -497,17 +560,17 @@ func TestHandMade(t *testing.T) {
 		{"last pixel out of range", handGIF(20, 10, 0, nil, 0, 0, 20, 10, 0, nil, 2, append(lzwBlocks(2, append(pix(199, 2), 3), 255), 0), trailer), false},
 		{"not enough data", handGIF(20, 10, 1, nil, 0, 0, 20, 10, 0, nil, 2, data(2, 199, 4), trailer), false},
 		{"not enough data interlaced", handGIF(20, 10, 1, nil, 0, 0, 20, 10, fInterlace, nil, 2, data(2, 199, 4), trailer), false},
-		{"too much data", handGIF(20, 10, 1, nil, 0, 0, 20, 10, 0, nil, 2, data(2, 201, 4), trailer), false},
-		{"too much data interlaced", handGIF(20, 10, 1, nil, 0, 0, 20, 10, fInterlace, nil, 2, data(2, 201, 4), trailer), false},
+		{"too much data", handGIF(20, 10, 1, nil, 0, 0, 20, 10, 0, nil, 2, data(2, 201, 4), trailer), true},
+		{"too much data interlaced", handGIF(20, 10, 1, nil, 0, 0, 20, 10, fInterlace, nil, 2, data(2, 201, 4), trailer), true},
 		{"no data", handGIF(20, 10, 1, nil, 0, 0, 20, 10, 0, nil, 2, term, trailer), false},
 		{"lit width 1", handGIF(20, 10, 1, nil, 0, 0, 20, 10, 0, nil, 1, data(2, 200, 4), trailer), false},
 		{"lit width 9", handGIF(20, 10, 1, nil, 0, 0, 20, 10, 0, nil, 9, data(2, 200, 4), trailer), false},
 		{"lit width 8", handGIF(20, 10, 1, nil, 0, 0, 20, 10, 0, nil, 8, data(8, 200, 4), trailer), true},
 		{"extra block of 1", handGIF(20, 10, 1, nil, 0, 0, 20, 10, 0, nil, 2, append(lzwBlocks(2, pix(200, 4), 255), 1, 0x55, 0), trailer), true},
-		{"extra block of 2", handGIF(20, 10, 1, nil, 0, 0, 20, 10, 0, nil, 2, append(lzwBlocks(2, pix(200, 4), 255), 2, 0x55, 0x55, 0), trailer), false},
-		{"two extra blocks", handGIF(20, 10, 1, nil, 0, 0, 20, 10, 0, nil, 2, append(lzwBlocks(2, pix(200, 4), 255), 1, 0x55, 1, 0x55, 0), trailer), false},
-		{"extra block interlaced", handGIF(20, 10, 1, nil, 0, 0, 20, 10, fInterlace, nil, 2, append(lzwBlocks(2, pix(200, 4), 255), 2, 0x55, 0x55, 0), trailer), false},
-		{"no terminator", handGIF(20, 10, 1, nil, 0, 0, 20, 10, 0, nil, 2, lzwBlocks(2, pix(200, 4), 255), nil), false},
+		{"extra block of 2", handGIF(20, 10, 1, nil, 0, 0, 20, 10, 0, nil, 2, append(lzwBlocks(2, pix(200, 4), 255), 2, 0x55, 0x55, 0), trailer), true},
+		{"two extra blocks", handGIF(20, 10, 1, nil, 0, 0, 20, 10, 0, nil, 2, append(lzwBlocks(2, pix(200, 4), 255), 1, 0x55, 1, 0x55, 0), trailer), true},
+		{"extra block interlaced", handGIF(20, 10, 1, nil, 0, 0, 20, 10, fInterlace, nil, 2, append(lzwBlocks(2, pix(200, 4), 255), 2, 0x55, 0x55, 0), trailer), true},
+		{"no terminator", handGIF(20, 10, 1, nil, 0, 0, 20, 10, 0, nil, 2, lzwBlocks(2, pix(200, 4), 255), nil), true},
 		{"no image", append(handGIF(20, 10, 1, nil, 0, 0, 20, 10, 0, nil, 2, nil, nil)[:13+12], sTrailer), false},
 		{"unknown block", append(handGIF(20, 10, 1, nil, 0, 0, 20, 10, 0, nil, 2, nil, nil)[:13+12], 0x99), false},
 		{"unknown extension", handGIF(20, 10, 1, []byte{sExtension, 0x77, 0}, 0, 0, 20, 10, 0, nil, 2, data(2, 200, 4), trailer), false},
@@ -643,7 +706,7 @@ func TestInterlacedSpillsToDisk(t *testing.T) {
 		{interlaced: true, transparent: true, local: true, offset: true, colors: 37},
 	} {
 		data, m := makeGIF(t, 2000, 1500, v, 9)
-		want, err := gif.Decode(bytes.NewReader(data))
+		want, err := refDecode(data)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -653,11 +716,16 @@ func TestInterlacedSpillsToDisk(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Pull the first strip by hand to look at the spill.
-		if _, err := src.Next(); err != nil {
-			t.Fatal(err)
+		// Pull strips by hand, into the frame, to look at the spill.
+		s, ok := src.(*stream)
+		if !ok {
+			s = src.(*screenSource).s
 		}
-		s := src.(*stream)
+		for s.spill == nil {
+			if _, err := src.Next(); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if !s.spill.OnDisk() {
 			t.Errorf("%v: spill of %d bytes stayed in memory under a 1MB budget", v, s.spill.Size())
 		}
@@ -681,7 +749,7 @@ func TestInterlacedSpillsToDisk(t *testing.T) {
 		if err := same(want, got); err != nil {
 			t.Errorf("%v: %v", v, err)
 		}
-		if !bytes.Equal(got.(*image.Paletted).Pix, m.Pix) {
+		if !sameFrame(m, got) {
 			t.Errorf("%v: decoded image differs from the source image", v)
 		}
 		if left := dirEntries(t, dir); len(left) != 0 {

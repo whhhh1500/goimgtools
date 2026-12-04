@@ -204,14 +204,23 @@ func TestInputLimits(t *testing.T) {
 	if _, err := FromBytes(in).LimitInputPixels(120 * 300).JPEG().ToBytes(); err != nil {
 		t.Errorf("image at the pixel limit: %v", err)
 	}
-	// A GIF whose frame is empty decodes with the standard library; here it
-	// is reported instead of producing an empty file.
-	empty, _ := hex.DecodeString("47494638396101000100800000000000ffffff2c00000000000000000002012c003b")
+	// A GIF whose screen and frame are empty decodes with the standard
+	// library; here it is reported instead of producing an empty file.
+	empty, _ := hex.DecodeString("47494638396100000000800000000000ffffff2c00000000000000000002012c003b")
 	if _, err := gif.Decode(bytes.NewReader(empty)); err != nil {
 		t.Fatalf("the empty GIF is not valid for the standard library: %v", err)
 	}
 	if _, err := FromBytes(empty).JPEG().ToBytes(); err == nil {
 		t.Error("empty GIF frame: no error")
+	}
+	// An empty frame on a screen of 1×1 shows the screen, transparent.
+	empty[6], empty[8] = 1, 1
+	m, err := FromBytes(empty).ToImage()
+	if err != nil {
+		t.Fatalf("empty GIF frame on a 1×1 screen: %v", err)
+	}
+	if _, _, _, a := m.At(0, 0).RGBA(); m.Bounds() != image.Rect(0, 0, 1, 1) || a != 0 {
+		t.Errorf("empty GIF frame on a 1×1 screen: %v, alpha %d", m.Bounds(), a)
 	}
 }
 
