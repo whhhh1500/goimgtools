@@ -79,6 +79,40 @@ func rgbaPix(t *testing.T, m image.Image) []uint8 {
 	return nil
 }
 
+// TestEnlargeSmall: a small image enlarged many times over keeps a few
+// source rows, not the destination rows each source row reaches (a 16 x 16
+// image made 2000 high would have about 1000 of them open, 64MB), and is
+// still x/image's to the byte, with helpers too.
+func TestEnlargeSmall(t *testing.T) {
+	shareAll = true
+	defer func() { shareAll = false }()
+	for name, m := range testutil.Images(16, 13) {
+		for _, sz := range [][2]int{{2000, 1800}, {9, 1500}} {
+			want := image.NewRGBA(image.Rect(0, 0, sz[0], sz[1]))
+			draw.CatmullRom.Scale(want, want.Bounds(), m, m.Bounds(), draw.Src, nil)
+			for _, helpers := range []int{0, 3} {
+				env := pipeline.NewEnv(4<<20, t.TempDir())
+				env.SetHelpers(helpers)
+				sc, err := Scale(testutil.ChoppedEnv(m, 5, env), sz[0], sz[1], draw.CatmullRom)
+				if err != nil {
+					t.Fatalf("%s/%v/%d helpers: %v", name, sz, helpers, err)
+				}
+				got, err := pipeline.Collect(sc)
+				if err != nil {
+					t.Fatalf("%s/%v/%d helpers: %v", name, sz, helpers, err)
+				}
+				sc.Close()
+				if !bytes.Equal(rgbaPix(t, got), want.Pix) {
+					t.Errorf("%s/%v/%d helpers: pixels differ from x/image", name, sz, helpers)
+				}
+				if u := env.Budget.Used(); u != 0 {
+					t.Errorf("%s/%v/%d helpers: %d bytes still reserved", name, sz, helpers, u)
+				}
+			}
+		}
+	}
+}
+
 // TestSubImageSource checks a source whose bounds do not start at the origin.
 func TestSubImageSource(t *testing.T) {
 	full := testutil.Images(200, 160)["nrgba"].(*image.NRGBA)

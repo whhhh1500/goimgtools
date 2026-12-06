@@ -13,7 +13,9 @@
 // float64 quadruples between its two passes; here each source row is scaled
 // horizontally and added straight into the few destination rows it
 // contributes to, in the same order x/image adds them, so memory is a handful
-// of rows.
+// of rows. When the image grows down, a source row reaches many destination
+// rows; then the few source rows a destination row takes are kept instead,
+// and it is summed from them, in the same order.
 package resize
 
 import (
@@ -350,11 +352,23 @@ type scaler struct {
 	gband *image.Gray
 	// deep: a source of 16-bit samples gives 16-bit strips (RGBA64,
 	// Gray16), the values x/image's Scale gives such a destination.
-	deep       bool
-	band64     *image.RGBA64
-	gband16    *image.Gray16
-	n          int
-	reserved   int64
+	deep     bool
+	band64   *image.RGBA64
+	gband16  *image.Gray16
+	n        int
+	reserved int64
+	// gather: when the image grows down, the scaled source rows are kept
+	// (ring, gring: source row y in slot y % len) and each destination row
+	// is summed from them when its last one is in (into acc or gacc), with
+	// the same terms in the same order: far fewer rows than the destination
+	// rows open at once would be (a 16-pixel icon made 3000 high holds
+	// 1500 of them). used tells the source rows any destination row takes.
+	gather     bool
+	ring       [][][4]float64
+	gring      [][]float64
+	acc        [][4]float64
+	gacc       []float64
+	used       []bool
 	constAlpha bool
 	started    bool
 	done       bool
@@ -475,12 +489,44 @@ func newScaler(src pipeline.Source, dw, dh int, q *draw.Kernel, ew, eh float64, 
 		}
 		maxOpen = max(maxOpen, d-lo+1)
 	}
+	// Kept source rows: a destination row is summed once the source has
+	// reached the last contribution of it and of every row before it, and
+	// it needs its rows from its first contribution on.
+	keep := 1
+	for d, v := range s.vt.sources {
+		if v.i != v.j {
+			keep = max(keep, int(lasts[d]-s.vt.contribs[v.i].coord)+1)
+		}
+	}
+	s.gather = keep < maxOpen
 	accBytes := int64(maxOpen) * int64(dw) * fpp
-	if err := s.env.Budget.Reserve(accBytes, "resize accumulators"); err != nil {
+	what := "resize accumulators"
+	if s.gather {
+		accBytes = int64(keep+1)*int64(dw)*fpp + int64(sb.Dy())
+		what = "resize source rows"
+	}
+	if err := s.env.Budget.Reserve(accBytes, what); err != nil {
 		s.env.Budget.Release(s.reserved)
 		return nil, err
 	}
 	s.reserved += accBytes
+	if s.gather {
+		s.used = make([]bool, sb.Dy())
+		for _, c := range s.vt.contribs {
+			s.used[c.coord] = true
+		}
+		if s.gray {
+			s.gring, s.gacc = make([][]float64, keep), make([]float64, dw)
+			for i := range s.gring {
+				s.gring[i] = make([]float64, dw)
+			}
+		} else {
+			s.ring, s.acc = make([][][4]float64, keep), make([][4]float64, dw)
+			for i := range s.ring {
+				s.ring[i] = make([][4]float64, dw)
+			}
+		}
+	}
 
 	if s.gray {
 		s.grow = make([]float64, sb.Dx())
@@ -621,14 +667,14 @@ func (s *scaler) openRow(k int32) {
 // feed scales source row s.sy horizontally and adds it to the open rows.
 func (s *scaler) feed() error {
 	y := int32(s.sy)
+	used := s.gather && s.used[y]
 	// Open the destination rows whose first contribution is at or before y.
-	for d := s.dLo + len(s.opens); d < s.dh; d++ {
+	for d := s.dLo + len(s.opens); d < s.dh && !s.gather; d++ {
 		if s.first[d] > y {
 			break
 		}
 		s.openRow(s.vt.sources[d].i)
 	}
-	used := false
 	for i := range s.opens {
 		o := &s.opens[i]
 		if o.k < s.vt.sources[s.dLo+i].j && s.vt.contribs[o.k].coord == y {
@@ -662,6 +708,9 @@ func (s *scaler) feed() error {
 
 	// Horizontal pass: x/image's scaleX_*.
 	row, tmp, ca := s.row, s.tmp, s.constAlpha
+	if s.gather {
+		tmp = s.ring[int(y)%len(s.ring)]
+	}
 	if useSIMD && len(tmp) > 0 && len(s.hz.contribs) > 0 {
 		hpassSIMD(&tmp[0], &row[0], 0, &s.hz.sources[0], &s.hz.contribs[0], len(tmp), ca)
 	} else {
@@ -741,6 +790,12 @@ func (s *scaler) feedParts(strip subImager, y int32) {
 	}
 	ay := s.sb.Min.Y + int(y)
 	x0 := strip.(image.Image).Bounds().Min.X
+	stmp, gtmp := s.tmp, s.gtmp
+	if s.gather && s.gray {
+		gtmp = s.gring[int(y)%len(s.gring)]
+	} else if s.gather {
+		stmp = s.ring[int(y)%len(s.ring)]
+	}
 	s.env.Parallel(len(s.parts), func(k int) {
 		p := &s.parts[k]
 		if p.s1 <= p.s0 {
@@ -758,10 +813,10 @@ func (s *scaler) feedParts(strip subImager, y int32) {
 				for _, c := range s.hz.contribs[h.i:h.j] {
 					v += float64(p.grow[int(c.coord)-p.s0] * c.weight)
 				}
-				s.gtmp[x] = v * h.invTotalWeightFFFF
+				gtmp[x] = v * h.invTotalWeightFFFF
 			}
 			for _, t := range s.takers {
-				acc, tmp := t.o.g[p.x0:p.x1], s.gtmp[p.x0:p.x1]
+				acc, tmp := t.o.g[p.x0:p.x1], gtmp[p.x0:p.x1]
 				if useSIMD && len(tmp) > 0 {
 					vpassGraySIMD(&acc[0], &tmp[0], len(tmp), t.w)
 					continue
@@ -778,7 +833,7 @@ func (s *scaler) feedParts(strip subImager, y int32) {
 		}
 		ca := s.constAlpha
 		if useSIMD && p.x1 > p.x0 && len(s.hz.contribs) > 0 {
-			hpassSIMD(&s.tmp[p.x0], &p.row[0], p.s0, &s.hz.sources[p.x0], &s.hz.contribs[0], p.x1-p.x0, ca)
+			hpassSIMD(&stmp[p.x0], &p.row[0], p.s0, &s.hz.sources[p.x0], &s.hz.contribs[0], p.x1-p.x0, ca)
 		} else {
 			for x := p.x0; x < p.x1; x++ {
 				h := s.hz.sources[x]
@@ -790,7 +845,7 @@ func (s *scaler) feedParts(strip subImager, y int32) {
 						pg += float64(q[1] * c.weight)
 						pb += float64(q[2] * c.weight)
 					}
-					s.tmp[x] = [4]float64{pr * h.invTotalWeightFFFF, pg * h.invTotalWeightFFFF, pb * h.invTotalWeightFFFF, 1}
+					stmp[x] = [4]float64{pr * h.invTotalWeightFFFF, pg * h.invTotalWeightFFFF, pb * h.invTotalWeightFFFF, 1}
 				} else {
 					for _, c := range s.hz.contribs[h.i:h.j] {
 						q := &p.row[int(c.coord)-p.s0]
@@ -799,12 +854,12 @@ func (s *scaler) feedParts(strip subImager, y int32) {
 						pb += float64(q[2] * c.weight)
 						pa += float64(q[3] * c.weight)
 					}
-					s.tmp[x] = [4]float64{pr * h.invTotalWeightFFFF, pg * h.invTotalWeightFFFF, pb * h.invTotalWeightFFFF, pa * h.invTotalWeightFFFF}
+					stmp[x] = [4]float64{pr * h.invTotalWeightFFFF, pg * h.invTotalWeightFFFF, pb * h.invTotalWeightFFFF, pa * h.invTotalWeightFFFF}
 				}
 			}
 		}
 		for _, t := range s.takers {
-			acc, tmp := t.o.acc[p.x0:p.x1], s.tmp[p.x0:p.x1]
+			acc, tmp := t.o.acc[p.x0:p.x1], stmp[p.x0:p.x1]
 			if useSIMD && len(tmp) > 0 {
 				vpassSIMD(&acc[0], &tmp[0], len(tmp), t.w)
 				continue
@@ -830,6 +885,9 @@ func (s *scaler) feedGray(strip image.Image, y int32) {
 		s.lin.grayRow(s.grow)
 	}
 	row, tmp := s.grow, s.gtmp
+	if s.gather {
+		tmp = s.gring[int(y)%len(s.gring)]
+	}
 	for x, h := range s.hz.sources {
 		var p float64
 		for _, c := range s.hz.contribs[h.i:h.j] {
@@ -859,13 +917,79 @@ func (s *scaler) feedGray(strip image.Image, y int32) {
 	}
 }
 
-// emit writes destination row s.dLo (x/image's scaleY_RGBA_Src) into dst.
+// emit writes destination row s.dLo, the first open row, into dst.
 func (s *scaler) emit(dst []uint8) {
 	o := s.opens[0]
+	s.put(dst, o.acc, o.g, o.pa)
+	if s.gray {
+		s.gfree = append(s.gfree, o.g)
+	} else {
+		s.free = append(s.free, o.acc)
+	}
+	copy(s.opens, s.opens[1:])
+	s.opens = s.opens[:len(s.opens)-1]
+	s.dLo++
+}
+
+// gatherRow sums destination row s.dLo from the kept source rows and writes
+// it into dst: the terms of each sum in the order feed adds them.
+func (s *scaler) gatherRow(dst []uint8) {
+	v := s.vt.sources[s.dLo]
+	cs := s.vt.contribs[v.i:v.j]
+	var pa float64
+	if s.gray {
+		for _, c := range cs {
+			pa += float64(1 * c.weight)
+		}
+	}
+	sum := func(x0, x1 int) {
+		if s.gray {
+			acc := s.gacc[x0:x1]
+			clear(acc)
+			for _, c := range cs {
+				tmp := s.gring[int(c.coord)%len(s.gring)][x0:x1]
+				if useSIMD && len(tmp) > 0 {
+					vpassGraySIMD(&acc[0], &tmp[0], len(tmp), c.weight)
+					continue
+				}
+				for x, p := range tmp {
+					acc[x] += float64(p * c.weight)
+				}
+			}
+			return
+		}
+		acc := s.acc[x0:x1]
+		clear(acc)
+		for _, c := range cs {
+			tmp, w := s.ring[int(c.coord)%len(s.ring)][x0:x1], c.weight
+			if useSIMD && len(tmp) > 0 {
+				vpassSIMD(&acc[0], &tmp[0], len(tmp), w)
+				continue
+			}
+			for x := range tmp {
+				p, a := &tmp[x], &acc[x]
+				a[0] += float64(p[0] * w)
+				a[1] += float64(p[1] * w)
+				a[2] += float64(p[2] * w)
+				a[3] += float64(p[3] * w)
+			}
+		}
+	}
+	if len(s.parts) > 0 {
+		s.env.Parallel(len(s.parts), func(k int) { sum(s.parts[k].x0, s.parts[k].x1) })
+	} else {
+		sum(0, s.dw)
+	}
+	s.put(dst, s.acc, s.gacc, pa)
+	s.dLo++
+}
+
+// put writes the sums of destination row s.dLo (x/image's scaleY_RGBA_Src)
+// into dst: acc, or for a greyscale source g and the alpha pa.
+func (s *scaler) put(dst []uint8, acc [][4]float64, g []float64, pa float64) {
 	inv := s.vt.sources[s.dLo].invTotalWeight
 	if s.gray {
-		pa := o.pa
-		for x, pr := range o.g {
+		for x, pr := range g {
 			if pr > pa {
 				pr = pa
 			}
@@ -880,14 +1004,10 @@ func (s *scaler) emit(dst []uint8) {
 			}
 			dst[x] = uint8(ftou(pr*inv) >> 8)
 		}
-		s.gfree = append(s.gfree, o.g)
-		copy(s.opens, s.opens[1:])
-		s.opens = s.opens[:len(s.opens)-1]
-		s.dLo++
 		return
 	}
-	for x := range o.acc {
-		p := &o.acc[x]
+	for x := range acc {
+		p := &acc[x]
 		pr, pg, pb, pa := p[0], p[1], p[2], p[3]
 		if pr > pa {
 			pr = pa
@@ -927,10 +1047,6 @@ func (s *scaler) emit(dst []uint8) {
 		d[2] = uint8(ftou(pb*inv) >> 8)
 		d[3] = uint8(ftou(pa*inv) >> 8)
 	}
-	s.free = append(s.free, o.acc)
-	copy(s.opens, s.opens[1:])
-	s.opens = s.opens[:len(s.opens)-1]
-	s.dLo++
 }
 
 func (s *scaler) Next() (image.Image, error) {
@@ -967,8 +1083,15 @@ func (s *scaler) Next() (image.Image, error) {
 		rowBytes *= 2
 	}
 	for s.dLo < y1 {
-		// The first open row is complete once all its contributions are in.
-		if len(s.opens) > 0 && s.opens[0].k >= s.vt.sources[s.dLo].j {
+		if s.gather {
+			// The row can be summed once its last source row is in.
+			if v := s.vt.sources[s.dLo]; v.i == v.j || int(s.vt.contribs[v.j-1].coord) < s.sy {
+				off := (s.dLo - y0) * stride
+				s.gatherRow(pix[off : off+rowBytes])
+				continue
+			}
+		} else if len(s.opens) > 0 && s.opens[0].k >= s.vt.sources[s.dLo].j {
+			// The first open row is complete once all its contributions are in.
 			off := (s.dLo - y0) * stride
 			s.emit(pix[off : off+rowBytes])
 			continue
