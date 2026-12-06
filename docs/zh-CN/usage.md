@@ -164,7 +164,7 @@ err := goimgtools.Open("in.jpg").
 | `Threads(n)` | 单次处理最多使用的核数，默认 1，最大为 CPU 核数（见 [CPU 与线程](performance.md#cpu-与线程)） |
 | `SetDefaultThreads(n)` | 全程序的默认线程数（供未调用 `Threads` 的处理使用），无需在每个调用处重复设置 |
 | `TempDir(dir)` | 临时文件目录，默认为系统临时目录 |
-| `LimitInputPixels(n)` | 输入像素数上限，默认 16383×16383（同 sharp）。对使用 `Animated()` 的 GIF 或 WebP 动画，按所有帧的像素总和计算 |
+| `LimitInputPixels(n)` | 输入像素数上限，默认 16383×16383（同 sharp）。对使用 `Animated()` 的动画，按所有帧的像素总和计算；未设置时，总和上限为 `DefaultAnimationPixels`（16 倍，约 43 亿），每帧仍不超过 16383×16383 |
 | `LimitOutputPixels(n)` | 链上任一步骤所生成图像（因而也包括结果）的像素数上限，默认值同上。用于防止小文件被放大为占满磁盘、耗时数小时的结果 |
 | `WithContext(ctx)` | `ctx` 取消或超时后中止处理，返回 `ctx.Err()` |
 | `Clone()` | 复制配方，用于从同一起点派生多个结果 |

@@ -195,10 +195,19 @@ func (m *Image) MemoryLimit(bytes int64) *Image { m.limit = bytes; return m }
 // sets another limit: 16383 x 16383 pixels, the same default as sharp.
 const DefaultInputPixels = 268402689
 
+// DefaultAnimationPixels is the limit on the pixels of all frames of an
+// animation read with Animated together, unless LimitInputPixels sets
+// another: 16 times DefaultInputPixels, some 4.3 billion. A screen
+// recording of 1859 frames of 1920x1080 in 4MB has 3.9 billion and takes
+// two minutes on one core to become a GIF; each frame is still held to
+// DefaultInputPixels. (sharp 0.35 holds the frames together to its single
+// limit, DefaultInputPixels: 129 frames of 1920x1080.)
+const DefaultAnimationPixels int64 = 16 * DefaultInputPixels
+
 // LimitInputPixels sets the largest input image accepted, in pixels
 // (width x height). Larger images are refused before any pixel is decoded.
 // For an animation read with Animated it is the pixels of all its frames
-// together.
+// together as well (by default DefaultAnimationPixels).
 func (m *Image) LimitInputPixels(pixels int64) *Image { m.maxPixels = pixels; return m }
 
 // LimitOutputPixels sets the largest image the chain may make, in pixels
@@ -221,6 +230,14 @@ func (m *Image) pixelLimit() int64 {
 		return m.maxPixels
 	}
 	return DefaultInputPixels
+}
+
+// framesLimit is the limit on all frames of an animation together.
+func (m *Image) framesLimit() int64 {
+	if m.maxPixels > 0 {
+		return m.maxPixels
+	}
+	return DefaultAnimationPixels
 }
 
 // Threads sets how many CPU cores one run may use, at most the number of

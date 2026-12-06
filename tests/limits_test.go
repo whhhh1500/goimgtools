@@ -825,7 +825,42 @@ func TestAnimationPixelLimit(t *testing.T) {
 			t.Errorf("%+v: %d frames were processed (%d closed) before the limit of three stopped the run, want %d", c.opts, made.Load(), closed.Load(), c.want)
 		}
 	}
+
+	// The default: all frames together up to DefaultAnimationPixels, more
+	// than a still image may have (a screen recording); the first frame is
+	// taken in hand, and the operation's error ends the run there.
+	tiny := func(n int) []byte {
+		g := &gif.GIF{Config: image.Config{Width: 2000, Height: 2000}}
+		for i := 0; i < n; i++ {
+			g.Image = append(g.Image, image.NewPaletted(image.Rect(i%5, i%7, i%5+1, i%7+1), color.Palette{color.Black, color.White}))
+			g.Delay = append(g.Delay, 1)
+		}
+		var b bytes.Buffer
+		if err := gif.EncodeAll(&b, g); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}
+	stop := errors.New("stop")
+	over := int(DefaultInputPixels/(2000*2000)) + 1 // 68 frames
+	if _, err := FromBytes(tiny(over)).Animated().Pipe(failOp{stop}).GIF().ToBytes(); !errors.Is(err, stop) {
+		t.Errorf("%d frames of 2000x2000 (more than DefaultInputPixels): %v, want the operation's error", over, err)
+	}
+	if _, err := FromBytes(tiny(over)).Animated().LimitInputPixels(DefaultInputPixels).Pipe(failOp{stop}).GIF().ToBytes(); !errors.Is(err, ErrPixelLimit) {
+		t.Errorf("%d frames of 2000x2000 with LimitInputPixels(DefaultInputPixels): %v", over, err)
+	}
+	var made, closed, rows atomic.Int64
+	too := int(DefaultAnimationPixels/(2000*2000)) + 1 // 1074 frames
+	_, err = FromBytes(tiny(too)).Animated().Pipe(closeCounter{&made, &closed, &rows}).GIF().ToBytes()
+	if !errors.Is(err, ErrPixelLimit) || made.Load() != 0 {
+		t.Errorf("%d frames of 2000x2000 (more than DefaultAnimationPixels): %v, %d frames processed", too, err, made.Load())
+	}
 }
+
+// failOp is an operation that fails.
+type failOp struct{ err error }
+
+func (f failOp) Apply(src pipeline.Source) (pipeline.Source, error) { return nil, f.err }
 
 // TestOutputPermissions: a result is a file like any other the program
 // writes, readable by whoever may read those; not one that only its owner

@@ -164,7 +164,7 @@ When no output format is specified and no extension is available, the output for
 | `Threads(n)` | Maximum number of cores used by a single run; default 1, up to the number of CPU cores (see [CPU and threads](performance.md#cpu-and-threads)) |
 | `SetDefaultThreads(n)` | Program-wide default thread count (used by runs that do not call `Threads`), so that it need not be specified at every call site |
 | `TempDir(dir)` | Directory for temporary files; the system temporary directory by default |
-| `LimitInputPixels(n)` | Limit on the number of input pixels; default 16383×16383 (as in sharp). For an animated GIF or WebP with `Animated()`, the limit applies to the total pixels of all frames |
+| `LimitInputPixels(n)` | Limit on the number of input pixels; default 16383×16383 (as in sharp). For an animation with `Animated()`, the limit applies to the total pixels of all frames; when it is not set, that total may be up to `DefaultAnimationPixels` (16 times as many, some 4.3 billion), each frame up to 16383×16383 |
 | `LimitOutputPixels(n)` | Limit on the number of pixels in the image produced by any step of the chain (and therefore in the result); same default as above. Prevents a small file from being enlarged into a result that fills the disk and takes hours to compute |
 | `WithContext(ctx)` | Stops processing when `ctx` is cancelled or times out, and returns `ctx.Err()` |
 | `Clone()` | Copies the recipe, so that several results can be derived from the same starting point |

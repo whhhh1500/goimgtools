@@ -251,7 +251,7 @@ func register(fs *flag.FlagSet) *options {
 		toSRGB:          fs.Bool("srgb", false, "convert the colours to sRGB from the image's ICC profile (Display P3, Adobe RGB...) and leave the profile out; GIF and BMP output always are"),
 		mem:             fs.Int("mem", 64, "working memory limit in `MB` for one image; beyond it data goes to temporary files"),
 		threads:         fs.Int("threads", 1, "CPU cores to use for one image, at most the number of CPUs: 2 decodes on a core of its own, 3 encodes on another, more go to resizing, -blur, -sharpen, -modulate, -rotate and JPEG and PNG encoding"),
-		maxPixels:       fs.Int("max-pixels", 0, "largest image accepted or made, in `megapixels` (default 268: 16383 x 16383); all frames together for -animated"),
+		maxPixels:       fs.Int("max-pixels", 0, "largest image accepted or made, in `megapixels` (default 268: 16383 x 16383); all frames together for -animated (default 4294, 16 times as many)"),
 		tmp:             fs.String("tmp", "", "`directory` for temporary files (default: the system one)"),
 		mark:            fs.String("mark", "", "hide this `text` (1 to 32 bytes: a user ID, a serial number) in the image, invisibly, to be read back with goimgtools readmark and -mark-key, without the original"),
 		markKey:         fs.String("mark-key", "", "the secret `key` of -mark: only the same key reads the mark"),

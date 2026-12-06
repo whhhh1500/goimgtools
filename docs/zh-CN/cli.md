@@ -127,7 +127,7 @@ goimgtools -op median:3 -op normalize -op "tint:#704214" scan.jpg out.jpg
 | `-srgb` | 依据色彩配置将颜色转换至 sRGB，输出不含配置（转为 GIF、BMP 时自动执行） |
 | `-profile p3\|adobe-rgb\|文件` | 把颜色转换到这个 ICC 配置并写入输出：Display P3、Adobe RGB (1998)，或一个配置文件 |
 | `-mem MB`、`-threads N`、`-tmp 目录` | 内存上限（默认 64）、线程数（默认 1，最多为 CPU 核数，见 [CPU 与线程](performance.md#cpu-与线程)）、临时目录 |
-| `-max-pixels N` | 可接受与生成的最大图像，单位为百万像素（默认 268，即 16383×16383）；使用 `-animated` 时按所有帧合计 |
+| `-max-pixels N` | 可接受与生成的最大图像，单位为百万像素（默认 268，即 16383×16383）；使用 `-animated` 时按所有帧合计（默认 4294，即 16 倍） |
 
 ## 目录批处理
 

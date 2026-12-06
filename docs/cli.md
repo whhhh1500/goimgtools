@@ -127,7 +127,7 @@ Operations run in a fixed order: rotate → flip → trim → crop → resize �
 | `-srgb` | Convert colours to sRGB using the colour profile; the output contains no profile (applied automatically when converting to GIF or BMP) |
 | `-profile p3\|adobe-rgb\|FILE` | Convert the colours into this ICC profile and write it: Display P3, Adobe RGB (1998), or a profile file |
 | `-mem MB`, `-threads N`, `-tmp directory` | Memory limit (default 64), number of threads (default 1, at most the number of CPU cores; see [CPU and threads](performance.md#cpu-and-threads)), temporary directory |
-| `-max-pixels N` | Maximum size of accepted and produced images, in megapixels (default 268, i.e. 16383×16383); with `-animated`, the total over all frames |
+| `-max-pixels N` | Maximum size of accepted and produced images, in megapixels (default 268, i.e. 16383×16383); with `-animated`, the total over all frames (default 4294, 16 times as many) |
 
 ## Batch processing
 

@@ -84,7 +84,9 @@ import (
 //
 // Time grows with the frames: every frame costs as much as a still image
 // of that size. So LimitInputPixels counts the pixels of all frames
-// together (width x height x frames), and an animation with more is
+// together (width x height x frames; by default up to
+// DefaultAnimationPixels, each frame up to DefaultInputPixels), and an
+// animation with more is
 // refused with an ErrPixelLimit once the frames are counted, before any
 // is processed (with FixedPalette, once that many have been).
 func (m *Image) Animated() *Image { m.animated = true; return m }
@@ -896,7 +898,7 @@ func (m *Image) countFrames(f *input, r io.Reader, env *pipeline.Env) (int, erro
 // counts all the frames together: every frame is a whole picture's worth
 // of work, and a small file can hold thousands of them.
 func (m *Image) framesFit(n, w, h int) error {
-	if limit := m.pixelLimit(); int64(n)*int64(w)*int64(h) > limit {
+	if limit := m.framesLimit(); int64(n)*int64(w)*int64(h) > limit {
 		return fmt.Errorf("%w: the animation has more than %d frames of %dx%d, in all more than the limit of %d pixels (see LimitInputPixels)",
 			ErrPixelLimit, n-1, w, h, limit)
 	}
