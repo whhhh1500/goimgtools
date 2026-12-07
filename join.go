@@ -129,8 +129,9 @@ func newGrid(imgs []*Image, o JoinOptions, env *pipeline.Env) (*gridSource, erro
 		j.cols = min(o.Across, len(imgs))
 	}
 	j.rows = (len(imgs) + j.cols - 1) / j.cols
-	w := int64(j.cols)*int64(j.cw) + int64(j.cols-1)*int64(o.Gap)
-	h := int64(j.rows)*int64(j.ch) + int64(j.rows-1)*int64(o.Gap)
+	gap := min(int64(o.Gap), 1<<31) // a larger one is refused all the same, and would overflow
+	w := int64(j.cols)*int64(j.cw) + int64(j.cols-1)*gap
+	h := int64(j.rows)*int64(j.ch) + int64(j.rows-1)*gap
 	if w > 1<<30 || h > 1<<30 {
 		return nil, fmt.Errorf("%w: a grid of %dx%d", ErrPixelLimit, w, h)
 	}

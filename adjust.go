@@ -471,6 +471,10 @@ type extendOp struct {
 
 func (o extendOp) apply(src pipeline.Source, r *run) (pipeline.Source, error) {
 	b := src.Bounds()
+	// Each width first, as their sum may go past the int range.
+	if max(o.top, o.right, o.bottom, o.left) > 1<<24 {
+		return nil, errors.New("goimgtools: Extend makes the image too large")
+	}
 	if err := r.fits(b.Dx()+o.left+o.right, b.Dy()+o.top+o.bottom); err != nil || int64(b.Dx())+int64(o.left)+int64(o.right) > 1<<24 || int64(b.Dy())+int64(o.top)+int64(o.bottom) > 1<<24 {
 		if err == nil {
 			err = errors.New("goimgtools: Extend makes the image too large")

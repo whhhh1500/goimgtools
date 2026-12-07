@@ -183,7 +183,10 @@ func (r resizeSpec) target(sw, sh int) (dw, dh int) {
 			fy = fx
 		}
 	}
-	return max(1, int(math.Round(fsw*fx))), max(1, int(math.Round(fsh*fy)))
+	// Capped before the conversion, which of a number past the int range
+	// gives a side of 1 (or of any size, by machine); the limits refuse it.
+	side := func(v float64) int { return max(1, int(math.Min(math.Round(v), math.MaxInt32))) }
+	return side(fsw * fx), side(fsh * fy)
 }
 
 // pillowSize is the size MethodPillow resizes a sw × sh image to for a box

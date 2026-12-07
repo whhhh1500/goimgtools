@@ -639,6 +639,20 @@ func TestArgumentExtremes(t *testing.T) {
 			t.Errorf("%s: a wrong argument reported as a bad image: %v", c.name, err)
 		}
 	}
+	// Sizes past the int range are refused as too large, not for what
+	// their overflow makes of them: an image of no pixels, a side of 1, a
+	// negative number of bytes, a panic.
+	for name, m := range map[string]*Image{
+		"extend MaxInt right":   base().Extend(0, math.MaxInt, 0, 0),
+		"blank MaxInt":          Blank(math.MaxInt, 10, color.White),
+		"fill to MaxInt":        base().Resize(math.MaxInt, 10, ResizeOptions{Fit: FitFill}),
+		"join with gap MaxInt":  Join([]*Image{base(), base()}, JoinOptions{Gap: math.MaxInt}),
+		"blank MaxInt x MaxInt": Blank(math.MaxInt, math.MaxInt, color.White),
+	} {
+		if _, err := m.ToBytes(); !errors.Is(err, ErrPixelLimit) && !strings.Contains(fmt.Sprint(err), "too large") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
 }
 
 // TestAwkwardReaders: inputs that arrive a byte at a time, in halves, with

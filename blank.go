@@ -2,9 +2,11 @@ package goimgtools
 
 import (
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"io"
+	"math"
 
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
@@ -21,6 +23,9 @@ func Blank(width, height int, c color.Color) *Image {
 	}
 	if c == nil {
 		return &Image{err: errors.New("goimgtools: Blank needs a colour")}
+	}
+	if int64(width) > math.MaxInt32 || int64(height) > math.MaxInt32 {
+		return &Image{err: fmt.Errorf("%w: Blank of %dx%d", ErrPixelLimit, width, height)}
 	}
 	return &Image{open: func() (*input, error) {
 		return &input{kind: "blank", gen: func(env *pipeline.Env) (pipeline.Source, error) {
