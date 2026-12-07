@@ -1007,8 +1007,15 @@ func createBeside(path string) (*os.File, error) {
 	for try := 0; ; try++ {
 		name := filepath.Join(filepath.Dir(path), ".goimgtools-"+strconv.FormatUint(rand.Uint64(), 36))
 		f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, mode)
-		if err == nil || !os.IsExist(err) || try == 100 {
-			return f, err
+		if err == nil {
+			return f, nil
+		}
+		if !os.IsExist(err) || try == 100 {
+			// The error names path, not the file the caller never heard of.
+			if pe, ok := err.(*os.PathError); ok {
+				err = &os.PathError{Op: "create", Path: path, Err: pe.Err}
+			}
+			return nil, err
 		}
 	}
 }

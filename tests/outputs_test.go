@@ -2,10 +2,12 @@ package tests
 
 import (
 	"bytes"
+	"errors"
 	"image"
 	"image/color"
 	stddraw "image/draw"
 	"image/gif"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -404,5 +406,23 @@ func TestFileOutputInPlace(t *testing.T) {
 		if !bytes.Equal(got, want) {
 			t.Errorf("%s: %d bytes, through a writer %d", c.name, len(got), len(want))
 		}
+	}
+}
+
+// TestFileOutputMissingDir: written into a directory that is not there,
+// the error names the file asked for (not the temporary file beside it it
+// would have been written to) and is fs.ErrNotExist; nothing is left.
+func TestFileOutputMissingDir(t *testing.T) {
+	dir := t.TempDir()
+	img := testutil.Natural(40, 30, 3)
+	for _, name := range []string{"a.png", "a.jpg", "tiles.zip"} {
+		p := filepath.Join(dir, "missing", name)
+		err := FromImage(img).ToFile(p)
+		if err == nil || !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), p) || strings.Contains(err.Error(), ".goimgtools-") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if es, _ := os.ReadDir(dir); len(es) != 0 {
+		t.Errorf("%d files left", len(es))
 	}
 }
