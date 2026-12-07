@@ -2,7 +2,11 @@ English | [中文](zh-CN/CHANGELOG.md)
 
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-07)
+
+### Upgrading from 0.3.1
+
+Three things were added to the exported API, `WebPOptions.Mixed`, `WebPOptions.Parallel` and `DefaultAnimationPixels`, and two flags to the command line, `-webp-mixed` and `-webp-parallel`; nothing was removed or changed, so what built with 0.3.1 builds as it is. Output that is not 0.3.1's: lossy WebP made from colours at effort 3 and above; lossy animated WebP, which can have fewer frames (playing as long); a JPEG written as a JPEG or a lossy WebP after an `AutoOrient()` with nothing to turn or a `Rotate(0)` (now the file written without the operation), as a JPEG of finer chroma or as a near-lossless WebP; and the grey of `Grayscale` with `Linear`, `Threshold` and `Tint` for 131 colours, a level. An animation read with `Animated()` with up to 16 times the pixels of a still image is processed rather than refused; `LimitInputPixels(DefaultInputPixels)` keeps the old limit. Some files are read as other readers read them, no longer as before: a GIF whose first frame is smaller than its screen (as a still image), a CCITT TIFF that came out as its negative. Changed and Fixed below say what each is.
 
 ### Added
 

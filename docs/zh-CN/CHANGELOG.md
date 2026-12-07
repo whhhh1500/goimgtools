@@ -2,7 +2,11 @@
 
 # 变更记录
 
-## 未发布
+## 0.4.0（2026-12-07）
+
+### 从 0.3.1 升级
+
+导出的接口新增三项：`WebPOptions.Mixed`、`WebPOptions.Parallel` 与 `DefaultAnimationPixels`；命令行新增两个参数：`-webp-mixed` 与 `-webp-parallel`。没有删除或改动，能用 0.3.1 编译的代码原样可用。与 0.3.1 输出不同的有：由颜色写成的有损 WebP（力度 3 及以上）；有损 WebP 动画，帧数可能变少（播放时长不变）；JPEG 在无需转正的 `AutoOrient()` 或 `Rotate(0)` 之后写成 JPEG 或有损 WebP（现在与不做该操作时的文件相同），以及写成色度更细的 JPEG 或近无损 WebP；`Grayscale` 开 `Linear`、`Threshold` 与 `Tint` 在 131 种颜色上的灰度（差一级）。用 `Animated()` 读取、像素不超过静态图 16 倍的动画照常处理，不再拒绝；要保留原上限请设置 `LimitInputPixels(DefaultInputPixels)`。有些文件的读法改为与其他读取器相同：首帧小于画布的 GIF（作为静态图读取时）、原先读成负片的 CCITT TIFF。各项详见下面的「变更」与「修复」。
 
 ### 新增
 
