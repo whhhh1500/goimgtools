@@ -4,7 +4,8 @@ import "testing"
 
 // TestGreyAsLibvips: grey gives libvips' 8-bit B_W (sharp 0.35's
 // greyscale) of colours, among them colours a table of 2^14 steps of
-// linear light got a level wrong.
+// linear light got a level wrong. (Checked on all 2^24 colours against
+// sharp 0.35.5.)
 func TestGreyAsLibvips(t *testing.T) {
 	tb := labTables()
 	for _, c := range [][4]uint8{
@@ -93,6 +94,12 @@ func TestGreyAsLibvips(t *testing.T) {
 		{233, 12, 7, 117}, {192, 53, 94, 106}, {63, 52, 182, 74},
 		{34, 151, 177, 138}, {2, 141, 128, 126}, {222, 73, 183, 133},
 		{162, 21, 103, 85}, {240, 4, 129, 125}, {222, 28, 227, 129},
+		// Colours on which double precision (libvips before 8.18) gives a
+		// level less.
+		{6, 233, 174, 206}, {9, 218, 207, 196}, {26, 25, 146, 49},
+		{36, 67, 143, 72}, {27, 225, 50, 195}, {32, 113, 105, 102},
+		{44, 128, 3, 112}, {54, 207, 192, 187}, {40, 103, 206, 107},
+		{43, 227, 114, 199},
 	} {
 		if got := tb.grey(c[0], c[1], c[2]); got != c[3] {
 			t.Errorf("grey(%d, %d, %d) = %d, sharp %d", c[0], c[1], c[2], got, c[3])

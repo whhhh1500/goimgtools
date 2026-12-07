@@ -26,6 +26,7 @@
 
 ### 修复
 
+- `Grayscale` 开 `Linear`、`Threshold` 与 `Tint` 的灰度，以及 `Statistics` 的熵与清晰度，重新与 sharp 0.35 逐字节相同：sharp 0.35.5 所用的 libvips 8.18 改用单精度计算亮度（原为双精度），1677 万种颜色里有 131 种比 sharp 暗一级（其中 2 种亮一级）。一台电脑上 385 张图里有 72 张至少有一个这样的像素（2.75 亿像素中的 363 个）。现在全部 2^24 种颜色都与 sharp 的灰度相同。
 - 超出 int 范围的尺寸按溢出后的值处理，而不是作为过大而拒绝：`Resize(math.MaxInt, 10, ResizeOptions{Fit: FitFill})` 得到 1 像素宽的图，`Extend` 某边为 `math.MaxInt` 时报「操作留下了没有像素的图像」，`Blank(math.MaxInt, 10, c)` 报需要 -4 字节的内存错误，`Join` 的 `Gap` 为 `math.MaxInt` 时报内部错误。现在一律报 `ErrPixelLimit` 或「过大」；图像可能有的尺寸都不受影响。
 - Windows 上 `goimgtools info *.jpg`（以及 `check`、`stats`、`hash`、`placeholder`、`exif`、`readmark` 和 `pages` 的图像）报错 `open *.jpg: The filename, directory name, or volume label syntax is incorrect.`：cmd 和 PowerShell 不展开通配符，而是原样交给程序，goimgtools 把它当成了文件名。现在由 goimgtools 自己展开，与 Unix shell 相同（`[` 仍算文件名的一部分，如 `IMG [1].jpg`）；匹配不到文件的通配符同以前一样按找不到文件报告。`pages` 写出的 PDF 不会取通配符匹配到的文件。
 - `KeepExif` 的文档说 `Rotate()` 之后保留的 EXIF 块标为正向。实际要 `AutoOrient()` 之后才是这样；`Rotate` 不改方向标记，与 sharp 的 `rotate(角度)` 相同。

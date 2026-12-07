@@ -274,14 +274,14 @@ func GreyRow(dst, pix []uint8) {
 }
 
 // grey is libvips' 8-bit B_W of an sRGB colour, to the byte (checked
-// on 65536 colours against sharp's greyscale): the luminance of its linear
-// light (Rec. 709 weights, the products in double precision as libvips
-// makes them) in single precision, made a level by interpolating between
-// the levels of the steps of 1/255 and rounding half to even (adding 2^23
-// in single precision rounds so). Every product is rounded before it is
-// added (see toLab).
+// on all 2^24 colours against sharp 0.35's greyscale): the luminance of
+// its linear light (Rec. 709 weights, in single precision as libvips 8.18
+// works it out, red and green added first), made a level by interpolating
+// between the levels of the steps of 1/255 and rounding half to even
+// (adding 2^23 in single precision rounds so). Every product is rounded
+// before it is added (see toLab).
 func (t *labTable) grey(r, g, b uint8) uint8 {
-	y := float32(t.wr[r] + t.wg[g] + t.wb[b])
+	y := float32(t.wr[r]+t.wg[g]) + t.wb[b]
 	y = min(max(y, 0), 1)
 	yf := float32(y * 255)
 	yi := min(int(yf), 254)

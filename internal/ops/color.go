@@ -267,8 +267,10 @@ type labTable struct {
 	// table for its 8-bit B_W.
 	bw [257]int32
 	// wr, wg and wb are the parts of the luminance of B_W: the linear
-	// light of each level times its weight, as libvips multiplies.
-	wr, wg, wb [256]float64
+	// light of each level times its weight, all in single precision as
+	// libvips 8.18 (sharp 0.35) works them out, from its own table of
+	// linear light (which differs from linear in the last bit of some).
+	wr, wg, wb [256]float32
 }
 
 const (
@@ -313,8 +315,16 @@ var labOnce = sync.OnceValue(func() *labTable {
 		t.bw[i] = int32(math.RoundToEven(255 * v))
 	}
 	for i := range t.wr {
-		l := float64(t.linear[i])
-		t.wr[i], t.wg[i], t.wb[i] = 0.2126*l, 0.7152*l, 0.0722*l
+		// libvips' v2Y_8: f / 12.92F, or powf((f + 0.055F) / 1.055F,
+		// 2.4F), f = (float) i / 255; powf is the power in double
+		// precision rounded to single.
+		l := float32(i) / 255
+		if l <= 0.04045 {
+			l /= float32(12.92)
+		} else {
+			l = float32(math.Pow(float64((l+float32(0.055))/float32(1.055)), float64(float32(2.4))))
+		}
+		t.wr[i], t.wg[i], t.wb[i] = float32(0.2126)*l, float32(0.7152)*l, float32(0.0722)*l
 	}
 	return t
 })
