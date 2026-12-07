@@ -25,6 +25,36 @@ func sourcePNG(t *testing.T, name string) []byte {
 	return data
 }
 
+// TestLinearAsSharp: Linear gives sharp 0.35.5's levels where working in
+// double precision gives others (a level more each): libvips works in
+// single precision.
+func TestLinearAsSharp(t *testing.T) {
+	for _, c := range []struct {
+		a, b float64
+		at   [][2]int // level, sharp's
+	}{
+		{1.3, -20, [][2]int{{90, 96}, {170, 200}, {180, 213}, {190, 226}}},
+		{2.3, -50, [][2]int{{50, 65}, {90, 157}, {100, 180}, {110, 203}}},
+		{0.7, 33.3, [][2]int{{101, 104}, {111, 111}, {121, 118}, {131, 125}}},
+		{1.4, 0, [][2]int{{45, 63}, {85, 119}, {90, 126}, {165, 231}, {170, 238}, {175, 245}, {180, 252}}},
+		{2.8, 10, [][2]int{{85, 248}}},
+	} {
+		row := image.NewGray(image.Rect(0, 0, 256, 1))
+		for i := range row.Pix {
+			row.Pix[i] = uint8(i)
+		}
+		out, err := FromImage(row).Linear(c.a, c.b).ToImage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range c.at {
+			if got := color.GrayModel.Convert(out.At(l[0], 0)).(color.Gray).Y; int(got) != l[1] {
+				t.Errorf("Linear(%v, %v) of %d: %d, sharp %d", c.a, c.b, l[0], got, l[1])
+			}
+		}
+	}
+}
+
 // TestLevelsAgainstSharp: Linear, Threshold and Convolve give sharp's
 // (0.35) results to the byte, Normalize and Tint within a level,
 // on the image Pillow's references are made from.
@@ -108,9 +138,12 @@ func TestLevelFormulas(t *testing.T) {
 		}
 	}
 	check("Negate", FromImage(m).Negate(), func(v uint8) uint8 { return 255 - v })
-	// (The product rounded before the sum, as the library does it on every
-	// processor: without float64 Go may fuse the two on some.)
-	check("Linear", FromImage(m).Linear(1.7, -40.5), func(v uint8) uint8 { return uint8(math.Max(0, math.Min(255, float64(1.7*float64(v))-40.5))) })
+	// (In single precision as libvips, the product rounded before the sum,
+	// as the library does it on every processor: without float32 Go may
+	// fuse the two on some.)
+	check("Linear", FromImage(m).Linear(1.7, -40.5), func(v uint8) uint8 {
+		return uint8(max(0, min(255, float32(float32(1.7)*float32(v))-40.5)))
+	})
 	check("Linear 1, 0", FromImage(m).Linear(1, 0), func(v uint8) uint8 { return v })
 	check("Gamma", FromImage(m).Gamma(2.2), func(v uint8) uint8 { return uint8(math.Round(255 * math.Pow(float64(v)/255, 1/2.2))) })
 	check("Gamma 1", FromImage(m).Gamma(1), func(v uint8) uint8 { return v })

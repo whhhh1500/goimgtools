@@ -6,7 +6,7 @@
 
 ### 从 0.3.1 升级
 
-导出的接口新增三项：`WebPOptions.Mixed`、`WebPOptions.Parallel` 与 `DefaultAnimationPixels`；命令行新增两个参数：`-webp-mixed` 与 `-webp-parallel`。没有删除或改动，能用 0.3.1 编译的代码原样可用。与 0.3.1 输出不同的有：由颜色写成的有损 WebP（力度 3 及以上）；有损 WebP 动画，帧数可能变少（播放时长不变）；JPEG 在无需转正的 `AutoOrient()` 或 `Rotate(0)` 之后写成 JPEG 或有损 WebP（现在与不做该操作时的文件相同），以及写成色度更细的 JPEG 或近无损 WebP；`Grayscale` 开 `Linear`、`Threshold` 与 `Tint` 在 131 种颜色上的灰度（差一级）。用 `Animated()` 读取、像素不超过静态图 16 倍的动画照常处理，不再拒绝；要保留原上限请设置 `LimitInputPixels(DefaultInputPixels)`。有些文件的读法改为与其他读取器相同：首帧小于画布的 GIF（作为静态图读取时）、原先读成负片的 CCITT TIFF。各项详见下面的「变更」与「修复」。
+导出的接口新增三项：`WebPOptions.Mixed`、`WebPOptions.Parallel` 与 `DefaultAnimationPixels`；命令行新增两个参数：`-webp-mixed` 与 `-webp-parallel`。没有删除或改动，能用 0.3.1 编译的代码原样可用。与 0.3.1 输出不同的有：由颜色写成的有损 WebP（力度 3 及以上）；有损 WebP 动画，帧数可能变少（播放时长不变）；JPEG 在无需转正的 `AutoOrient()` 或 `Rotate(0)` 之后写成 JPEG 或有损 WebP（现在与不做该操作时的文件相同），以及写成色度更细的 JPEG 或近无损 WebP；`Grayscale` 开 `Linear`、`Threshold` 与 `Tint` 在 131 种颜色上的灰度（差一级）；部分参数下 `Linear` 的结果（差一级，与 sharp 相同）。用 `Animated()` 读取、像素不超过静态图 16 倍的动画照常处理，不再拒绝；要保留原上限请设置 `LimitInputPixels(DefaultInputPixels)`。有些文件的读法改为与其他读取器相同：首帧小于画布的 GIF（作为静态图读取时）、原先读成负片的 CCITT TIFF。各项详见下面的「变更」与「修复」。
 
 ### 新增
 
@@ -30,6 +30,7 @@
 
 ### 修复
 
+- `Linear`（`-op linear:A,B`）重新与 sharp 0.35 逐字节相同：libvips 对 8 位图的 `linear` 用单精度计算，按双精度算时有的级别会多一级（`Linear(1.3, -20)` 把 90 级变成 97，sharp 为 96）。常用的 180 组参数（a 取 0.1 至 3.0，b 取 -50、-20、-12.5、0、10 与 33.3）里有 33 组在 256 级中的 1 至 7 级上多一级；现在 180 组都与 sharp 相同，用全部 2^24 种颜色核对的两组也每种颜色都相同。
 - `Grayscale` 开 `Linear`、`Threshold` 与 `Tint` 的灰度，以及 `Statistics` 的熵与清晰度，重新与 sharp 0.35 逐字节相同：sharp 0.35.5 所用的 libvips 8.18 改用单精度计算亮度（原为双精度），1677 万种颜色里有 131 种比 sharp 暗一级（其中 2 种亮一级）。一台电脑上 385 张图里有 72 张至少有一个这样的像素（2.75 亿像素中的 363 个）。现在全部 2^24 种颜色都与 sharp 的灰度相同。
 - 超出 int 范围的尺寸按溢出后的值处理，而不是作为过大而拒绝：`Resize(math.MaxInt, 10, ResizeOptions{Fit: FitFill})` 得到 1 像素宽的图，`Extend` 某边为 `math.MaxInt` 时报「操作留下了没有像素的图像」，`Blank(math.MaxInt, 10, c)` 报需要 -4 字节的内存错误，`Join` 的 `Gap` 为 `math.MaxInt` 时报内部错误。现在一律报 `ErrPixelLimit` 或「过大」；图像可能有的尺寸都不受影响。
 - Windows 上 `goimgtools info *.jpg`（以及 `check`、`stats`、`hash`、`placeholder`、`exif`、`readmark` 和 `pages` 的图像）报错 `open *.jpg: The filename, directory name, or volume label syntax is incorrect.`：cmd 和 PowerShell 不展开通配符，而是原样交给程序，goimgtools 把它当成了文件名。现在由 goimgtools 自己展开，与 Unix shell 相同（`[` 仍算文件名的一部分，如 `IMG [1].jpg`）；匹配不到文件的通配符同以前一样按找不到文件报告。`pages` 写出的 PDF 不会取通配符匹配到的文件。

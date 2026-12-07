@@ -74,15 +74,22 @@ func NegateLUT() *[256]uint8 {
 }
 
 // LinearLUT is a*v + b kept within 0 to 255, its fraction dropped, as
-// libvips' linear to 8 bits (sharp's linear).
+// libvips' linear to 8 bits (sharp's linear), which works in single
+// precision: a and b made floats, the product rounded before b is added
+// (on every processor). 1.3 as a float is a little less than 1.3, and
+// 1.3*90 - 20 gives 96, not 97.
 func LinearLUT(a, b float64) (*[256]uint8, error) {
 	if math.IsNaN(a) || math.IsInf(a, 0) || math.IsNaN(b) || math.IsInf(b, 0) {
 		return nil, errors.New("goimgtools: Linear takes finite numbers")
 	}
+	fa, fb := float32(a), float32(b)
 	var t [256]uint8
 	for i := range t {
-		// The product rounded before b is added, on every processor.
-		t[i] = uint8(max(0, min(255, float64(a*float64(i))+b)))
+		v := float32(fa*float32(i)) + fb
+		if v != v { // a past the float range times 0
+			v = 0
+		}
+		t[i] = uint8(max(0, min(255, v)))
 	}
 	return &t, nil
 }

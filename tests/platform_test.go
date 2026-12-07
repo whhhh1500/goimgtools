@@ -49,7 +49,7 @@ func TestSameOnEveryProcessor(t *testing.T) {
 		{"resize in linear light", photo.Clone().Resize(127, 0, ResizeOptions{LinearLight: true, Kernel: KernelLanczos3}), "5b9f6206ffcfbd15"},
 		{"resize translucent in linear light", clear.Clone().Resize(0, 61, ResizeOptions{LinearLight: true}), "5cc4e087e1f0a142"},
 		{"resize mitchell", photo.Clone().Resize(173, 0, ResizeOptions{Kernel: KernelMitchell}), "ea6251e9cde30067"},
-		{"levels", photo.Clone().Linear(1.13, -7.5).Gamma(1.7), "1f410fb5a23f02a4"},
+		{"levels", photo.Clone().Linear(1.13, -7.5).Gamma(1.7), "89b6cc00e97b99fa"},
 		{"threshold, unflatten", photo.Clone().Threshold(140).Unflatten(), "ce1e2bb0dbd829dc"},
 		{"tint, normalize", photo.Clone().Tint(color.RGBA{112, 66, 20, 255}).Normalize(NormalizeOptions{Lower: 3, Upper: 97}), "8a06fc35de2b3332"},
 		{"recomb translucent", clear.Clone().Recomb([][]float64{{0.31, 0.62, 0.07, 0}, {0.2, 0.5, 0.3, 0.1}, {0.11, 0.37, 0.53, 0}, {0.1, 0, 0.2, 0.75}}), "8d4169cfe265aa86"},
