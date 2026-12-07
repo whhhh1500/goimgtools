@@ -22,6 +22,8 @@ goimgtools fonts [-all]
 goimgtools ops
 ```
 
+这些工具的 `文件...`（以及 `pages` 的图像）可以写成 `*.jpg` 这样的通配符。Windows 的 cmd 和 PowerShell 不展开通配符，goimgtools 会自己展开，与 Unix shell 相同；匹配不到文件的通配符按找不到文件报告。
+
 安装：
 
 ```bash

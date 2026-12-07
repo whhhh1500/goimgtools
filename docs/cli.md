@@ -22,6 +22,8 @@ goimgtools fonts [-all]
 goimgtools ops
 ```
 
+The `file...` of these tools (and the images of `pages`) may be patterns such as `*.jpg`. On Windows, whose cmd and PowerShell pass them on as they are, goimgtools expands them itself, as a Unix shell would; a pattern that matches no file is reported as not found.
+
 Installation:
 
 ```bash

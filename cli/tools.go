@@ -8,6 +8,8 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -21,6 +23,32 @@ import (
 //	goimgtools check file...             whether each file is intact
 //	goimgtools compare [-min-psnr dB] a b  how much two images differ
 //	goimgtools formats                   the formats read and written
+
+// files returns the file arguments of a sub-command, with *.jpg and the
+// like expanded on Windows, whose shells (cmd, PowerShell) pass them on as
+// they are.
+func files(args []string) []string { return expand(args, runtime.GOOS == "windows") }
+
+// expand replaces, when glob is set, each argument with * or ? (which no
+// Windows file name has) by the files it matches, in order, as a Unix shell
+// does; one that matches none is kept, to be reported as not found. A [ is
+// part of the name, as in "IMG [1].jpg", not the start of a set.
+func expand(args []string, glob bool) []string {
+	if !glob {
+		return args
+	}
+	var out []string
+	for _, a := range args {
+		if strings.ContainsAny(a, "*?") {
+			if m, _ := filepath.Glob(strings.ReplaceAll(a, "[", "[[]")); len(m) > 0 {
+				out = append(out, m...)
+				continue
+			}
+		}
+		out = append(out, a)
+	}
+	return out
+}
 
 // fileInfo is everything info knows about one file. It is also the JSON
 // that info -json prints, one object to a line.
@@ -151,8 +179,9 @@ func info(args []string, stdout, stderr io.Writer) error {
 	if fl.NArg() == 0 {
 		return errors.New("info: need at least one file")
 	}
+	names := files(fl.Args())
 	failed := 0
-	for _, f := range fl.Args() {
+	for _, f := range names {
 		d := describe(f)
 		if d.Error != "" {
 			failed++
@@ -168,7 +197,7 @@ func info(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	if failed > 0 {
-		return fmt.Errorf("info: %d of %d files could not be read", failed, fl.NArg())
+		return fmt.Errorf("info: %d of %d files could not be read", failed, len(names))
 	}
 	return nil
 }
@@ -191,8 +220,9 @@ func check(args []string, stdout, stderr io.Writer) error {
 	if fl.NArg() == 0 {
 		return errors.New("check: need at least one file")
 	}
+	names := files(fl.Args())
 	bad := 0
-	for _, f := range fl.Args() {
+	for _, f := range names {
 		if err := inspect.Verify(goimgtools.Open(f)); err != nil {
 			bad++
 			fmt.Fprintf(stdout, "%s: %v\n", f, err)
@@ -201,7 +231,7 @@ func check(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	if bad > 0 {
-		return fmt.Errorf("check: %d of %d files are damaged or cannot be read", bad, fl.NArg())
+		return fmt.Errorf("check: %d of %d files are damaged or cannot be read", bad, len(names))
 	}
 	return nil
 }

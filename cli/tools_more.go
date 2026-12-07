@@ -43,8 +43,9 @@ func eachFile(name, about string, args []string, stdout, stderr io.Writer,
 	if fl.NArg() == 0 {
 		return fmt.Errorf("%s: need at least one file", name)
 	}
+	names := files(fl.Args())
 	failed := 0
-	for _, f := range fl.Args() {
+	for _, f := range names {
 		line, object, err := do(f)
 		if err != nil {
 			failed++
@@ -61,7 +62,7 @@ func eachFile(name, about string, args []string, stdout, stderr io.Writer,
 		}
 	}
 	if failed > 0 {
-		return fmt.Errorf("%s: %d of %d files could not be read", name, failed, fl.NArg())
+		return fmt.Errorf("%s: %d of %d files could not be read", name, failed, len(names))
 	}
 	return nil
 }
@@ -181,8 +182,9 @@ func hash(args []string, stdout, stderr io.Writer) error {
 		f    inspect.Fingerprint
 	}
 	var done []hashed
+	names := files(fl.Args())
 	failed := 0
-	for _, f := range fl.Args() {
+	for _, f := range names {
 		h, err := inspect.Hash(goimgtools.Open(f))
 		if err != nil {
 			failed++
@@ -210,7 +212,7 @@ func hash(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	if failed > 0 {
-		return fmt.Errorf("hash: %d of %d files could not be read", failed, fl.NArg())
+		return fmt.Errorf("hash: %d of %d files could not be read", failed, len(names))
 	}
 	return nil
 }
@@ -237,8 +239,9 @@ func placeholder(args []string, stdout, stderr io.Writer) error {
 	if n, err := fmt.Sscanf(*comps, "%dx%d", &cx, &cy); err != nil || n != 2 || cx < 1 || cx > 9 || cy < 1 || cy > 9 {
 		return fmt.Errorf("placeholder: -components %q: want two numbers 1 to 9, such as 4x3", *comps)
 	}
+	names := files(fl.Args())
 	failed := 0
-	for _, f := range fl.Args() {
+	for _, f := range names {
 		b, th, err := placeholders(f, cx, cy)
 		if err != nil {
 			failed++
@@ -248,7 +251,7 @@ func placeholder(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "%s  %s  %s\n", b, base64.StdEncoding.EncodeToString(th), f)
 	}
 	if failed > 0 {
-		return fmt.Errorf("placeholder: %d of %d files could not be read", failed, fl.NArg())
+		return fmt.Errorf("placeholder: %d of %d files could not be read", failed, len(names))
 	}
 	return nil
 }
@@ -288,7 +291,8 @@ func pages(args []string, stdout, stderr io.Writer) error {
 	if fl.NArg() < 2 {
 		return errors.New("pages: need at least one image and the PDF to write")
 	}
-	in, out := fl.Args()[:fl.NArg()-1], fl.Arg(fl.NArg()-1)
+	// Only the images: the PDF is the name as given, never a file matched.
+	in, out := files(fl.Args()[:fl.NArg()-1]), fl.Arg(fl.NArg()-1)
 	if !strings.EqualFold(filepath.Ext(out), ".pdf") {
 		// Not an image to overwrite when the name of the PDF was forgotten.
 		return fmt.Errorf("pages: the last argument is the PDF to write, a name ending in .pdf, not %q", out)

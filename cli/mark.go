@@ -31,8 +31,9 @@ func readMark(args []string, stdout, stderr io.Writer) error {
 	if fl.NArg() == 0 {
 		return errors.New("readmark: need at least one file")
 	}
+	names := files(fl.Args())
 	failed := 0
-	for _, f := range fl.Args() {
+	for _, f := range names {
 		mark, ok, err := inspect.ReadWatermark(goimgtools.Open(f), *key)
 		switch {
 		case err != nil:
@@ -47,7 +48,7 @@ func readMark(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	if failed > 0 {
-		return fmt.Errorf("readmark: %d of %d files could not be read", failed, fl.NArg())
+		return fmt.Errorf("readmark: %d of %d files could not be read", failed, len(names))
 	}
 	return nil
 }

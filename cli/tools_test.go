@@ -145,6 +145,46 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+// TestWildcards: *.png given to the tools that take files is expanded on
+// Windows, whose shells leave it to the program; [ is part of a name; a
+// pattern that matches nothing is reported as it is; the PDF of pages is
+// never a file matched.
+func TestWildcards(t *testing.T) {
+	dir := t.TempDir()
+	img := testutil.Images(40, 30)["nrgba"]
+	a, b := filepath.Join(dir, "a.png"), filepath.Join(dir, "b [1].png")
+	writePNG(t, a, img)
+	writePNG(t, b, img)
+	os.WriteFile(filepath.Join(dir, "c.txt"), nil, 0o644)
+	none := filepath.Join(dir, "*.gif")
+	got := expand([]string{filepath.Join(dir, "*.png"), none, filepath.Join(dir, "b [1]?png")}, true)
+	if want := []string{a, b, none, b}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("expand: %q, want %q", got, want)
+	}
+	if got := expand([]string{filepath.Join(dir, "*.png")}, false); len(got) != 1 || got[0] != filepath.Join(dir, "*.png") {
+		t.Errorf("expand without glob: %q", got)
+	}
+	if runtime.GOOS != "windows" {
+		return // there the shell expands them
+	}
+	for _, cmd := range []string{"info", "check", "hash", "stats", "placeholder", "exif", "readmark"} {
+		out, _, err := cli(cmd, filepath.Join(dir, "*.png"))
+		if err != nil || !strings.Contains(out, a) || !strings.Contains(out, b) {
+			t.Errorf("%s *.png: %v\n%s", cmd, err, out)
+		}
+	}
+	if _, _, err := cli("info", none); err == nil || !strings.Contains(err.Error(), "1 of 1") {
+		t.Errorf("info of a pattern matching nothing: %v", err)
+	}
+	pdf := filepath.Join(dir, "x.pdf")
+	if out, _, err := cli("pages", filepath.Join(dir, "*.png"), pdf); err != nil || !strings.Contains(out, "2 pages") {
+		t.Errorf("pages *.png: %v\n%s", err, out)
+	}
+	if _, _, err := cli("pages", a, filepath.Join(dir, "*.pdf")); err == nil {
+		t.Error("pages wrote over a PDF a pattern matched")
+	}
+}
+
 // TestCompare: identical across formats, a figure for a lossy copy, sizes
 // that differ, and the threshold.
 func TestCompare(t *testing.T) {

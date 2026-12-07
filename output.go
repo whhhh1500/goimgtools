@@ -31,8 +31,8 @@ import (
 // result. The formats themselves are in formats.go.
 
 // KeepExif copies the EXIF block of the input (camera, date, GPS, ...) to
-// the output. By default it is dropped. After Rotate() the copied block
-// says the image is upright.
+// the output. By default it is dropped. After AutoOrient() the copied block
+// says the image is upright; Rotate leaves its orientation as it is.
 func (m *Image) KeepExif() *Image { m.keepExif = true; return m }
 
 // ExifFields are text fields of the EXIF block that SetExif writes. An
