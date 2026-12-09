@@ -90,6 +90,7 @@ type zBlocks struct {
 	pendN   int
 	pending []*zBlock
 	prepaid bool // the first compressor is reserved already
+	paidFor int  // the blocks reserved with it
 
 	kept *zKept // at level 7, what is taken from and left for other streams
 }
@@ -184,6 +185,7 @@ type tenCompressor struct {
 	z   *zopfli.Compressor
 	d   *deflate.Compressor
 	alt []byte
+	env *pipeline.Env // nil: level 9's compressor after Zopfli's
 }
 
 // tenBytes is the memory of a tenCompressor for blocks of n bytes.
@@ -213,8 +215,25 @@ func newTenCompressor(n, runs int, env *pipeline.Env, lanes int) *tenCompressor 
 	t := &tenCompressor{z: zopfli.New(opts, n), d: deflate.New(nearLevels[9]), alt: make([]byte, 0, n+zOutSlack)}
 	if lanes > 1 {
 		t.z.SetWorkers(&envWorkers{env: env, lanes: lanes})
+		t.env = env
 	}
 	return t
+}
+
+// both runs alt, level 9's compression of the block, on a helper while
+// Zopfli compresses it with zop, when one is free (it takes no memory but
+// its own, and was a tenth of the time of a block on one thread, after
+// Zopfli's); otherwise after.
+func (t *tenCompressor) both(zop, alt func()) {
+	if t.env != nil {
+		if wait, ok := t.env.TryGo(alt); ok {
+			zop()
+			wait()
+			return
+		}
+	}
+	zop()
+	alt()
 }
 
 // envWorkers lends Zopfli the pipeline's helpers and memory, to parse the
@@ -243,8 +262,10 @@ func (w *envWorkers) Release(n int64) { w.env.Budget.Release(n) }
 
 // CompressBits compresses as zopfli.Compressor.CompressBits does.
 func (t *tenCompressor) CompressBits(dst, in []byte, start int, final bool) ([]byte, int, int) {
-	out, bits, stored := t.z.CompressBits(dst, in, start, final)
-	alt, altBits, altStored := t.d.CompressBits(t.alt[:0], in, start, final)
+	var out, alt []byte
+	var bits, stored, altBits, altStored int
+	t.both(func() { out, bits, stored = t.z.CompressBits(dst, in, start, final) },
+		func() { alt, altBits, altStored = t.d.CompressBits(t.alt[:0], in, start, final) })
 	t.alt = alt
 	if 8*len(alt)+altBits < 8*(len(out)-len(dst))+bits {
 		return append(out[:len(dst)], alt...), altBits, altStored
@@ -254,8 +275,9 @@ func (t *tenCompressor) CompressBits(dst, in []byte, start int, final bool) ([]b
 
 // Compress compresses as zopfli.Compressor.Compress does.
 func (t *tenCompressor) Compress(dst, in []byte, start int, final bool) []byte {
-	out := t.z.Compress(dst, in, start, final)
-	t.alt = t.d.Compress(t.alt[:0], in, start, final)
+	var out []byte
+	t.both(func() { out = t.z.Compress(dst, in, start, final) },
+		func() { t.alt = t.d.Compress(t.alt[:0], in, start, final) })
 	if len(t.alt) < len(out)-len(dst) {
 		return append(out[:len(dst)], t.alt...)
 	}
@@ -397,12 +419,24 @@ func newZBlocks(w io.Writer, level int, env *pipeline.Env, total int64, kept *zK
 	z.held = zWindow
 	if level == zopfliLevel {
 		// The first compressor is reserved at once, before the rest of the
-		// encoder (and the blocks waiting for it) take the room it needs.
+		// encoder (and the blocks waiting for it) take the room it needs;
+		// and the blocks to fill one while the other is compressed, before
+		// the search for the filters and the compressor's workers take
+		// what is left (without them, the rows waited for each block to be
+		// compressed).
 		if err := env.Budget.Reserve(z.compBytes, "png compressor"); err != nil {
 			return z, err
 		}
 		z.held += z.compBytes
 		z.prepaid = true
+		for range min(2, (total+int64(size)-1)/int64(size)) {
+			b, err := z.newBlock()
+			if err != nil {
+				return z, err
+			}
+			z.free = append(z.free, b)
+			z.paidFor++
+		}
 	}
 	if _, err := z.w.Write(z.header()); err != nil {
 		return z, err
@@ -525,9 +559,8 @@ func (z *zBlocks) block() (*zBlock, error) {
 		b = z.free[n-1]
 		z.free = z.free[:n-1]
 	} else {
-		// The dictionary, the data and its output.
-		need := int64(zWindow + 2*z.blk + zOutSlack)
-		if err := z.env.Budget.Reserve(need, "png compression block"); err != nil {
+		var err error
+		if b, err = z.newBlock(); err != nil {
 			if len(z.busy)+len(z.pending) == 0 {
 				return nil, err
 			}
@@ -538,14 +571,6 @@ func (z *zBlocks) block() (*zBlock, error) {
 			}
 			return z.block()
 		}
-		z.held += need
-		if z.kept != nil && len(z.kept.blocks) > 0 {
-			n := len(z.kept.blocks)
-			b = z.kept.blocks[n-1]
-			z.kept.blocks = z.kept.blocks[:n-1]
-		} else {
-			b = &zBlock{buf: make([]byte, 0, zWindow+z.blk), out: make([]byte, 0, z.blk+zOutSlack)}
-		}
 	}
 	b.out, b.writes, b.bits, b.last, b.err = b.out[:0], b.writes[:0], 0, false, nil
 	b.buf = append(b.buf[:0], z.tail...)
@@ -553,15 +578,47 @@ func (z *zBlocks) block() (*zBlock, error) {
 	return b, nil
 }
 
+// blockBytes is the memory of a block: the dictionary, the data and its
+// output.
+func (z *zBlocks) blockBytes() int64 { return int64(zWindow + 2*z.blk + zOutSlack) }
+
+// newBlock makes a block, if the memory limit has room for it.
+func (z *zBlocks) newBlock() (*zBlock, error) {
+	need := z.blockBytes()
+	if err := z.env.Budget.Reserve(need, "png compression block"); err != nil {
+		return nil, err
+	}
+	z.held += need
+	if z.kept != nil && len(z.kept.blocks) > 0 {
+		n := len(z.kept.blocks)
+		b := z.kept.blocks[n-1]
+		z.kept.blocks = z.kept.blocks[:n-1]
+		return b, nil
+	}
+	return &zBlock{buf: make([]byte, 0, zWindow+z.blk), out: make([]byte, 0, z.blk+zOutSlack)}, nil
+}
+
 // ahead is the memory the blocks need at the least, beyond what is reserved
 // so far, to be compressed from level 7 (a compressor, and a block to fill
-// while another is compressed): the search for the filters, which reserves
-// after the blocks are set up, leaves it free.
+// while another is compressed; at level 10 also the compressor's workers):
+// the search for the filters, which reserves after the blocks are set up,
+// leaves it free.
 func (z *zBlocks) ahead() int64 {
 	if z.newComp == nil {
 		return 0
 	}
-	n := 2 * int64(zWindow+2*z.blk+zOutSlack)
+	var n int64
+	if z.paidFor == 0 {
+		n = 2 * z.blockBytes()
+	}
+	if z.level == zopfliLevel {
+		// The workers to parse the parts of a block on all the helpers:
+		// Zopfli's parse takes most of the time, and they cut it more than
+		// more compressors for the search do (q1, 1080×1882, at the default
+		// limit with 7 helpers: 19.4s with a worker on each and none more
+		// for the search, 28.3s with one more for the search and one worker).
+		n += int64(z.ways-1) * zopfli.WorkerBytes()
+	}
 	if !z.prepaid {
 		n += z.compBytes
 	}

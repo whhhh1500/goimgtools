@@ -10,8 +10,8 @@ package zopfli
 // and a position is searched again only once the area is full. The matches
 // are the same either way.
 //
-// The slices are made once, for the longest block a Compressor takes, and
-// cut to each block.
+// The slices are the room of a part of a block in the Compressor's arena
+// (see worker.bind).
 type matchCache struct {
 	length []uint16
 	dist   []uint16
@@ -20,18 +20,15 @@ type matchCache struct {
 	used   int
 }
 
-// subPerByte is the room in sub for each byte of a block: a photograph
-// takes 12.4 bytes a position, a screenshot 5.4.
+// subPerByte is the room in sub for each byte of a part: a photograph
+// takes 12.4 bytes a position, a screenshot 5.4 (the parts of 5 images,
+// with more than 4KB, took 14.8 at the most).
 const subPerByte = 16
 
 // cacheBytes is the memory of a cache for blocks of up to n bytes.
 func cacheBytes(n int) int64 { return int64(n) * (2 + 2 + 4 + subPerByte) }
 
-func makeMatchCache(n int) matchCache {
-	return matchCache{length: make([]uint16, n), dist: make([]uint16, n), at: make([]uint32, n), sub: make([]byte, subPerByte*n)}
-}
-
-// init readies the cache for a block of blockSize bytes.
+// init readies the cache for a part of blockSize bytes.
 func (c *matchCache) init(blockSize int) {
 	c.length, c.dist, c.at = c.length[:blockSize], c.dist[:blockSize], c.at[:blockSize]
 	for i := range c.length {

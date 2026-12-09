@@ -365,6 +365,20 @@ func countsLengths(llCounts *[numLL]uint64, dCounts *[numD]uint64, llLengths, dL
 // A match replaced stays replaced, so the replaced ones are one bit each.
 // room is two bits an item at least.
 func (s *lz77Store) writeMore(lstart, lend int, room []uint64, w *bitWriter) {
+	m := s.chooseMore(lstart, lend, room)
+	s.emitMore(lstart, lend, &m, w)
+}
+
+// moreCodes is what writeMore chooses for a block: its codes, and the
+// matches replaced by literals (in the room it was given).
+type moreCodes struct {
+	ll    [numLL]uint32
+	d     [numD]uint32
+	marks []uint64
+}
+
+// chooseMore chooses the codes of writeMore; it writes nothing but room.
+func (s *lz77Store) chooseMore(lstart, lend int, room []uint64) moreCodes {
 	n := lend - lstart
 	k := (n + 63) / 64
 	marks, bestMarks := room[:k], room[k:2*k]
@@ -425,6 +439,14 @@ func (s *lz77Store) writeMore(lstart, lend int, room []uint64, w *bitWriter) {
 			copy(bestMarks, marks)
 		}
 	}
+	return moreCodes{ll: bestLL, d: bestD, marks: bestMarks}
+}
+
+// emitMore writes the header and symbols of a block with the codes chosen.
+func (s *lz77Store) emitMore(lstart, lend int, m *moreCodes, w *bitWriter) {
+	n := lend - lstart
+	bestLL, bestD, bestMarks := &m.ll, &m.d, m.marks
+	marked := func(m []uint64, i int) bool { return m[i>>6]&(1<<(i&63)) != 0 }
 	var llSymbols [numLL]uint32
 	var dSymbols [numD]uint32
 	addDynamicTree(bestLL[:], bestD[:], allWays, w)

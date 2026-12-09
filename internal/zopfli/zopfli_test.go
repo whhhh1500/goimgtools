@@ -248,7 +248,7 @@ func (g *goWorkers) Release(n int64) {
 // memory for many workers, for one, or for none, the bytes are Zopfli's,
 // and the memory lent is given back.
 func TestWorkers(t *testing.T) {
-	for _, room := range []int64{1 << 40, workerBytes(minWorker), 0} {
+	for _, room := range []int64{1 << 40, workerBytes(), 0} {
 		g := &goWorkers{room: room}
 		c := New(DefaultOptions(), 1000)
 		c.SetWorkers(g)
@@ -261,6 +261,22 @@ func TestWorkers(t *testing.T) {
 		c.Release()
 		if g.used != 0 {
 			t.Errorf("room %d: %d bytes not given back", room, g.used)
+		}
+	}
+	// With the options of ECT and FineSplit, whose searches are made on
+	// the Workers too: the bytes made without them.
+	more := DefaultOptions()
+	more.Ultra, more.MoreCodes, more.FineSplit, more.BlockSplittingMax, more.NumIterations = true, true, true, 0, 5
+	for name, data := range testInputs() {
+		want := New(more, len(data)).Compress(nil, data, 0, true)
+		for _, room := range []int64{1 << 40, workerBytes(), 0} {
+			g := &goWorkers{room: room}
+			c := New(more, len(data))
+			c.SetWorkers(g)
+			if got := c.Compress(nil, data, 0, true); !bytes.Equal(got, want) {
+				t.Errorf("more options, room %d, %s: other bytes than without Workers", room, name)
+			}
+			c.Release()
 		}
 	}
 }
@@ -343,11 +359,11 @@ func TestFineSplit(t *testing.T) {
 		}
 		return total
 	}
-	if fs := fineSplit(s, nil); !near(fs) || cost(fs) >= cost(nil) {
+	if fs := fineSplit(inOrder, s, nil); !near(fs) || cost(fs) >= cost(nil) {
 		t.Errorf("fineSplit %v (%.0f bits, %.0f unsplit): no split near byte %d", fs, cost(fs), cost(nil), edge)
 	}
 	zs := c.blockSplitLZ77(s, 0)
-	fs := fineSplit(s, zs)
+	fs := fineSplit(inOrder, s, zs)
 	for _, at := range zs {
 		if !slices.Contains(fs, at) {
 			t.Errorf("fineSplit %v leaves out %d of %v", fs, at, zs)

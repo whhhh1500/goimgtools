@@ -140,7 +140,7 @@ func TestBruteParseSame(t *testing.T) {
 		{2, 1, 50, 16}, {3, 2, 50, 256}, {4, 3, 60, 16}, {5, 4, 60, 16}, {8, 1, 300, 256}, {61, 3, 400, 16},
 		{301, 3, 300, 256}, {1500, 4, 120, 16}, {4096, 1, 40, 16}, {4099, 3, 40, 256}, {4100, 3, 30, 16}, {9001, 3, 30, 256}, {70001, 4, 6, 16},
 	} {
-		b, err := newBruteFilter(pipeline.NewEnv(0, ""), c.rowBytes, c.chain, false, 0)
+		b, err := newBruteFilter(pipeline.NewEnv(0, ""), c.rowBytes, c.chain, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

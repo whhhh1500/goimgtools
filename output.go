@@ -788,10 +788,12 @@ type PNGOptions struct {
 	// palette is written in the order its colours first appear, as ECT
 	// writes it, without the colours no pixel uses. On the same 17 images
 	// it is 0.39% smaller than level 9 and 0.23% smaller than ECT -9
-	// (smaller on 15 of them), in 438s with 8 threads against level 9's
-	// 31.5s (ECT: 606s on 6 cores). Its compressor takes about 50MB for
-	// each thread compressing: with the default memory limit it compresses
-	// on one thread, with a limit of 480MB on 8.
+	// (smaller on 15 of them), in 397s with 8 threads and a memory limit of
+	// 480MB, 760s with the default limit, against level 9's 22s (ECT: 606s
+	// on 6 cores). Its compressor takes about 48MB, and each other thread
+	// parsing a block with it 0.5MB: with the default memory limit it
+	// compresses one block at a time, on all the threads, with a limit of
+	// 480MB eight blocks at once.
 	CompressionLevel int
 	// Colors, 2 to 256, reduces the image to that many colours, chosen for
 	// this image, and writes a paletted PNG. This is how PNG files are made

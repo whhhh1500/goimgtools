@@ -190,8 +190,8 @@ func keptBytes(rowBytes int, real bool) int {
 // matches at chain earlier positions, or with real scores them by
 // compressing them; then it takes compressors to score candidates on
 // helpers at the same time, as many as the memory limit has room for while
-// leaving keep bytes free.
-func newBruteFilter(env *pipeline.Env, rowBytes, chain int, real bool, keep int64) (*bruteFilter, error) {
+// leaving keep(n) bytes free with n of them (nil: none).
+func newBruteFilter(env *pipeline.Env, rowBytes, chain int, real bool, keep func(n int) int64) (*bruteFilter, error) {
 	need := bruteBytes(rowBytes, real)
 	if err := env.Budget.Reserve(need, "png filter search"); err != nil {
 		return nil, err
@@ -232,7 +232,11 @@ func newBruteFilter(env *pipeline.Env, rowBytes, chain int, real bool, keep int6
 		b.real = b.reals[0]
 		for env.Helpers() > 0 && len(b.reals) < nFilter {
 			more := scorerBytes(rowBytes)
-			if env.Budget.Limit()-env.Budget.Used()-more < keep || env.Budget.Reserve(more, "png filter search") != nil {
+			var k int64
+			if keep != nil {
+				k = keep(len(b.reals) + 1)
+			}
+			if env.Budget.Limit()-env.Budget.Used()-more < k || env.Budget.Reserve(more, "png filter search") != nil {
 				break
 			}
 			b.reserved += more

@@ -61,13 +61,13 @@ func (s *blockState) tryFromCache(pos int, limit *int, sublen []uint16) (dist, l
 	return 0, 0, false
 }
 
-func (s *blockState) storeInCache(pos, limit int, sublen []uint16, dist, length uint16) {
+func (s *blockState) storeInCache(pos int, full bool, sublen []uint16, dist, length uint16) {
 	if s.lmc == nil {
 		return
 	}
 	lp := pos - s.blockStart
 	available := s.lmc.length[lp] == 0 || s.lmc.dist[lp] != 0
-	if limit == maxMatch && sublen != nil && !available {
+	if full && sublen != nil && !available {
 		if length < minMatch {
 			s.lmc.dist[lp], s.lmc.length[lp] = 0, 0
 		} else {
@@ -88,6 +88,10 @@ func (s *blockState) findLongestMatch(h *hash, data []byte, pos, size, limit int
 	if size-pos < minMatch {
 		return 0, 0
 	}
+	// A search for every length is cached even where the block's end cuts
+	// it short (Zopfli searches those again each time): a block's searches
+	// all end at its end, and give the same each time.
+	full := limit == maxMatch
 	if pos+limit > size {
 		limit = size - pos
 	}
@@ -138,7 +142,7 @@ func (s *blockState) findLongestMatch(h *hash, data []byte, pos, size, limit int
 				}
 			}
 		}
-		if !usingSecond && bestLength >= h.same[hpos] && h.val2 == h.hashVal2[p] {
+		if !usingSecond && bestLength >= h.same[hpos] && h.val2 == int32(h.hashVal2[p]) {
 			usingSecond = true
 			hprev = h.prev2
 		}
@@ -157,7 +161,7 @@ func (s *blockState) findLongestMatch(h *hash, data []byte, pos, size, limit int
 			break
 		}
 	}
-	s.storeInCache(pos, limit, sublen, bestDist, bestLength)
+	s.storeInCache(pos, full, sublen, bestDist, bestLength)
 	return bestDist, bestLength
 }
 

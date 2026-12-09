@@ -421,7 +421,16 @@ func (e *encoder) writeImage(w io.Writer, cb int, level int) error {
 		if level >= 9 {
 			chain = bruteChain9
 		}
-		if brute, err = newBruteFilter(e.env, sz, chain, level >= zopfliLevel, zw.ahead()); err != nil {
+		// Room is left for the blocks, and for the trial of the filters,
+		// which takes more with more of the search's compressors.
+		ahead, scored := zw.ahead(), level >= zopfliLevel
+		keep := func(n int) int64 {
+			if !scored {
+				return ahead
+			}
+			return ahead + trialNeed(sz, segmentBytes(level), true, min(n, nTrial))
+		}
+		if brute, err = newBruteFilter(e.env, sz, chain, scored, keep); err != nil {
 			return err
 		}
 		defer brute.release()

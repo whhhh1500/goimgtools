@@ -164,13 +164,12 @@ type squeezer struct {
 	lenBits  [maxMatch + 1]int
 	lenBitsF [maxMatch + 1]float64
 	lenCost  [maxMatch + 1]float64
-}
 
-// squeezerBytes is the memory of a squeezer for blocks of up to n bytes.
-func squeezerBytes(n int) int64 { return int64(n+1) * (2 + 4) }
-
-func makeSqueezer(n int, h *hash) squeezer {
-	return squeezer{lengths: make([]uint16, n+1), costs: make([]uint32, n+1), h: h}
+	// The positions at which the runs of the block's parse take their
+	// shortcut through a long run of the same byte: they depend on the data
+	// alone, and are found by the first run (runsKnown then set).
+	runAt     []int32
+	runsKnown bool
 }
 
 // bestLengths finds the cheapest way to every byte of data[inStart:inEnd]
@@ -198,11 +197,13 @@ func (q *squeezer) bestLengths(s *blockState, data []byte, inStart, inEnd int, s
 	}
 	minCost := costModelMinCost(cm)
 	h := q.h
-	h.reset()
-	h.warmup(data, windowStart, inEnd)
-	for i := windowStart; i < inStart; i++ {
-		h.update(data, i, inEnd)
+	known := q.runsKnown
+	var lz lazyHash
+	lz.start(h, data, windowStart, inStart, inEnd, !known)
+	if !known {
+		q.runAt = q.runAt[:0]
 	}
+	next := 0 // in q.runAt
 	costs, lengths := q.costs[:blockSize+1], q.lengths[:blockSize+1]
 	large := math.Float32bits(largeFloat)
 	for i := 1; i <= blockSize; i++ {
@@ -214,16 +215,24 @@ func (q *squeezer) bestLengths(s *blockState, data []byte, inStart, inEnd int, s
 	sublen := q.sublen[:]
 	for i := inStart; i < inEnd; i++ {
 		j := i - inStart
-		h.update(data, i, inEnd)
-		if h.same[i&windowMask] > maxMatch*2 && i > inStart+maxMatch+1 && i+maxMatch*2+1 < inEnd &&
-			h.same[(i-maxMatch)&windowMask] > maxMatch {
+		lz.enter(i)
+		var shortcut bool
+		if known {
+			if shortcut = next < len(q.runAt) && int(q.runAt[next]) == i; shortcut {
+				next++
+			}
+		} else if shortcut = h.same[i&windowMask] > maxMatch*2 && i > inStart+maxMatch+1 && i+maxMatch*2+1 < inEnd &&
+			h.same[(i-maxMatch)&windowMask] > maxMatch; shortcut {
+			q.runAt = append(q.runAt, int32(i))
+		}
+		if shortcut {
 			symbolCost := cm(maxMatch, 1)
 			for k := 0; k < maxMatch; k++ {
 				costs[j+maxMatch] = math.Float32bits(float32(cost(j) + symbolCost))
 				lengths[j+maxMatch] = maxMatch
 				i++
 				j++
-				h.update(data, i, inEnd)
+				lz.enter(i)
 			}
 		}
 		seg := s.stored(i)
@@ -231,7 +240,15 @@ func (q *squeezer) bestLengths(s *blockState, data []byte, inStart, inEnd int, s
 		if seg != nil {
 			leng = uint16(seg[len(seg)-3]) + 3
 		} else {
-			_, leng = s.findLongestMatch(h, data, i, inEnd, maxMatch, sublen)
+			limit := maxMatch
+			var ok bool
+			if _, leng, ok = s.tryFromCache(i, &limit, sublen); !ok && inEnd-i < minMatch {
+				leng, ok = 0, true // as the search returns there
+			}
+			if !ok {
+				lz.need(i)
+				_, leng = s.findLongestMatch(h, data, i, inEnd, maxMatch, sublen)
+			}
 		}
 		if i+1 <= inEnd {
 			if c := cm(int(data[i]), 0) + cost(j); c < cost(j+1) {
@@ -293,6 +310,7 @@ func (q *squeezer) bestLengths(s *blockState, data []byte, inStart, inEnd int, s
 			}
 		}
 	}
+	q.runsKnown = true
 	return cost(blockSize)
 }
 
@@ -325,26 +343,118 @@ func followPath[L uint16 | uint32](s *blockState, h *hash, data []byte, inStart,
 	if inStart > windowSize {
 		windowStart = inStart - windowSize
 	}
-	h.reset()
-	h.warmup(data, windowStart, inEnd)
-	for i := windowStart; i < inStart; i++ {
-		h.update(data, i, inEnd)
-	}
+	var lz lazyHash
+	lz.start(h, data, windowStart, inStart, inEnd, false)
 	pos := inStart
 	for _, l := range path {
 		length := uint16(l)
-		h.update(data, pos, inEnd)
+		lz.enter(pos)
 		if length >= minMatch {
-			dist, _ := s.findLongestMatch(h, data, pos, inEnd, int(length), nil)
+			limit := int(length)
+			dist, _, ok := s.tryFromCache(pos, &limit, nil)
+			if !ok && inRun(data, pos, int(length), inEnd, lz.windowStart) {
+				// A match inside a long run, where the optimal parse took
+				// its shortcut and searched nothing.
+				dist, ok = 1, true
+			}
+			if !ok {
+				lz.need(pos)
+				dist, _ = s.findLongestMatch(h, data, pos, inEnd, int(length), nil)
+			}
 			sink.add(length, dist, pos)
 		} else {
 			length = 1
 			sink.add(uint16(data[pos]), 0, pos)
 		}
 		for j := 1; j < int(length); j++ {
-			h.update(data, pos+j, inEnd)
+			lz.enter(pos + j)
 		}
 		pos += int(length)
+	}
+}
+
+// inRun reports whether data[pos-1:pos+length] are all the same byte, the
+// hash's characters at pos being in the data (end): the search at pos for
+// a match of length then stops at its first candidate, the position before
+// (the last entered, with the same 3 bytes), at distance 1.
+func inRun(data []byte, pos, length, end, windowStart int) bool {
+	if pos-1 < windowStart || pos+length > end || pos+minMatch > end {
+		return false
+	}
+	b := data[pos-1]
+	for _, c := range data[pos : pos+length] {
+		if c != b {
+			return false
+		}
+	}
+	return true
+}
+
+// lazyHash enters the positions of a parse into the hash only once a search
+// needs it. After the first run the match cache answers the searches of
+// the optimal parse (all but the positions it has no room for), and
+// entering every position was then a third of the time of the parse. When
+// a search falls through the cache, the hash is made what entering every
+// position from the start would have made it: the positions of the window
+// before the search (32KB, the farthest a match reaches, and the one at
+// 32KB, whose slot the search's own position takes) entered from a fresh
+// hash; positions beyond the window take no part in a search (their slots
+// have been taken by later ones, and the chains stop at the window's
+// edge). From there on every position is entered. The searches, and so
+// the parse, are the same.
+//
+// The optimal parse also needs the run of the same byte at each position
+// (hash.same) for its shortcut through long runs: with sameToo it is kept
+// as update keeps it while the hash is not live.
+type lazyHash struct {
+	h                *hash
+	data             []byte
+	windowStart, end int
+	live, sameToo    bool
+}
+
+func (l *lazyHash) start(h *hash, data []byte, windowStart, inStart, end int, sameToo bool) {
+	*l = lazyHash{h: h, data: data, windowStart: windowStart, end: end, sameToo: sameToo}
+	if inStart > 0 {
+		// The run is counted afresh at the first position: the same length.
+		h.same[(inStart-1)&windowMask] = 0
+	}
+}
+
+// enter enters pos, which follows the position entered before.
+func (l *lazyHash) enter(pos int) {
+	if l.live {
+		l.h.update(l.data, pos, l.end)
+		return
+	}
+	if !l.sameToo {
+		return
+	}
+	// As update counts it.
+	h, data := l.h, l.data
+	amount := 0
+	if s := h.same[(pos-1)&windowMask]; s > 1 {
+		amount = int(s) - 1
+	}
+	for pos+amount+1 < l.end && data[pos] == data[pos+amount+1] && amount < 65535 {
+		amount++
+	}
+	h.same[pos&windowMask] = uint16(amount)
+}
+
+// need makes the hash what it is once every position up to pos has been
+// entered, pos having been entered last.
+func (l *lazyHash) need(pos int) {
+	if l.live {
+		return
+	}
+	l.live = true
+	h := l.h
+	p0 := max(l.windowStart, pos-windowSize)
+	h.reset()
+	h.warmup(l.data, p0, l.end)
+	for i := p0; i <= pos; i++ {
+		h.update(l.data, i, l.end)
 	}
 }
 
@@ -365,6 +475,7 @@ func (q *squeezer) run(s *blockState, data []byte, inStart, inEnd int, stats *sy
 // first run.
 func (w *worker) lz77Optimal(s *blockState, data []byte, inStart, inEnd, numIterations int, store parseSink) {
 	q := &w.q
+	q.runsKnown = false // a new block
 	var stats, bestStats, lastStats symbolStats
 	ran := ranState{w: 1, z: 2}
 	lastRandomStep := -1
@@ -429,5 +540,6 @@ func (w *worker) lz77Optimal(s *blockState, data []byte, inStart, inEnd, numIter
 // sink, and its path stays in c.q.path.
 func (w *worker) lz77OptimalFixed(s *blockState, data []byte, inStart, inEnd int, sink parseSink) {
 	s.blockStart, s.blockEnd = inStart, inEnd
+	w.q.runsKnown = false
 	w.q.run(s, data, inStart, inEnd, nil, sink)
 }

@@ -2,6 +2,12 @@ English | [中文](zh-CN/CHANGELOG.md)
 
 # Changelog
 
+## Unreleased
+
+### Changes
+
+- PNG level 10 takes much less time, the files the same. Each block's compressor now keeps its memory in one piece divided among the parts Zopfli splits the block into, so a thread that parses a part needs only 0.5MB of its own (its hash tables, halved to 16-bit entries), not a compressor's: with the default memory limit a block is parsed on all the threads where 0.4.0 had room for one. The sizes Zopfli's search for split points compares, the codes of each block and level 9's version of the block are worked out on the free threads too, the block's split points and codes chosen in the same order as before. The 17 screenshots, photographs and game artwork with 8 threads: 760s instead of 1,453s with the default memory limit, 397s instead of 455s with a limit of 480MB. On one thread, the photograph of 6000×4000 at 1536 wide takes 20.8s instead of 24.5s. The memory reserved for the compressor and the two blocks ahead of it is now used, so images that stayed well under the default limit come nearer it: the most any of the 17 took is 83.6MB instead of 78.9MB (working set), and some took 15–19MB more (51.8MB to 70.9MB, 46.2MB to 63.7MB); with 480MB the most is 274MB instead of 316MB; on one thread 62.4MB instead of 60.0MB.
+
 ## 0.4.0 (2026-12-07)
 
 ### Upgrading from 0.3.1

@@ -18,15 +18,18 @@ const (
 	hashMask     = 32767
 )
 
+// The hash values are of 15 bits, and the positions within the window: they
+// are kept in 16 bits (Zopfli keeps them in ints, and 65536 heads), and -1
+// for none.
 type hash struct {
-	head    []int32
+	head    []int16
 	prev    []uint16
-	hashVal []int32
+	hashVal []int16
 	val     int32
 
-	head2    []int32
+	head2    []int16
 	prev2    []uint16
-	hashVal2 []int32
+	hashVal2 []int16
 	val2     int32
 
 	same []uint16
@@ -34,8 +37,8 @@ type hash struct {
 
 func newHash(size int) *hash {
 	return &hash{
-		head: make([]int32, 65536), prev: make([]uint16, size), hashVal: make([]int32, size),
-		head2: make([]int32, 65536), prev2: make([]uint16, size), hashVal2: make([]int32, size),
+		head: make([]int16, hashMask+1), prev: make([]uint16, size), hashVal: make([]int16, size),
+		head2: make([]int16, hashMask+1), prev2: make([]uint16, size), hashVal2: make([]int16, size),
 		same: make([]uint16, size),
 	}
 }
@@ -68,13 +71,13 @@ func (h *hash) update(data []byte, pos, end int) {
 		c = data[pos+minMatch-1]
 	}
 	h.updateValue(c)
-	h.hashVal[hpos] = h.val
-	if hd := h.head[h.val]; hd != -1 && h.hashVal[hd] == h.val {
+	h.hashVal[hpos] = int16(h.val)
+	if hd := h.head[h.val]; hd != -1 && int32(h.hashVal[hd]) == h.val {
 		h.prev[hpos] = uint16(hd)
 	} else {
 		h.prev[hpos] = hpos
 	}
-	h.head[h.val] = int32(hpos)
+	h.head[h.val] = int16(hpos)
 
 	amount := 0
 	if s := h.same[(pos-1)&windowMask]; s > 1 {
@@ -86,13 +89,13 @@ func (h *hash) update(data []byte, pos, end int) {
 	h.same[hpos] = uint16(amount)
 
 	h.val2 = ((int32(h.same[hpos]) - minMatch) & 255) ^ h.val
-	h.hashVal2[hpos] = h.val2
-	if hd := h.head2[h.val2]; hd != -1 && h.hashVal2[hd] == h.val2 {
+	h.hashVal2[hpos] = int16(h.val2)
+	if hd := h.head2[h.val2]; hd != -1 && int32(h.hashVal2[hd]) == h.val2 {
 		h.prev2[hpos] = uint16(hd)
 	} else {
 		h.prev2[hpos] = hpos
 	}
-	h.head2[h.val2] = int32(hpos)
+	h.head2[h.val2] = int16(hpos)
 }
 
 func (h *hash) warmup(data []byte, pos, end int) {

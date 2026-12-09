@@ -1,24 +1,85 @@
 package zopfli
 
-import "sync"
+import (
+	"sync"
+	"unsafe"
+)
 
-// A worker holds the memory of the optimal parse of a part of the data:
-// the hash chains, the longest match cache and the squeezer's arrays, for
-// parts of up to cap bytes.
+// A worker makes the optimal parse of a part of the data: it has hash
+// chains of its own, and the room of the part in the Compressor's arena for
+// the longest match cache and the squeezer's arrays (see bind).
 type worker struct {
 	h     *hash
 	lmc   matchCache
 	q     squeezer
-	cap   int
 	ultra bool // see Options.Ultra
 }
 
-// workerBytes is the memory of a worker for parts of up to n bytes.
-func workerBytes(n int) int64 { return hashBytes + cacheBytes(n) + squeezerBytes(n) }
+// workerBytes is the memory of a worker beyond its room in the arena.
+func workerBytes() int64 { return hashBytes + int64(unsafe.Sizeof(worker{})) }
 
-func newWorker(n int) *worker {
+// WorkerBytes is the memory a Compressor takes from its Workers for each
+// part it parses on them at the same time (see SetWorkers).
+func WorkerBytes() int64 { return workerBytes() }
+
+func newWorker(ultra bool) *worker {
 	h := newHash(windowSize)
-	return &worker{h: h, lmc: makeMatchCache(n), q: makeSqueezer(n, h), cap: n}
+	return &worker{h: h, q: squeezer{h: h}, ultra: ultra}
+}
+
+// arena is the memory of the optimal parses of the parts of a block of up
+// to n bytes: the longest match cache, and the squeezer's arrays. Each part
+// takes the room of its own bytes, so that the parts are parsed at the same
+// time in the memory of one parse of the whole block (Zopfli's parse of a
+// part takes memory for its bytes, one part after the other). A worker for
+// another part takes only its hash chains (1MB), where it took as much as
+// the part's bytes made 30 times, and a block's parts were parsed at the
+// same time only as far as the memory limit had room for that.
+type arena struct {
+	length, dist []uint16
+	at           []uint32
+	sub          []byte
+	lengths      []uint16
+	costs        []uint32
+	runAt        []int32
+}
+
+// arenaSlack is the parts of a block of n bytes, less one, that the arena
+// has room for at the same time: a part takes an entry beyond its bytes in
+// the squeezer's arrays, and in runAt. A block cut into more is parsed a
+// part at a time, each in the room of the whole block.
+func arenaSlack(n int) int { return n/1024 + 16 }
+
+// arenaBytes is the memory of an arena for blocks of up to n bytes.
+func arenaBytes(n int) int64 {
+	k := int64(arenaSlack(n))
+	return cacheBytes(n) + (int64(n)+1+k)*(2+4) + 4*(int64(n/maxMatch)+1+k)
+}
+
+func makeArena(n int) arena {
+	k := arenaSlack(n)
+	return arena{
+		length: make([]uint16, n), dist: make([]uint16, n), at: make([]uint32, n), sub: make([]byte, subPerByte*n),
+		lengths: make([]uint16, n+1+k), costs: make([]uint32, n+1+k), runAt: make([]int32, n/maxMatch+1+k),
+	}
+}
+
+// bind gives w the room in a of part i of a block, of size bytes from start
+// bytes into the block: its bytes' room in the cache, and in the squeezer's
+// arrays from i entries further on (so that it follows the room of the
+// parts before it, which takes an entry beyond their bytes each). The part
+// takes room of no other as long as i is within arenaSlack; a part parsed
+// on its own may take the room of the whole block, as part 0 from 0.
+func (w *worker) bind(a *arena, i, start, size int) {
+	end := start + size
+	w.lmc = matchCache{length: a.length[start:end:end], dist: a.dist[start:end:end], at: a.at[start:end:end],
+		sub: a.sub[subPerByte*start : subPerByte*end : subPerByte*end]}
+	q := &w.q
+	from, to := start+i, start+i+size+1
+	q.lengths, q.costs = a.lengths[from:to:to], a.costs[from:to:to]
+	r := start/maxMatch + i
+	q.runAt = a.runAt[r : r : r+size/maxMatch+1]
+	q.runsKnown = false
 }
 
 // Workers lends a Compressor more cores, and memory for them, to make the
@@ -39,50 +100,31 @@ type Workers interface {
 // other). Release gives back the memory it took from w.
 func (c *Compressor) SetWorkers(w Workers) { c.workers = w }
 
-// minWorker is the least a worker is made for: most parts of a block of
-// 1MB are shorter (a block is split into 15 parts at most), so that the
-// workers can be used again for the next.
-const minWorker = 256 << 10
-
-// takeWorker returns a worker for a part of n bytes: the Compressor's own
-// if it is free, one kept from before, or a new one if the memory limit has
-// room for it; nil if none.
-func (c *Compressor) takeWorker(n int) *worker {
+// takeWorker returns a worker: the Compressor's own if it is free, one kept
+// from before, or a new one if the memory limit has room for it; nil if
+// none.
+func (c *Compressor) takeWorker() *worker {
 	c.mu.Lock()
 	if !c.ownBusy {
 		c.ownBusy = true
 		c.mu.Unlock()
 		return c.own
 	}
-	for i, w := range c.pool {
-		if w.cap >= n {
-			c.pool = append(c.pool[:i], c.pool[i+1:]...)
-			c.mu.Unlock()
-			return w
-		}
-	}
-	var drop int64
-	if len(c.pool) > 0 {
-		// None is large enough: one gives way to a larger.
-		drop = workerBytes(c.pool[0].cap)
-		c.pool = c.pool[1:]
-		c.reserved -= drop
+	if n := len(c.pool); n > 0 {
+		w := c.pool[n-1]
+		c.pool = c.pool[:n-1]
+		c.mu.Unlock()
+		return w
 	}
 	c.mu.Unlock()
-	if drop > 0 {
-		c.workers.Release(drop)
-	}
-	m := max(n, minWorker)
-	need := workerBytes(m)
+	need := workerBytes()
 	if !c.workers.Reserve(need) {
 		return nil
 	}
 	c.mu.Lock()
 	c.reserved += need
 	c.mu.Unlock()
-	w := newWorker(m)
-	w.ultra = c.opts.Ultra
-	return w
+	return newWorker(c.opts.Ultra)
 }
 
 func (c *Compressor) giveWorker(w *worker) {
@@ -106,30 +148,49 @@ func (c *Compressor) Release() {
 	}
 }
 
-// eachPart calls fn for each part, of the lengths given, with a worker: on
-// the Workers, at the same time, each with a worker of its own; the parts
-// left without one (when the memory limit has no room), and all of them
-// without Workers, one after the other with the Compressor's own.
+// eachPart calls fn for each part of a block, of the lengths given, with a
+// worker bound to the part's room in the arena: on the Workers, at the same
+// time, each with a worker of its own; the parts left without one (when the
+// memory limit has no room), and all of them without Workers, one after the
+// other with the Compressor's own. The parts are bound to the same room
+// either way (in the room of the whole block, one after the other, when
+// there are more than the arena has room for at once), so that the cache
+// has the same room for each.
 func (c *Compressor) eachPart(lens []int, fn func(i int, w *worker)) {
-	if c.workers == nil || len(lens) == 1 {
+	parted := len(lens)-1 <= arenaSlack(c.max)
+	start := 0
+	starts := make([]int, len(lens))
+	for i, n := range lens {
+		starts[i] = start
+		start += n
+	}
+	bound := func(i int, w *worker) {
+		if parted {
+			w.bind(&c.arena, i, starts[i], lens[i])
+		} else {
+			w.bind(&c.arena, 0, 0, lens[i])
+		}
+		fn(i, w)
+	}
+	if c.workers == nil || len(lens) == 1 || !parted {
 		for i := range lens {
-			fn(i, c.own)
+			bound(i, c.own)
 		}
 		return
 	}
 	left := make([]bool, len(lens))
 	c.workers.Parallel(len(lens), func(i int) {
-		w := c.takeWorker(lens[i])
+		w := c.takeWorker()
 		if w == nil {
 			left[i] = true
 			return
 		}
 		defer c.giveWorker(w)
-		fn(i, w)
+		bound(i, w)
 	})
 	for i, l := range left {
 		if l {
-			fn(i, c.own)
+			bound(i, c.own)
 		}
 	}
 }

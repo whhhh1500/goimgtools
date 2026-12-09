@@ -96,7 +96,18 @@ type kScratch struct {
 	lists  [][2]*kNode
 }
 
-var kScratches = sync.Pool{New: func() any { return new(kScratch) }}
+// kScratches holds them at the size of the largest run (Deflate's
+// alphabets have at most numLL symbols, codes at most 15 bits): grown as
+// runs needed it, the scratches of the threads splitting a block at the
+// same time were remade many times over (18MB of garbage at level 10 on
+// an image of 6.5 million pixels, garbage that raised the peak).
+var kScratches = sync.Pool{New: func() any {
+	return &kScratch{
+		leaves: make([]kNode, 0, numLL),
+		nodes:  make([]kNode, 15*2*numLL),
+		lists:  make([][2]*kNode, 15),
+	}
+}}
 
 // lengthLimitedCodeLengths sets bitLengths to the lengths of a Huffman code
 // for frequencies with no code longer than maxBits. It reports false if

@@ -122,7 +122,7 @@ Every other feature, one thread, on the same photograph unless a heading says ot
 | png level 4 | 0.96s, 9.3MB / 15.5MB, file 44.4MB | 1.15s, 33.6MB / 21.9MB, file 63.6MB | 1.21s, 81.8MB / 79.5MB, file 63.6MB | 1.49s, 114MB / 110MB, file 44.7MB |  | less memory |
 | png level 9 | 12.75s, 24.7MB / 31.3MB, file 42.0MB | 1.39s, 33.7MB / 22.0MB, file 58.0MB; libvips filter=all: 3.63s, 33.7MB / 21.9MB, file 45.1MB | 1.45s, 82.0MB / 79.7MB, file 58.0MB | 3.33s, 114MB / 110MB, file 45.8MB |  | less memory, 9.2 times the fastest's time |
 | png 256 colours | 2.25s, 16.1MB / 22.8MB, 91.6MB to temporary files, file 9.7MB | 5.56s, 132MB / 124MB, file 10.2MB | 5.61s, 180MB / 182MB, file 10.2MB | 1.84s, 314MB / 310MB, file 9.5MB |  | less memory |
-| png level 10, 1536 wide | 24.55s, 59.8MB / 76.8MB, file 1.9MB |  |  |  |  | this package only |
+| png level 10, 1536 wide | 20.76s, 62.4MB / 77.9MB, file 1.9MB |  |  |  |  | this package only |
 | gif same size | 1.80s, 13.8MB / 20.2MB, 91.6MB to temporary files, file 11.7MB | 7.33s, 290MB / 309MB, file 12.5MB | 7.40s, 338MB / 366MB, file 12.5MB | 1.73s, 314MB / 310MB, file 11.6MB |  | less memory |
 | gif lossy 24, 1536 wide | 0.46s, 15.1MB / 21.6MB, 6.0MB to temporary files, file 241KB |  |  |  |  | this package only |
 | webp near-lossless 60 | 16.07s, 29.9MB / 41.1MB, 93.6MB to temporary files, file 15.2MB | 19.48s, 693MB / 752MB, file 15.1MB | 19.68s, 740MB / 808MB, file 15.1MB |  | cwebp: 19.68s, 618MB / 674MB, file 15.1MB | less memory |

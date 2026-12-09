@@ -36,7 +36,8 @@ type Compressor struct {
 	opts Options
 	max  int // the longest data it has memory for
 
-	own *worker
+	own   *worker
+	arena arena
 	// The parse of all the data (or first the greedy parse that splits it).
 	whole lz77Store
 	// With MoreCodes, room for two bits an item of a block (see writeMore).
@@ -49,7 +50,7 @@ type Compressor struct {
 }
 
 // hashBytes is the memory of the hash chains.
-const hashBytes = 2*65536*4 + 2*windowSize*2 + 2*windowSize*4 + windowSize*2
+const hashBytes = 2*(hashMask+1)*2 + 2*windowSize*2 + 2*windowSize*2 + windowSize*2
 
 // Bytes is the memory a Compressor takes for data of up to maxInput bytes
 // (beyond the dictionary): about 43 bytes for each, and 1MB. It is made
@@ -58,12 +59,13 @@ const hashBytes = 2*65536*4 + 2*windowSize*2 + 2*windowSize*4 + windowSize*2
 // peak on 1MB of a photograph).
 func Bytes(maxInput int) int64 {
 	n := max(maxInput, 1)
-	return workerBytes(n) + storeBytes(n) + marksBytes(n) + int64(unsafe.Sizeof(Compressor{}))
+	return workerBytes() + arenaBytes(n) + storeBytes(n) + marksBytes(n) + int64(unsafe.Sizeof(Compressor{}))
 }
 
 // marksBytes is the memory MoreCodes takes for blocks of up to n items: two
-// bits an item (counted whether the options ask for it or not).
-func marksBytes(n int) int64 { return 2 * 8 * int64(n/64+1) }
+// bits an item, and a word more of each for each block (see writeBlocks),
+// counted whether the options ask for it or not.
+func marksBytes(n int) int64 { return 2 * 8 * int64(n/64+1+arenaSlack(n)) }
 
 // New makes a Compressor for data of up to maxInput bytes; it takes
 // Bytes(maxInput) of memory. Longer data is compressed too, with memory
@@ -76,11 +78,14 @@ func New(opts Options, maxInput int) *Compressor {
 
 func (c *Compressor) grow(n int) {
 	c.max = n
-	c.own = newWorker(n)
-	c.own.ultra = c.opts.Ultra
+	if c.own == nil {
+		c.own = newWorker(c.opts.Ultra)
+	}
+	c.arena = arena{} // before the new one is made
+	c.arena = makeArena(n)
 	c.whole = makeStore(n)
 	if c.opts.MoreCodes {
-		c.marks = make([]uint64, 2*(n/64+1))
+		c.marks = make([]uint64, 2*(n/64+1+arenaSlack(n)))
 	}
 }
 
@@ -228,11 +233,64 @@ func addLZ77Block(btype int, final bool, s *lz77Store, lstart, lend int, more []
 	w.addHuffmanBits(llSymbols[256], llLengths[256])
 }
 
-func (c *Compressor) addLZ77BlockAutoType(final bool, s *lz77Store, lstart, lend int, w *bitWriter) {
+// blockPlan is what is found for a block before it is written: its sizes
+// as each type, and with MoreCodes, the codes chosen for it as a dynamic
+// block, when it may be one (nil if not chosen yet).
+type blockPlan struct {
+	unc, fixed, dyn float64
+	more            *moreCodes
+}
+
+func planBlock(s *lz77Store, lstart, lend int) blockPlan {
+	return blockPlan{unc: calculateBlockSize(s, lstart, lend, 0), fixed: calculateBlockSize(s, lstart, lend, 1),
+		dyn: calculateBlockSize(s, lstart, lend, 2)}
+}
+
+// writeBlocks writes the parse s as blocks split at split, the last final
+// if final is. Their sizes, and with MoreCodes their codes, are found at
+// the same time (see Compressor.each), each block's codes in a room of
+// its own in c.marks (at its first item's word, and two words more for
+// each block before it), when there are not more blocks than that has
+// room for; then they are written one after the other.
+func (c *Compressor) writeBlocks(final bool, s *lz77Store, split []int, w *bitWriter) {
+	n := len(split) + 1
+	bound := func(i int) (int, int) {
+		start, end := 0, s.size()
+		if i > 0 {
+			start = split[i-1]
+		}
+		if i < len(split) {
+			end = split[i]
+		}
+		return start, end
+	}
+	plans := make([]blockPlan, n)
+	c.each(n, func(i int) {
+		ls, le := bound(i)
+		plans[i] = planBlock(s, ls, le)
+	})
+	if c.marks != nil && n-1 <= arenaSlack(c.max) {
+		more := make([]moreCodes, n)
+		c.each(n, func(i int) {
+			// A dynamic block is written only where it is no larger than a
+			// stored one (see addLZ77BlockAutoType).
+			ls, le := bound(i)
+			if p := &plans[i]; ls != le && !(p.unc < p.dyn) {
+				at := 2 * (ls/64 + i)
+				more[i] = s.chooseMore(ls, le, c.marks[at:at+2*((le-ls+63)/64)])
+				p.more = &more[i]
+			}
+		})
+	}
+	for i := range plans {
+		ls, le := bound(i)
+		c.addLZ77BlockAutoType(i == n-1 && final, s, ls, le, &plans[i], w)
+	}
+}
+
+func (c *Compressor) addLZ77BlockAutoType(final bool, s *lz77Store, lstart, lend int, plan *blockPlan, w *bitWriter) {
 	more := c.marks
-	unc := calculateBlockSize(s, lstart, lend, 0)
-	fixed := calculateBlockSize(s, lstart, lend, 1)
-	dyn := calculateBlockSize(s, lstart, lend, 2)
+	unc, fixed, dyn := plan.unc, plan.fixed, plan.dyn
 	expensiveFixed := s.size() < 1000 || fixed <= float64(dyn*1.1)
 	if lstart == lend {
 		f := uint32(0)
@@ -251,6 +309,7 @@ func (c *Compressor) addLZ77BlockAutoType(final bool, s *lz77Store, lstart, lend
 	if expensiveFixed {
 		inStart = int(s.pos[lstart])
 		inEnd = inStart + s.byteRange(lstart, lend)
+		c.own.bind(&c.arena, 0, 0, inEnd-inStart)
 		bs = c.own.blockState(&c.opts, inStart, inEnd, true)
 		var counts symbolCounts
 		c.own.lz77OptimalFixed(bs, s.data, inStart, inEnd, &counts)
@@ -274,6 +333,15 @@ func (c *Compressor) addLZ77BlockAutoType(final bool, s *lz77Store, lstart, lend
 		} else {
 			addLZ77Block(1, final, s, lstart, lend, more, w)
 		}
+	case plan.more != nil:
+		f := uint32(0)
+		if final {
+			f = 1
+		}
+		w.addBit(f)
+		w.addBit(0)
+		w.addBit(1)
+		s.emitMore(lstart, lend, plan.more, w)
 	default:
 		addLZ77Block(2, final, s, lstart, lend, more, w)
 	}
@@ -292,6 +360,7 @@ func (c *Compressor) deflatePart(btype int, final bool, data []byte, inStart, in
 	case 1:
 		store := &c.whole
 		store.reset(data)
+		c.own.bind(&c.arena, 0, 0, inEnd-inStart)
 		bs := c.own.blockState(&c.opts, inStart, inEnd, true)
 		c.own.lz77OptimalFixed(bs, data, inStart, inEnd, store)
 		addLZ77Block(1, final, store, 0, store.size(), more, w)
@@ -321,19 +390,27 @@ func (c *Compressor) deflatePart(btype int, final bool, data []byte, inStart, in
 		counts[i] = sink.n
 	})
 	lz77.pack(at, counts)
-	totalCost := 0.0
+	// The estimates of the blocks' sizes are made at the same time, and
+	// added up in order (see Compressor.each).
+	sizes := make([]float64, npoints+1)
+	firsts := make([]int, npoints+1)
 	item := 0
 	for i := 0; i <= npoints; i++ {
-		totalCost += blockSizeAutoType(lz77, item, item+counts[i], counts[i])
+		firsts[i] = item
 		item += counts[i]
 		if i < npoints {
 			split[i] = item
 		}
 	}
+	c.each(npoints+1, func(i int) { sizes[i] = blockSizeAutoType(lz77, firsts[i], firsts[i]+counts[i], counts[i]) })
+	totalCost := 0.0
+	for _, v := range sizes {
+		totalCost += v
+	}
 	if opts.BlockSplitting && npoints > 1 {
 		split2 := c.blockSplitLZ77(lz77, opts.BlockSplittingMax)
-		totalCost2 := 0.0
-		for i := 0; i <= len(split2); i++ {
+		sizes2 := make([]float64, len(split2)+1)
+		c.each(len(sizes2), func(i int) {
 			start, end := 0, lz77.size()
 			if i > 0 {
 				start = split2[i-1]
@@ -341,24 +418,18 @@ func (c *Compressor) deflatePart(btype int, final bool, data []byte, inStart, in
 			if i < len(split2) {
 				end = split2[i]
 			}
-			totalCost2 += calculateBlockSizeAutoType(lz77, start, end)
+			sizes2[i] = calculateBlockSizeAutoType(lz77, start, end)
+		})
+		totalCost2 := 0.0
+		for _, v := range sizes2 {
+			totalCost2 += v
 		}
 		if totalCost2 < totalCost {
 			split = split2
 		}
 	}
 	if opts.FineSplit && opts.BlockSplitting {
-		split = fineSplit(lz77, split)
+		split = fineSplit(c.each, lz77, split)
 	}
-	npoints = len(split)
-	for i := 0; i <= npoints; i++ {
-		start, end := 0, lz77.size()
-		if i > 0 {
-			start = split[i-1]
-		}
-		if i < npoints {
-			end = split[i]
-		}
-		c.addLZ77BlockAutoType(i == npoints && final, lz77, start, end, w)
-	}
+	c.writeBlocks(final, lz77, split, w)
 }
