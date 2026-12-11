@@ -10,8 +10,9 @@
 //
 // How it works:
 //
-//   - statistics: a fixed 2.5MB histogram with exact bin means (hist.go),
-//     in which smooth areas count for more than busy ones;
+//   - statistics: a histogram of at most 2.5MB (1.3MB for an image without
+//     translucent pixels) with exact bin means (hist.go), in which smooth
+//     areas count for more than busy ones;
 //   - palette: the box with the largest squared error is cut where the cut
 //     leaves the least error, until there are enough boxes; the box means
 //     are refined with k-means over the histogram and then over a sample
@@ -295,7 +296,7 @@ func (q *quantized) load() (image.Image, error) {
 	b := q.bounds
 	w, h := b.Dx(), b.Dy()
 	var (
-		bins       []bin
+		hist       *histogram
 		d          = &distinct{limit: min(q.colors, distinctMax)}
 		e          *exactHist
 		exactFreed bool
@@ -312,7 +313,7 @@ func (q *quantized) load() (image.Image, error) {
 		if s == nil {
 			return nil, errors.New("goimgtools: source returned no strip")
 		}
-		if bins == nil {
+		if hist == nil {
 			if p, ok := s.(*image.Paletted); ok && len(p.Palette) <= q.colors {
 				q.state = statePass
 				return s, nil
@@ -324,7 +325,7 @@ func (q *quantized) load() (image.Image, error) {
 			if err := q.reserve(int64(w)*4, "quantizer row"); err != nil {
 				return nil, err
 			}
-			bins = make([]bin, numBins)
+			hist = newHistogram()
 			q.row = make([]byte, w*4)
 			q.spill = pipeline.NewSpill(q.env)
 			q.spill.Expect(int64(w) * 4 * int64(h))
@@ -336,7 +337,7 @@ func (q *quantized) load() (image.Image, error) {
 		conv := rowFunc(s, b.Min.X)
 		for ; y < r.Max.Y; y++ {
 			conv(q.row, y)
-			addRow(bins, d, e, q.row)
+			addRow(hist, d, e, q.row)
 			if _, err := q.spill.Write(q.row); err != nil {
 				return nil, err
 			}
@@ -348,7 +349,7 @@ func (q *quantized) load() (image.Image, error) {
 			q.reserved -= exactBytes
 		}
 	}
-	if bins == nil || y != b.Max.Y {
+	if hist == nil || y != b.Max.Y {
 		return nil, io.ErrUnexpectedEOF
 	}
 
@@ -367,21 +368,21 @@ func (q *quantized) load() (image.Image, error) {
 		}
 	} else {
 		k := q.colors
-		transparent = bins[binTransparent].n != 0
+		transparent = hist.transparent
 		if transparent {
 			k--
 		}
 		var pts []bin
 		var opaque int
 		if e.over {
-			pts, opaque = points(bins)
+			pts, opaque = points(hist.bins)
 		} else {
-			pts, opaque = exactPoints(bins, e)
+			pts, opaque = exactPoints(hist.bins, e)
 		}
 		cent, solid = centres(pts, opaque, k, q.env.Parallel, q.env.Helpers()+1)
 	}
 	// The histogram is not needed any more; what follows gets its room.
-	bins, e = nil, nil
+	hist, e = nil, nil
 	held := int64(numBins * binBytes)
 	if !exactFreed {
 		held += exactBytes

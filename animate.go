@@ -953,6 +953,9 @@ func (s *frameSeq) next() (pipeline.Source, int, error) {
 	}
 	fr, info, err := s.anim.nextFrame()
 	if err == io.EOF {
+		// The canvas is not drawn on again: its memory goes back now, for
+		// encoders that read every frame before they write (GIF).
+		s.cv.close()
 		return nil, 0, io.EOF
 	}
 	if err != nil {

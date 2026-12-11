@@ -5,8 +5,8 @@ import (
 	"image/color"
 )
 
-// The colour statistics of pass 1 are a histogram of fixed size, so that
-// its memory does not depend on the image:
+// The colour statistics of pass 1 are a histogram of bounded size, so that
+// its memory does not grow with the image:
 //
 //   - opaque pixels (alpha 255): 65536 bins, red 5 bits, green 6, blue 5;
 //   - translucent pixels (alpha 1..254): 15 alpha levels of 17 values each,
@@ -23,7 +23,9 @@ import (
 // counting at 2^27 (pixels count 1 to 4 times, see smoothWeight), so the
 // sums fit 32 bits for any image size.
 //
-// 126977 bins of 20 bytes are 2.5MB. After pass 1 the occupied bins are
+// 126977 bins of 20 bytes are 2.5MB; the translucent ones (1.2MB) are only
+// made once a translucent pixel is counted, which most images have none of,
+// and the transparent one is a flag. After pass 1 the occupied bins are
 // turned, in place, into the weighted points the palette is computed from,
 // so building the palette needs no further memory.
 const (
@@ -42,6 +44,16 @@ type bin struct {
 	n uint32
 	v [4]int32
 }
+
+// histogram is the bins of pass 1: the opaque ones, followed by the
+// translucent ones once there are any; whether there are fully transparent
+// pixels is all that is kept of those.
+type histogram struct {
+	bins        []bin
+	transparent bool
+}
+
+func newHistogram() *histogram { return &histogram{bins: make([]bin, opaqueBins)} }
 
 // Colours are compared in a space with premultiplied colour channels, as
 // pngquant does: the more transparent two pixels are, the less their colour
@@ -234,12 +246,13 @@ func pixKey(p []byte) uint32 {
 
 // addRow counts the pixels of one NRGBA row, after setting the fully
 // transparent ones to (0,0,0,0).
-func addRow(bins []bin, d *distinct, e *exactHist, row []byte) {
+func addRow(h *histogram, d *distinct, e *exactHist, row []byte) {
 	for i := 3; i < len(row); i += 4 {
 		if row[i] == 0 {
 			row[i-3], row[i-2], row[i-1] = 0, 0, 0
 		}
 	}
+	bins := h.bins
 	prev, have := uint32(0), false
 	for i := 0; i+3 < len(row); i += 4 {
 		p := row[i : i+4 : i+4]
@@ -251,22 +264,31 @@ func addRow(bins []bin, d *distinct, e *exactHist, row []byte) {
 			k = int(r>>3)<<11 | int(g>>2)<<5 | int(b>>3)
 			o = [4]int32{int32(r & 7), int32(g & 3), int32(b & 7), 0}
 		case 0:
-			k = binTransparent
+			k = -1
 		default:
+			if len(bins) == opaqueBins {
+				bins = make([]bin, binTransparent)
+				copy(bins, h.bins)
+				h.bins = bins
+			}
 			l := int(a-1) / 17
 			k = opaqueBins + l<<12 | int(r>>4)<<8 | int(g>>4)<<4 | int(b>>4)
 			o = [4]int32{int32(r & 15), int32(g & 15), int32(b & 15), int32(int(a-1) - l*17)}
 		}
-		wt := smoothWeight(row, i)
-		if q := &bins[k]; q.n < binCap {
-			q.n += uint32(wt)
-			q.v[0] += o[0] * wt
-			q.v[1] += o[1] * wt
-			q.v[2] += o[2] * wt
-			q.v[3] += o[3] * wt
-		}
-		if !e.over && a != 0 {
-			e.add(pixKey(p), uint32(wt))
+		if k < 0 {
+			h.transparent = true
+		} else {
+			wt := smoothWeight(row, i)
+			if q := &bins[k]; q.n < binCap {
+				q.n += uint32(wt)
+				q.v[0] += o[0] * wt
+				q.v[1] += o[1] * wt
+				q.v[2] += o[2] * wt
+				q.v[3] += o[3] * wt
+			}
+			if !e.over {
+				e.add(pixKey(p), uint32(wt))
+			}
 		}
 		if !d.over {
 			if key := pixKey(p); !have || key != prev {
@@ -277,12 +299,11 @@ func addRow(bins []bin, d *distinct, e *exactHist, row []byte) {
 	}
 }
 
-// points turns the occupied bins, except the transparent one, into weighted
-// points at the front of bins and returns them; the first opaque of them
-// are those of the opaque pixels.
+// points turns the occupied bins into weighted points at the front of bins
+// and returns them; the first opaque of them are those of the opaque pixels.
 func points(bins []bin) (pts []bin, opaque int) {
 	n := 0
-	for k := 0; k < binTransparent; k++ {
+	for k := 0; k < len(bins); k++ {
 		if k == opaqueBins {
 			opaque = n
 		}
@@ -309,6 +330,9 @@ func points(bins []bin) (pts []bin, opaque int) {
 			int32(float64(chanLevel(0, r)*f) + 0.5), int32(float64(chanLevel(1, g)*f) + 0.5), int32(float64(chanLevel(2, b)*f) + 0.5), int32(float64(a*alphaScale) + 0.5),
 		}}
 		n++
+	}
+	if len(bins) == opaqueBins {
+		opaque = n // no translucent bins were made
 	}
 	return bins[:n], opaque
 }

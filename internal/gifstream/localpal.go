@@ -127,7 +127,7 @@ func (t *frameTee) writeLocal(w io.Writer, env *pipeline.Env, stored *pipeline.S
 	keys := make([]uint32, 0, px)
 	row := make([]byte, 4*fw)
 	var bufs [3][]byte
-	var wayBufs [2][]uint32 // see waysOf
+	chunk := make([]uint32, 1024) // see wayReader
 	colours := new(colourTable)
 	rd := pipeline.NewSeqReader(stored, 0, stored.Size(), 64<<10)
 	prevDisposal := byte(disposalBackground)
@@ -151,20 +151,26 @@ func (t *frameTee) writeLocal(w io.Writer, env *pipeline.Env, stored *pipeline.S
 		}
 		// The ways to write the frame, as colour keys: as it is, and, for
 		// a frame of changes, with no transparency or with it over runs.
-		keyed := [][]uint32{keys}
+		n := 1
 		if k > 0 && infos[k].diff && prevDisposal == disposalNone {
-			wayBufs[0], wayBufs[1] = waysOf(keys, rect, screen, fw, wayBufs[0], wayBufs[1])
-			keyed = append(keyed, wayBufs[0], wayBufs[1])
+			n = 3
 		}
 		var ways []way
-		for i, keys := range keyed {
-			pal, ti := paletteOf(keys, colours)
+		for i := range n {
+			wr := wayReader{way: i, keys: keys, r: rect, screen: screen, sw: fw}
+			pal, ti := paletteOf(&wr, chunk, colours)
 			if len(pal) > 256 {
 				continue
 			}
+			if cap(bufs[i]) < len(keys) {
+				bufs[i] = make([]byte, 0, len(keys))
+			}
 			pix := bufs[i][:0]
-			for _, c := range keys {
-				pix = append(pix, colours.get(c))
+			wr.start()
+			for m := wr.read(chunk); m > 0; m = wr.read(chunk) {
+				for _, c := range chunk[:m] {
+					pix = append(pix, colours.get(c))
+				}
 			}
 			bufs[i] = pix
 			ways = append(ways, way{pix, pal, ti})
@@ -197,50 +203,102 @@ func (t *frameTee) writeLocal(w io.Writer, env *pipeline.Env, stored *pipeline.S
 	return aw.Close()
 }
 
-// waysOf returns a frame of changes (its unchanged pixels transparent) with
-// those pixels as the picture shows them instead, and with transparency
-// only over stretches of them of more than one colour (see waysOfIndices).
-// The two are written into the storage of into1 and into2 when it is large
-// enough (the frames of an animation one after another).
-func waysOf(keys []uint32, r image.Rectangle, screen []uint32, sw int, into1, into2 []uint32) (opaque, runs []uint32) {
-	opaque = append(into1[:0], keys...)
-	runs = append(into2[:0], keys...)
-	w := r.Dx()
-	same, start := 0, 0
-	for i, c := range keys {
-		if c != noColour {
-			same = 0
-			continue
-		}
-		shown := screen[(r.Min.Y+i/w)*sw+r.Min.X+i%w]
-		opaque[i] = shown
-		switch {
-		case same == 0:
-			start, same = i, 1
-			runs[i] = shown
-		case same == 1 && shown != runs[i-1]:
-			for j := start; j < i; j++ {
-				runs[j] = noColour
-			}
-			same = 2
-			runs[i] = noColour
-		case same > 1:
-			runs[i] = noColour
-		default:
-			runs[i] = shown
-		}
-	}
-	return opaque, runs
+// wayReader hands out the colour keys of a way of writing a frame, a chunk
+// at a time: way 0 the keys as they are; for a frame of changes (its
+// unchanged pixels transparent), way 1 with those pixels as the picture
+// shows them instead, and way 2 with transparency only over stretches of
+// them of more than one colour (see waysOfIndices). They are worked out as
+// they are handed out: kept, the two took eight bytes a pixel.
+type wayReader struct {
+	way    int
+	keys   []uint32
+	r      image.Rectangle
+	screen []uint32
+	sw     int
+	i      int    // the next key
+	x, y   int    // where it is on the screen, once started
+	run    int    // keys left of the stretch being handed out (way 2)
+	runC   uint32 // what they are handed out as
 }
 
-// paletteOf returns the palette of the colour keys (sorted, the transparent
-// entry last when there is one), the index of each key and the transparent
-// index (-1 for none). The palette may come out longer than 256.
-func paletteOf(keys []uint32, index *colourTable) (color.Palette, int) {
+// start goes back to the first key; read starts from there.
+func (w *wayReader) start() {
+	w.i, w.x, w.y, w.run = 0, w.r.Min.X, w.r.Min.Y, 0
+}
+
+// step moves the place on the screen on by one key.
+func (w *wayReader) step() {
+	if w.x++; w.x == w.r.Max.X {
+		w.x, w.y = w.r.Min.X, w.y+1
+	}
+}
+
+// read puts the next keys in buf and returns how many; 0 after the last.
+func (w *wayReader) read(buf []uint32) int {
+	n := 0
+	switch w.way {
+	case 0:
+		n = copy(buf, w.keys[w.i:])
+		w.i += n
+	case 1:
+		for ; n < len(buf) && w.i < len(w.keys); n++ {
+			c := w.keys[w.i]
+			if c == noColour {
+				c = w.screen[w.y*w.sw+w.x]
+			}
+			buf[n] = c
+			w.i++
+			w.step()
+		}
+	default:
+		for n < len(buf) {
+			if w.run > 0 {
+				k := min(w.run, len(buf)-n)
+				for j := range k {
+					buf[n+j] = w.runC
+				}
+				n, w.run = n+k, w.run-k
+				continue
+			}
+			if w.i == len(w.keys) {
+				break
+			}
+			if c := w.keys[w.i]; c != noColour {
+				buf[n] = c
+				n++
+				w.i++
+				w.step()
+				continue
+			}
+			// A stretch of unchanged pixels: as shown if all show one
+			// colour, transparent otherwise.
+			first := w.screen[w.y*w.sw+w.x]
+			c, j := first, w.i
+			for ; j < len(w.keys) && w.keys[j] == noColour; j++ {
+				if w.screen[w.y*w.sw+w.x] != first {
+					c = noColour
+				}
+				w.step()
+			}
+			w.run, w.runC, w.i = j-w.i, c, j
+		}
+	}
+	return n
+}
+
+// paletteOf returns the palette of the colour keys w hands out from the
+// start (sorted, the transparent entry last when there is one), the index
+// of each key and the transparent index (-1 for none), reading them through
+// chunk. The palette may come out longer than 256.
+func paletteOf(w *wayReader, chunk []uint32, index *colourTable) (color.Palette, int) {
 	index.reset()
-	for _, c := range keys {
-		if index.add(c) && index.n > 257 {
-			break
+	w.start()
+read:
+	for m := w.read(chunk); m > 0; m = w.read(chunk) {
+		for _, c := range chunk[:m] {
+			if index.add(c) && index.n > 257 {
+				break read
+			}
 		}
 	}
 	sorted := make([]uint32, 0, index.n)
