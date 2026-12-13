@@ -183,6 +183,55 @@ func reverse(dst, src []uint8, n, bpp int) {
 	}
 }
 
+// transpose writes k rows of sw pixels, stride bytes apart in src, into dst
+// with x and y swapped. They are the rows i0 to i0+k of a round of n, and
+// dst holds the round as sw rows of n pixels: row x is the column x of the
+// round, or the column sw-1-x with mirrorY, its pixels in the opposite
+// order with mirrorX.
+func transpose(dst, src []uint8, stride, sw, i0, k, n, bpp int, mirrorX, mirrorY bool) {
+	// A few columns at a time, so that each row of src is read along and
+	// not one pixel of every row in turn.
+	const tile = 16
+	for x0 := 0; x0 < sw; x0 += tile {
+		x1 := min(x0+tile, sw)
+		for i := i0; i < i0+k; i++ {
+			j := i
+			if mirrorX {
+				j = n - 1 - i
+			}
+			s := src[(i-i0)*stride+x0*bpp : (i-i0)*stride+x1*bpp]
+			switch bpp {
+			case 4:
+				for x := x0; x < x1; x++ {
+					dy := x
+					if mirrorY {
+						dy = sw - 1 - x
+					}
+					d := dst[(dy*n+j)*4:][:4:4]
+					p := s[(x-x0)*4:][:4:4]
+					d[0], d[1], d[2], d[3] = p[0], p[1], p[2], p[3]
+				}
+			case 1:
+				for x := x0; x < x1; x++ {
+					dy := x
+					if mirrorY {
+						dy = sw - 1 - x
+					}
+					dst[dy*n+j] = s[x-x0]
+				}
+			default:
+				for x := x0; x < x1; x++ {
+					dy := x
+					if mirrorY {
+						dy = sw - 1 - x
+					}
+					copy(dst[(dy*n+j)*bpp:(dy*n+j+1)*bpp], s[(x-x0)*bpp:(x-x0+1)*bpp])
+				}
+			}
+		}
+	}
+}
+
 // mirror reverses every row, strip by strip.
 type mirror struct {
 	src      *pixSource
@@ -248,6 +297,7 @@ type turned struct {
 	band     image.Image
 	bpp      int
 	n        int // rows per output strip
+	rows     int // source rows per round of writes to the store
 	y        int // next output row
 	reserved int64
 	// A transposed image is stored as it comes: each round of source rows
@@ -287,13 +337,11 @@ func (t *turned) load() error {
 	sw, sh := sb.Dx(), sb.Dy()
 	dw := t.rect.Dx()
 	var (
-		buf    []uint8 // source rows collected for one round of writes
-		blk    []uint8 // transposed: the round as a block of the result
-		blkOff int64   // where the next block goes
-		run    []uint8
-		rows   int // rows buf can hold
-		have   int // rows in buf
-		y0     int // source row of buf[0], relative to sb.Min.Y
+		buf    []uint8 // the source rows of one round of writes, as they are stored
+		blkOff int64   // transposed: where the next block goes
+		rows   int     // rows buf can hold
+		have   int     // rows in buf
+		y0     int     // source row of buf[0], relative to sb.Min.Y
 		bpp    int
 		proto  image.Image
 		bufRes int64
@@ -305,20 +353,18 @@ func (t *turned) load() error {
 			return nil
 		}
 		if !t.o.Swap {
-			// Whole rows, mirrored as needed; only their order changes.
-			for i := 0; i < have; i++ {
-				row := buf[i*sw*bpp : (i+1)*sw*bpp]
-				if t.o.MirrorX {
-					reverse(run[:sw*bpp], row, sw, bpp)
-					row = run[:sw*bpp]
-				}
-				dy := y0 + i
-				if t.o.MirrorY {
-					dy = sh - 1 - dy
-				}
-				if _, err := t.sc.WriteAt(row, int64(dy)*int64(dw)*int64(bpp)); err != nil {
-					return err
-				}
+			// Whole rows, already mirrored and in the order of the result
+			// (see where they are collected): the round goes in one piece
+			// to where it came in the source, so the store is written from
+			// its start to its end. (Every row written at its place in the
+			// result, the last row of the store first, took twice the time
+			// on disk: 0.39s for a flip of 24 megapixels, 0.21s like this.)
+			round := buf[:have*sw*bpp]
+			if t.o.MirrorY {
+				round = buf[(rows-have)*sw*bpp : rows*sw*bpp]
+			}
+			if _, err := t.sc.WriteAt(round, int64(y0)*int64(sw)*int64(bpp)); err != nil {
+				return err
 			}
 			y0, have = y0+have, 0
 			return nil
@@ -327,25 +373,11 @@ func (t *turned) load() error {
 		// and the collected rows are a run of consecutive pixels in it. The
 		// runs of all the rows make one block, written in one piece (a write
 		// for every row took most of the time of a quarter turn).
-		for x := 0; x < sw; x++ {
-			dy := x
-			if t.o.MirrorY {
-				dy = sw - 1 - x
-			}
-			row := blk[dy*have*bpp : (dy+1)*have*bpp]
-			for i := 0; i < have; i++ {
-				j := i
-				if t.o.MirrorX {
-					j = have - 1 - i
-				}
-				copy(row[j*bpp:(j+1)*bpp], buf[(i*sw+x)*bpp:(i*sw+x+1)*bpp])
-			}
-		}
 		dx := y0
 		if t.o.MirrorX {
 			dx = sh - y0 - have
 		}
-		if _, err := t.sc.WriteAt(blk[:sw*have*bpp], blkOff); err != nil {
+		if _, err := t.sc.WriteAt(buf[:sw*have*bpp], blkOff); err != nil {
 			return err
 		}
 		t.blocks = append(t.blocks, turnBlock{off: blkOff, dx: dx, w: have})
@@ -375,27 +407,26 @@ func (t *turned) load() error {
 			if t.sc, err = pipeline.NewScratch(t.env, int64(sw)*int64(sh)*int64(bpp)); err != nil {
 				return err
 			}
-			// Source rows are collected before they are written to their
-			// new places. With the store in memory a few rows do. On disk a
-			// transposed image is written in runs as long as the rows
-			// collected, so there it is as many as an eighth of the limit
-			// holds, at most 4MB: fewer, longer writes. (Measured on a 24
-			// megapixel image: 8MB 1.10s, 4MB 1.25s, 2MB 1.63s.)
+			// Source rows are collected, in the arrangement of the result,
+			// before they are written. A few rows do, except for a
+			// transposed image on disk: a strip of the result is read from
+			// every block, in runs as long as the rows collected, so there
+			// it is as many as a sixteenth of the limit holds, at most 2MB:
+			// fewer, longer reads. (Measured on a quarter turn of 24
+			// megapixels: 4MB 0.26s, 2MB 0.28s, 1MB 0.32s, 512KB 0.46s,
+			// 256KB 0.70s. A flip takes 0.21s from 256KB to 4MB.)
 			rowBytes := int64(sw) * int64(bpp)
 			room := int64(256 << 10)
-			if t.sc.OnDisk() {
-				room = min(4<<20, t.env.Budget.Limit()/8)
-			}
 			if t.o.Swap && t.sc.OnDisk() {
-				room /= 2 // the rows and their block share it
+				room = min(2<<20, t.env.Budget.Limit()/16)
 			}
 			rows = int(max(1, min(int64(sh), room/rowBytes)))
-			bufRes = rowBytes*int64(rows) + int64(max(sw, rows))*int64(bpp)
-			// Transposed: the block of a round, and the rows of an output
-			// strip in one block (held until Close).
+			t.rows = rows
+			bufRes = rowBytes * int64(rows)
+			// Transposed: the rows of an output strip in one block (held
+			// until Close).
 			var tmpRes int64
 			if t.o.Swap {
-				bufRes += rowBytes * int64(rows)
 				tmpRes = int64(t.n) * int64(rows) * int64(bpp)
 			}
 			if err := t.env.Budget.Reserve(bufRes+tmpRes, "rotation buffer"); err != nil {
@@ -404,9 +435,7 @@ func (t *turned) load() error {
 			}
 			t.reserved += tmpRes
 			buf = make([]uint8, rowBytes*int64(rows))
-			run = make([]uint8, max(sw, rows)*bpp)
 			if t.o.Swap {
-				blk = make([]uint8, rowBytes*int64(rows))
 				t.tmp = make([]uint8, tmpRes)
 			}
 		} else if b != bpp {
@@ -416,9 +445,39 @@ func (t *turned) load() error {
 			proto = p // the palette may grow; keep the latest
 		}
 		r := s.Bounds()
+		if t.o.Swap {
+			// Transposed straight into the block of the round, as many rows
+			// of the strip at a time as the round still takes.
+			for y := r.Min.Y; y < r.Max.Y; {
+				n := min(rows, sh-y0) // the rows of this round
+				if n <= 0 {
+					return io.ErrUnexpectedEOF // more rows than the source said
+				}
+				k := min(r.Max.Y-y, n-have)
+				so := (y-sr.Min.Y)*stride + (r.Min.X-sr.Min.X)*bpp
+				transpose(buf, pix[so:], stride, sw, have, k, n, bpp, t.o.MirrorX, t.o.MirrorY)
+				y += k
+				if have += k; have == n {
+					if err := flush(); err != nil {
+						return err
+					}
+				}
+			}
+			continue
+		}
 		for y := r.Min.Y; y < r.Max.Y; y++ {
 			so := (y-sr.Min.Y)*stride + (r.Min.X-sr.Min.X)*bpp
-			copy(buf[have*sw*bpp:], pix[so:so+sw*bpp])
+			// Not transposed, a row goes into the round where the result
+			// has it: from the end backwards for a top-bottom mirror.
+			slot := have
+			if t.o.MirrorY {
+				slot = rows - 1 - have
+			}
+			if t.o.MirrorX {
+				reverse(buf[slot*sw*bpp:(slot+1)*sw*bpp], pix[so:so+sw*bpp], sw, bpp)
+			} else {
+				copy(buf[slot*sw*bpp:], pix[so:so+sw*bpp])
+			}
 			if have++; have == rows {
 				if err := flush(); err != nil {
 					return err
@@ -460,6 +519,30 @@ func (t *turned) Next() (image.Image, error) {
 			for i := 0; i < n; i++ {
 				copy(pix[i*stride+b.dx*bpp:], seg[i*b.w*bpp:(i+1)*b.w*bpp])
 			}
+		}
+	} else if t.o.MirrorY {
+		// The rounds are in the store in the order they came, each with its
+		// rows in the order of the result: the result takes the rounds from
+		// the last to the first.
+		sh := t.rect.Dy()
+		for y := t.y; y < y1; {
+			sy := sh - 1 - y               // the source row of y
+			r0 := sy - sy%t.rows           // the first source row of its round
+			last := min(r0+t.rows, sh) - 1 // the round's last source row, stored first
+			n := min(y1-y, sy-r0+1)        // rows of the result left in the round
+			off := int64(r0+last-sy) * int64(rowBytes)
+			if stride == rowBytes {
+				if _, err := t.sc.ReadAt(pix[(y-t.y)*stride:][:n*rowBytes], off); err != nil {
+					return nil, err
+				}
+			} else {
+				for i := 0; i < n; i++ {
+					if _, err := t.sc.ReadAt(pix[(y+i-t.y)*stride:][:rowBytes], off+int64(i)*int64(rowBytes)); err != nil {
+						return nil, err
+					}
+				}
+			}
+			y += n
 		}
 	} else if stride == rowBytes {
 		if _, err := t.sc.ReadAt(pix[:(y1-t.y)*rowBytes], int64(t.y)*int64(rowBytes)); err != nil {

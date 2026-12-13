@@ -101,14 +101,14 @@ The JPEG written here is 5% smaller (120,406 bytes against 127,034, libjpeg-turb
 | Without shrinking, to lossless WebP | 28.9MB | 26.1MB | 4.63s (3.88s with 8 threads) |
 | Without shrinking, to BMP | 72MB | 8.1MB | 0.13s |
 | Without shrinking, to TIFF (uncompressed) | 96MB | 7.5MB | 0.09s |
-| Rotate 90°, without shrinking | 6.0MB | 13.9MB | 0.31s |
-| Rotate 90°, then shrink to 1536 | 0.1MB | 14.2MB | 0.19s |
+| Rotate 90°, without shrinking | 6.0MB | 12.2MB | 0.28s |
+| Rotate 90°, then shrink to 1536 | 0.1MB | 13.6MB | 0.19s |
 | Shrink to 1536, GIF output | 0.4MB | 14.2MB | 0.43s |
 | Without shrinking, outlined text watermark tiled across the whole image | 6.3MB | 11.5MB | 0.20s |
 | Shrink to 1536, lossy WebP output | 10KB | 12.0MB | 0.30s |
 
 - Measured with `cmd/memprobe` (which flattens over white, as the benchmark above does) on 21 November 2026; the probe's start-up footprint is now about 6.1MB. The two rows of lossy WebP were measured again on 27 November, when their colours came to be converted in two passes rather than four, in a series that ran about a tenth slower throughout (the first of them took 4.88s before the change that day, effort 1, which the change does not touch, 1.59s; the probe started at 6.8MB). The peak of the first of them is from later that day, when what the encoder stores came to go to temporary files (22.3MB before; the times did not change).
-- When rotating by 90° without shrinking, the 96MB of pixel data is held in a temporary file; with all data in memory (a limit of 768MB or more), the time is 0.28s and the peak 102MB.
+- When rotating by 90° without shrinking, the 96MB of pixel data is held in a temporary file; with all data in memory (a limit of 768MB or more), the time is 0.24s and the peak 102MB.
 - Lossless WebP from PNG RGB 6000×4000 (42.2MB; the same image as in the table above): output 28.9MB, peak 25.9MB, 4.99s (4.50s with 8 threads).
 - Lossy WebP with transparency (the 6000×4000 photograph in a soft round window, quality 75): 2.82MB, peak 24.9MB, 7.4s (4.4s with 8 threads). The peak is the median of 15 runs, which ran from 22.6MB to 28.4MB with the moment the garbage collector happens to run while the alpha plane is coded; before what the encoder stores went to temporary files it was 33.4MB (32.9MB to 34.4MB). The alpha plane is coded on one core, in up to 8MB of its own; at 24 megapixels, it is coded without the lossless encoder's optimal parse below effort 7.
 - Before encoding, lossy WebP must convert the whole image to YUV, store it, and measure every macroblock (as required by segment-based quantization; see [Compatibility and comparisons](compatibility.md#webp-encoders)). Images of no more than 256KB after conversion are kept in memory; larger ones are written directly to a temporary file and read back only row by row. What the first pass leaves, the alpha plane and the coded partitions go to temporary files as well once they pass 1MB (4.6MB more on disk for the photograph above, for 5.6MB less memory): what stays in memory can cost twice its size at the peak, the heap being let grow to twice what is in use before the garbage collector runs. Measurements show no effect on the time.
