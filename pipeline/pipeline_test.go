@@ -242,7 +242,26 @@ func TestRechunkAndCollect(t *testing.T) {
 		}
 		samePixels(t, name+" FromImage", m, got)
 	}
+	// A source whose strips do not match its bounds gets an error, not a
+	// panic or an image with rows missing.
+	m := testutil.Images(20, 30)["nrgba"]
+	for _, b := range []image.Rectangle{
+		image.Rect(0, 0, 20, 29), image.Rect(0, 0, 20, 31), // a row more, a row less
+		image.Rect(0, 1, 20, 30), image.Rect(0, 0, 19, 30), // starting late, narrower
+	} {
+		if _, err := pipeline.Collect(&rebound{testutil.Chopped(m, 7), b}); err == nil {
+			t.Errorf("strips of %v under bounds %v: no error", m.Bounds(), b)
+		}
+	}
 }
+
+// rebound reports bounds its strips do not match.
+type rebound struct {
+	pipeline.Source
+	b image.Rectangle
+}
+
+func (r *rebound) Bounds() image.Rectangle { return r.b }
 
 func TestStripRows(t *testing.T) {
 	for _, c := range []struct {

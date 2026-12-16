@@ -10,6 +10,10 @@ English | [中文](zh-CN/CHANGELOG.md)
 - Writing palettes takes less memory, the files the same. The colour counts of the quantizer make their part for translucent pixels (1.2MB) only when one comes; an animation's picture is given back once its frames are read; and an animated GIF whose frames each get a palette of their own works out the ways of writing a frame as they are used instead of keeping each as a whole frame. On one thread: the animated GIF of 18 frames of 768×512 written with `GIFOptions.Lossy` 24 20.7MB instead of 23.8MB (working set), resized to 384 wide 20.8MB instead of 22.2MB; the photograph of 6000×4000 as a GIF 12.5MB instead of 13.8MB, as a PNG of 256 colours 14.2MB instead of 16.1MB.
 - Flips, rotations by 180° and quarter turns are faster and take less memory, the files the same. The store is now written from its start to its end, in blocks as the image is read, each with its rows already in the order of the result, and read back from the last block; a flip and a rotation by 180° used to write every row at its place in the result, the last row of the file first. The buffer that collects the rows is 256KB instead of 4MB. A quarter turn (`Rotate(90)`, `Rotate(270)` and the EXIF orientations that swap width and height) transposes the strips of the source straight into the block it writes, instead of copying them into a buffer of 2MB first. The JPEG of 6000×4000 on one thread: `Flip()` 0.21s instead of 0.40s and 9.7MB instead of 14.8MB (working set); `Rotate(180)` 0.23s instead of 0.42s and 9.7MB instead of 14.7MB; `Rotate(90)` 0.28s instead of 0.32s and 12.6MB instead of 14.5MB (on four threads 0.18s instead of 0.22s).
 
+### Fixed
+
+- `pipeline.Collect` returns an error when the strips of a source do not match its bounds (rows past the bottom, out of order, narrower), where it panicked, or gave an image with rows missing when the strips ended early. The sources of this package always match; one written outside it might not.
+
 ## 0.4.0 (2026-12-07)
 
 ### Upgrading from 0.3.1

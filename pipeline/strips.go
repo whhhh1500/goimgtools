@@ -521,6 +521,7 @@ func (s *imageSource) Next() (image.Image, error) {
 func Collect(src Source) (image.Image, error) {
 	b := src.Bounds()
 	var out image.Image
+	y := b.Min.Y // the next row expected
 	for {
 		s, err := src.Next()
 		if err == io.EOF {
@@ -529,12 +530,18 @@ func Collect(src Source) (image.Image, error) {
 		if err != nil {
 			return nil, err
 		}
+		// A source that breaks its contract gets an error, not a panic or
+		// a picture with rows missing.
+		if r := s.Bounds(); r.Min.Y != y || r.Max.Y > b.Max.Y || r.Min.X != b.Min.X || r.Max.X != b.Max.X {
+			return nil, fmt.Errorf("goimgtools: source strip %v does not follow row %d of its bounds %v", r, y, b)
+		}
 		if out == nil {
 			out = NewBand(s, b)
 		}
 		CopyRows(out, s, s.Bounds().Min.Y, s.Bounds().Max.Y)
+		y = s.Bounds().Max.Y
 	}
-	if out == nil {
+	if out == nil || y != b.Max.Y {
 		return nil, io.ErrUnexpectedEOF
 	}
 	return out, nil
