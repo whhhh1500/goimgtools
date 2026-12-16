@@ -4,6 +4,7 @@ package ops
 
 import (
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
@@ -213,62 +214,82 @@ func (f *flatten) Next() (image.Image, error) {
 type overlay struct {
 	src      pipeline.Source
 	env      *pipeline.Env
-	top      image.Image
-	at       image.Rectangle // where top lands, in src coordinates
+	layer    Layer
+	at       image.Rectangle // where the layer lands, in src coordinates
 	band     rgbaBand
 	reserved int64
-	// stepX and stepY, when positive, repeat top that far apart over the
-	// whole image, with one copy at "at".
+	// stepX and stepY, when positive, repeat the layer that far apart over
+	// the whole image, with one copy at "at".
 	stepX, stepY int
-	// mode is the blend mode (see blend.go); for one but BlendOver, top is
-	// an *image.NRGBA.
+	// mode is the blend mode (see blend.go); for one but BlendOver, the
+	// layer gives *image.NRGBA rows.
 	mode int
 	// base keeps the strip in a mode that consumes the image (start).
 	base *image.RGBA
+	done bool // the layer is finished
+	// passYCbCr: YCbCr strips the overlay does not reach go on as they
+	// are, and the others are handed out in bands of 16 rows (PassYCbCr),
+	// read through rows from row y.
+	passYCbCr bool
+	rows      *pipeline.RowReader
+	y         int
 }
 
 // Overlay draws top over src with its top-left corner at (x, y) relative to
 // src's top-left corner, in the blend mode given (BlendOver and the others
-// of blend.go). top is held in memory whole (it is charged to the budget),
-// so it should be small, like a watermark. Parts of top that fall outside
-// src are clipped. The result is RGBA.
+// of blend.go). top is held in memory whole (it is charged to the budget).
+// Parts of top that fall outside src are clipped. The result is RGBA.
 func Overlay(src pipeline.Source, top image.Image, x, y, mode int) (pipeline.Source, error) {
 	if !ValidBlend(mode) {
 		return nil, errors.New("goimgtools: unknown blend mode")
 	}
-	env := pipeline.EnvOf(src)
-	need := pipeline.BandBytes(top, top.Bounds())
-	if mode != BlendOver {
-		if _, ok := top.(*image.NRGBA); !ok {
-			need = 4 * int64(top.Bounds().Dx()) * int64(top.Bounds().Dy())
-			n := image.NewNRGBA(top.Bounds())
-			draw.Draw(n, n.Rect, top, n.Rect.Min, draw.Src)
-			top = n
-		}
-	}
-	if err := env.Budget.Reserve(need, "overlay image"); err != nil {
+	l, err := WholeLayer(pipeline.EnvOf(src), top, mode)
+	if err != nil {
 		return nil, err
 	}
-	b := src.Bounds()
-	at := top.Bounds().Sub(top.Bounds().Min).Add(b.Min).Add(image.Pt(x, y))
-	return &overlay{src: src, env: env, top: top, at: at, band: rgbaBand{env: env}, reserved: need, mode: mode}, nil
+	return OverlayLayer(src, l, x, y, mode)
 }
 
-// put draws the part in of the copy of top at "at" over base into out.
-func (o *overlay) put(out, base *image.RGBA, in, at image.Rectangle) {
-	sp := o.top.Bounds().Min.Add(in.Min.Sub(at.Min))
-	if o.mode == BlendOver {
-		draw.Draw(out, in, o.top, sp, draw.Over)
-		return
+// OverlayLayer is Overlay of a Layer, which it takes over: it is closed
+// with the result, or at once on an error.
+func OverlayLayer(src pipeline.Source, l Layer, x, y, mode int) (pipeline.Source, error) {
+	if !ValidBlend(mode) {
+		l.Close()
+		return nil, errors.New("goimgtools: unknown blend mode")
 	}
-	drawBlend(out, base, in, o.top.(*image.NRGBA), sp, o.mode)
+	env := pipeline.EnvOf(src)
+	b, lb := src.Bounds(), l.Bounds()
+	at := lb.Sub(lb.Min).Add(b.Min).Add(image.Pt(x, y))
+	return &overlay{src: src, env: env, layer: l, at: at, band: rgbaBand{env: env}, mode: mode}, nil
+}
+
+// put draws the part in of the copy of the layer at "at" over base into
+// out, from the rows of the layer it is given.
+func (o *overlay) put(out, base *image.RGBA, in, at image.Rectangle) error {
+	lmin := o.layer.Bounds().Min
+	off := lmin.Sub(at.Min) // from src coordinates to the layer's
+	return o.layer.Rows(in.Min.Y+off.Y, in.Max.Y+off.Y, func(m image.Image, r image.Rectangle) error {
+		part := in.Intersect(image.Rect(in.Min.X, r.Min.Y-off.Y, in.Max.X, r.Max.Y-off.Y))
+		if part.Empty() {
+			return nil
+		}
+		sp := part.Min.Add(off)
+		if o.mode == BlendOver {
+			draw.Draw(out, part, m, sp, draw.Over)
+			return nil
+		}
+		drawBlend(out, base, part, m.(*image.NRGBA), sp, o.mode)
+		return nil
+	})
 }
 
 // start fills out with the strip s, or, in a mode that consumes the image
 // where the overlay is not, with transparency, the strip then kept in base
 // for the parts the overlay covers.
 func (o *overlay) start(out *image.RGBA, s image.Image, r image.Rectangle) (*image.RGBA, error) {
-	draw.Draw(out, r, s, r.Min, draw.Src)
+	if s != image.Image(out) { // nextAligned has it in out already
+		draw.Draw(out, r, s, r.Min, draw.Src)
+	}
 	if !consumes(o.mode) {
 		return out, nil
 	}
@@ -292,11 +313,28 @@ func (o *overlay) start(out *image.RGBA, s image.Image, r image.Rectangle) (*ima
 // directions. A gap may be negative (copies overlap) as long as the step
 // stays positive.
 func OverlayTiled(src pipeline.Source, top image.Image, x, y, gapX, gapY, mode int) (pipeline.Source, error) {
-	stepX, stepY := top.Bounds().Dx()+gapX, top.Bounds().Dy()+gapY
-	if stepX < 1 || stepY < 1 {
+	if !ValidBlend(mode) {
+		return nil, errors.New("goimgtools: unknown blend mode")
+	}
+	if top.Bounds().Dx()+gapX < 1 || top.Bounds().Dy()+gapY < 1 {
 		return nil, errors.New("goimgtools: tile gap leaves no room between copies")
 	}
-	s, err := Overlay(src, top, x, y, mode)
+	l, err := WholeLayer(pipeline.EnvOf(src), top, mode)
+	if err != nil {
+		return nil, err
+	}
+	return OverlayLayerTiled(src, l, x, y, gapX, gapY, mode)
+}
+
+// OverlayLayerTiled is OverlayTiled of a Layer held whole (WholeLayer,
+// CollectLayer, or TurnedLayer with tile), which it takes over.
+func OverlayLayerTiled(src pipeline.Source, l Layer, x, y, gapX, gapY, mode int) (pipeline.Source, error) {
+	stepX, stepY := l.Bounds().Dx()+gapX, l.Bounds().Dy()+gapY
+	if stepX < 1 || stepY < 1 {
+		l.Close()
+		return nil, errors.New("goimgtools: tile gap leaves no room between copies")
+	}
+	s, err := OverlayLayer(src, l, x, y, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +344,8 @@ func OverlayTiled(src pipeline.Source, top image.Image, x, y, gapX, gapY, mode i
 }
 
 // Fade returns top as RGBA with the opacity of every pixel multiplied by f
-// (0 to 1).
+// (0 to 1). (Composite fades the rows it draws instead, see look; this is
+// what they are tested against.)
 func Fade(top image.Image, f float64) *image.RGBA {
 	b := top.Bounds()
 	out := image.NewRGBA(b)
@@ -327,6 +366,11 @@ func floorDiv(a, b int) int {
 	return q
 }
 
+// PassYCbCr lets the YCbCr strips the overlay does not reach go on as they
+// are, for an encoder that takes YCbCr (the other strips are RGBA, as
+// ever). Without it every strip becomes RGBA.
+func (o *overlay) PassYCbCr() { o.passYCbCr = true }
+
 func (o *overlay) Env() *pipeline.Env      { return o.env }
 func (o *overlay) Bounds() image.Rectangle { return o.src.Bounds() }
 func (o *overlay) ColorModel() color.Model { return color.RGBAModel }
@@ -338,11 +382,24 @@ func (o *overlay) Close() error {
 		o.env.Budget.Release(o.reserved)
 		o.reserved = 0
 	}
-	return o.src.Close()
+	lerr := o.layer.Close()
+	if err := o.src.Close(); err != nil {
+		return err
+	}
+	return lerr
 }
 
 func (o *overlay) Next() (image.Image, error) {
+	if o.passYCbCr && o.stepX == 0 {
+		return o.nextAligned()
+	}
 	s, err := o.src.Next()
+	if err == io.EOF && !o.done {
+		o.done = true
+		if lerr := o.layer.Finish(); lerr != nil {
+			return nil, fmt.Errorf("overlay: %w", lerr)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -364,15 +421,19 @@ func (o *overlay) Next() (image.Image, error) {
 			for i := i0; i <= i1; i++ {
 				at := o.at.Add(image.Pt(i*o.stepX, j*o.stepY))
 				if in := r.Intersect(at); !in.Empty() {
-					o.put(out, base, in, at)
+					if err := o.put(out, base, in, at); err != nil {
+						return nil, fmt.Errorf("overlay: %w", err)
+					}
 				}
 			}
 		}
 		return out, nil
 	}
 	in := r.Intersect(o.at)
-	if _, ok := s.(*image.RGBA); ok && in.Empty() && !consumes(o.mode) {
-		return s, nil
+	if in.Empty() && !consumes(o.mode) {
+		if _, ok := s.(*image.RGBA); ok {
+			return s, nil
+		}
 	}
 	out, err := o.band.get(r)
 	if err != nil {
@@ -383,7 +444,88 @@ func (o *overlay) Next() (image.Image, error) {
 		return nil, err
 	}
 	if !in.Empty() {
-		o.put(out, base, in, o.at)
+		if err := o.put(out, base, in, o.at); err != nil {
+			return nil, fmt.Errorf("overlay: %w", err)
+		}
 	}
 	return out, nil
+}
+
+// nextAligned is Next for PassYCbCr: a strip the overlay does not reach
+// goes on as it is when it is YCbCr, or RGBA in bands of 16 rows from the
+// top; other rows are put together in such bands, the overlay drawn on
+// them, so that an encoder working in bands of 16 rows takes them as they
+// are instead of copying them once more. The overlay draws straight on
+// the band of an overlay before it.
+func (o *overlay) nextAligned() (image.Image, error) {
+	b := o.src.Bounds()
+	if o.rows == nil {
+		o.rows, o.y = pipeline.NewRowReader(o.src), b.Min.Y
+	}
+	if o.y >= b.Max.Y {
+		if err := o.rows.Drain(); err != nil {
+			return nil, err
+		}
+		if !o.done {
+			o.done = true
+			if err := o.layer.Finish(); err != nil {
+				return nil, fmt.Errorf("overlay: %w", err)
+			}
+		}
+		return nil, io.EOF
+	}
+	s, err := o.rows.Row(o.y)
+	if err != nil {
+		return nil, err
+	}
+	sb := s.Bounds()
+	y0 := o.y
+	y1 := min(b.Min.Y+((y0-b.Min.Y)/16+1)*16, b.Max.Y)
+	aligned := sb.Min.Y == y0 && ((sb.Max.Y-b.Min.Y)%16 == 0 || sb.Max.Y == b.Max.Y)
+	clears := consumes(o.mode)
+	if sb.Min.Y == y0 && sb.Intersect(o.at).Empty() && !clears {
+		_, isYCbCr := s.(*image.YCbCr)
+		if _, isRGBA := s.(*image.RGBA); isYCbCr || isRGBA && aligned {
+			o.y = sb.Max.Y
+			return s, nil
+		}
+	}
+	r := image.Rect(b.Min.X, y0, b.Max.X, y1)
+	var out *image.RGBA
+	if prev, ok := o.src.(*overlay); ok && !clears && sb.Min.Y == y0 && sb.Max.Y == y1 && prev.owns(s) {
+		out = s.(*image.RGBA) // the band of the overlay before, drawn on where it is
+	} else {
+		if out, err = o.band.get(r); err != nil {
+			return nil, err
+		}
+		for y := y0; y < y1; {
+			if y > y0 {
+				if s, err = o.rows.Row(y); err != nil {
+					return nil, err
+				}
+			}
+			e := min(y1, s.Bounds().Max.Y)
+			draw.Draw(out, image.Rect(b.Min.X, y, b.Max.X, e), s, image.Pt(b.Min.X, y), draw.Src)
+			y = e
+		}
+	}
+	base := out
+	if clears {
+		if base, err = o.start(out, out, r); err != nil {
+			return nil, err
+		}
+	}
+	if in := r.Intersect(o.at); !in.Empty() {
+		if err := o.put(out, base, in, o.at); err != nil {
+			return nil, fmt.Errorf("overlay: %w", err)
+		}
+	}
+	o.y = y1
+	return out, nil
+}
+
+// owns reports whether m is the band o hands out.
+func (o *overlay) owns(m image.Image) bool {
+	p, ok := m.(*image.RGBA)
+	return ok && o.band.band != nil && len(p.Pix) > 0 && &p.Pix[0] == &o.band.band.Pix[0]
 }

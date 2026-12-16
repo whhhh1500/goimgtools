@@ -43,6 +43,10 @@ const (
 	blendModes
 )
 
+// Consumes reports whether the blend mode changes the image also where the
+// overlay is not (clears it).
+func Consumes(mode int) bool { return consumes(mode) }
+
 // consumes reports a mode in which the image is gone where the overlay is
 // not (its alpha 0 makes the result's 0): there the image turns
 // transparent.

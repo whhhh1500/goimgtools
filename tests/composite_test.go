@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	. "github.com/whhhh1500/goimgtools"
+	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
 // TestCompositePlacement covers the overlay position by ratio, the choice
@@ -206,5 +207,54 @@ func TestCompositeSizeByShare(t *testing.T) {
 	// A tiny share of a small image is still a pixel of overlay, not an error.
 	if _, err := base.Clone().Composite(FromBytes(logoPNG), CompositeOptions{WidthRatio: 0.001}).PNG().ToBytes(); err != nil {
 		t.Errorf("a very small share: %v", err)
+	}
+}
+
+// TestCompositeJPEGBands: overlays alone on a JPEG written as a JPEG leave
+// the bands they do not reach in YCbCr; written as a WebP, or with
+// MaxFileSize or MinSSIM, the image goes through as RGB, as an empty hook
+// (with which the steps are done as written) makes it go.
+func TestCompositeJPEGBands(t *testing.T) {
+	const W, H = 300, 200
+	base := image.NewRGBA(image.Rect(0, 0, W, H))
+	for y := 0; y < H; y++ {
+		for x := 0; x < W; x++ {
+			base.SetRGBA(x, y, color.RGBA{uint8(x), uint8(y), uint8(x ^ y), 255})
+		}
+	}
+	jpg, err := FromImage(base).JPEG(JPEGOptions{Quality: 90}).ToBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	logo := image.NewNRGBA(image.Rect(0, 0, 40, 30))
+	for i := range logo.Pix {
+		logo.Pix[i] = uint8(i * 7)
+	}
+	hook := func(s Step, in pipeline.Source, run func(pipeline.Source) (pipeline.Source, error)) (pipeline.Source, error) {
+		return run(in)
+	}
+	for _, c := range []struct {
+		name string
+		out  func(*Image) *Image
+	}{
+		{"jpeg", func(m *Image) *Image { return m.JPEG(JPEGOptions{Quality: 92}) }},
+		{"webp", func(m *Image) *Image { return m.WebP(WebPOptions{Quality: 80}) }},
+		{"max file size", func(m *Image) *Image { return m.JPEG().MaxFileSize(20000) }},
+		{"min ssim", func(m *Image) *Image { return m.JPEG().MinSSIM(0.9) }},
+	} {
+		img := func() *Image {
+			return FromBytes(jpg).Composite(FromImage(logo), CompositeOptions{Gravity: SouthEast, Opacity: 0.6})
+		}
+		got, err := c.out(img()).ToBytes()
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		want, err := c.out(img().Around(hook)).ToBytes()
+		if err != nil {
+			t.Fatalf("%s with a hook: %v", c.name, err)
+		}
+		if same := string(got) == string(want); same == (c.name == "jpeg") {
+			t.Errorf("%s: the same as through RGB: %v", c.name, same)
+		}
 	}
 }

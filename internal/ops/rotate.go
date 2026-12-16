@@ -16,7 +16,9 @@ import (
 // the resampling.
 //
 // The result is as large as the turned picture's bounding box, transparent
-// where top does not reach, with soft edges.
+// where top does not reach, with soft edges. (Composite works out the same
+// pixels a run of rows at a time, see TurnedLayer; this is what they are
+// tested against.)
 func RotateOverlay(top image.Image, deg, px, py, cx, cy float64) (*image.RGBA, int, int) {
 	tb := top.Bounds()
 	w, h := float64(tb.Dx()), float64(tb.Dy())

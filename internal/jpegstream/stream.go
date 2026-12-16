@@ -174,7 +174,13 @@ type stream struct {
 	my   int         // next MCU row to output
 	rgba *image.RGBA // band for applyBlack and up
 	raw  bool        // KeepYCbCr: hand out YCbCr strips
-	up   *upsampler  // the conversion of YCbCr to RGB
+	even bool        // bands of a multiple of 16 rows (planBand)
+	// ConvertRows: only the bands of these rows are converted to RGBA, the
+	// others handed out as YCbCr; pending is such a band, to follow the row
+	// of the band before that waited for its chroma.
+	rgbRows [][2]int
+	pending image.Image
+	up      *upsampler // the conversion of YCbCr to RGB
 	// The band decoded and being converted, a few rows at a time: its
 	// first row, its rows, the rows of the image it gives, the next of
 	// them to convert.
@@ -263,6 +269,10 @@ func (s *stream) planBand() error {
 	s.k = max(1, pipeline.StripRows(rowBytes, h)/mcuRows)
 	if testMCURows > 0 {
 		s.k = testMCURows
+	} else if s.even && mcuRows*s.k%16 != 0 {
+		// YCbCr handed out to the encoder, which works in bands of 16
+		// rows: bands of 8 it would copy into one of its own.
+		s.k++
 	}
 	bandBytes := func() int64 {
 		need := rowBytes * int64(mcuRows*s.k)
@@ -344,8 +354,76 @@ func (s *stream) KeepYCbCr() {
 	if s.started || s.raw {
 		return
 	}
-	s.raw = true
+	s.raw, s.even = true, true
 	s.planBand() // a smaller band than the one reserved
+}
+
+// ConvertRows asks for the rows y0 to y1 of the image in RGB and lets the
+// others be handed out as YCbCr, as KeepYCbCr does, for a consumer that
+// changes those rows only (an overlay) on the way to an encoder that takes
+// YCbCr: the bands the rows are in are converted as ever, the rest not.
+// Each call adds rows. The rows are widened to whole units of the band's
+// height and 16 rows (the encoder's), so that no such unit is part RGBA
+// and part YCbCr. It must be called before the first Next; false when the
+// image is not converted from YCbCr (gray, RGB, CMYK) or shrunk on load,
+// or decoding has started.
+func (s *stream) ConvertRows(y0, y1 int) bool {
+	if s.started || !s.converts() || s.d.isRGB() || s.d.scale != 0 {
+		return false
+	}
+	if s.rgbRows == nil {
+		s.rgbRows = [][2]int{}
+		if mcuRows := 8 * s.d.maxV; mcuRows*s.k%16 != 0 {
+			s.even = true
+			if s.planBand() != nil {
+				s.even = false
+				s.planBand()
+			}
+		}
+	}
+	if y0 < y1 {
+		s.rgbRows = append(s.rgbRows, [2]int{y0, y1})
+	}
+	return true
+}
+
+// wantsRGB reports whether the band of rows r is to be converted (see
+// ConvertRows).
+func (s *stream) wantsRGB(r image.Rectangle) bool {
+	bandRows := (8 * s.d.maxV >> s.d.scale) * s.k
+	unit := bandRows
+	for unit%16 != 0 {
+		unit += bandRows
+	}
+	for _, rr := range s.rgbRows {
+		lo, hi := rr[0]/unit*unit, (rr[1]+unit-1)/unit*unit
+		if lo < r.Max.Y && r.Min.Y < hi {
+			return true
+		}
+	}
+	return false
+}
+
+// rawBand hands out the band of rows r as YCbCr. When the band before was
+// converted, its last row is still held for this band's chroma: that row
+// comes first, converted, and the band after it.
+func (s *stream) rawBand(r image.Rectangle) image.Image {
+	d := s.d
+	_, h := s.size()
+	band := s.finishBand(r)
+	var row image.Image
+	if s.up.held {
+		s.up.held = false
+		s.up.convert(d.img3, r.Min.Y, r.Min.Y-1, r.Min.Y, s.rgba)
+		row = &image.RGBA{Pix: s.rgba.Pix[:s.rgba.Stride], Stride: s.rgba.Stride, Rect: image.Rect(0, r.Min.Y-1, r.Dx(), r.Min.Y)}
+	}
+	// A converted band after this one needs its last chroma row.
+	s.up.holdChroma(d.img3, r.Min.Y, r.Max.Y, r.Max.Y == h)
+	if row != nil {
+		s.pending = band
+		return row
+	}
+	return band
 }
 
 // size is the size of the image as decoded.
@@ -707,6 +785,11 @@ func (s *stream) reconstructBand(my0, my1 int) error {
 }
 
 func (s *stream) Next() (image.Image, error) {
+	if s.pending != nil {
+		m := s.pending
+		s.pending = nil
+		return m, nil
+	}
 	if s.converting {
 		return s.nextChunk(), nil
 	}
@@ -782,6 +865,9 @@ func (s *stream) next() (image.Image, error) {
 	mcuRows := 8 * d.maxV >> d.scale
 	w, h := s.size()
 	r := image.Rect(0, my0*mcuRows, w, min(my1*mcuRows, h))
+	if s.up != nil && s.rgbRows != nil && !s.wantsRGB(r) {
+		return s.rawBand(r), nil
+	}
 	if s.up != nil {
 		// Converted and handed out a few rows at a time.
 		last := r.Max.Y == h

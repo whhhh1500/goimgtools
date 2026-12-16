@@ -251,6 +251,17 @@ func (u *upsampler) hold(m *image.YCbCr, y0, y1 int, last bool) {
 	u.held = true
 }
 
+// holdChroma keeps the last chroma row of a band that was not converted,
+// for a converted band after it (see ConvertRows); no luma row is held.
+func (u *upsampler) holdChroma(m *image.YCbCr, y0, y1 int, last bool) {
+	if !u.fancyV || last {
+		return
+	}
+	i := ((y1-1)/u.vdiv - y0/u.vdiv) * m.CStride
+	copy(u.prevCb, m.Cb[i:][:u.cw])
+	copy(u.prevCr, m.Cr[i:][:u.cw])
+}
+
 // convert converts the rows from to to of the image (within the span of the
 // band m of rows from y0) into RGBA rows of out, from its first row.
 func (u *upsampler) convert(m *image.YCbCr, y0, from, to int, out *image.RGBA) {

@@ -258,7 +258,7 @@ Composite(logo, goimgtools.CompositeOptions{LeftRatio: 1.0 / 3, TopRatio: 1.0 / 
 Composite(logo, goimgtools.CompositeOptions{Gravity: goimgtools.SouthEast, Left: -24, Top: -24, WidthRatio: 0.15})
 ```
 
-水印整体驻留内存（计入内存上限），因此应使用小尺寸图像。样图见 [sample-effects.png](../sample-effects.png)。
+水印随底图一起按行读取，不整体驻留内存，多大都可以。旋转（`Angle`）时水印原样存一份；平铺（`Tile`）时存一份画好的（旋转时，算出转好的图期间原样的也在）；都计入内存上限。样图见 [sample-effects.png](../sample-effects.png)。
 
 ## 文字
 

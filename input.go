@@ -120,6 +120,13 @@ func (d *decoded) KeepYCbCr() {
 	}
 }
 
+// ConvertRows passes on to a JPEG decoder that only these rows are wanted
+// in RGB (see jpegstream's ConvertRows); false where it cannot.
+func (d *decoded) ConvertRows(y0, y1 int) bool {
+	j, is := d.Source.(interface{ ConvertRows(y0, y1 int) bool })
+	return is && j.ConvertRows(y0, y1)
+}
+
 // ShrinkOnLoad passes on a request to a JPEG decoder to decode the image
 // reduced by k; false where the decoder cannot.
 func (d *decoded) ShrinkOnLoad(k int) bool {

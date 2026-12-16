@@ -26,6 +26,7 @@ rows at a time instead of on a whole image; the pixel arithmetic is theirs.
 | `internal/gflate` (the compressor, as it is; `ResetDict` and the loads of `load_store_unsafe.go` added) | `compress/flate` of Go 1.27 |
 | `internal/zstd` (the decompressor of zstd, as it is; `SetMaxWindow` added; three of its test files) | `internal/zstd` of Go 1.27 |
 | `internal/bidi/uax9.go` (the Unicode Bidirectional Algorithm for a paragraph; no checks of the input, the bracket pairs sorted once) | `golang.org/x/text/unicode/bidi` (`core.go`, `bracket.go`), a port of Unicode's reference implementation |
+| `internal/ops/turn.go` (`turner.fill`: the transform with a kernel from an RGBA to an RGBA, a run of rows at a time; `invert`, `transformRect`, `fffftou`, `abs`) | `golang.org/x/image/draw` (`Kernel.Transform`, `transform_RGBA_RGBA_Src`) |
 | `internal/textsrc/shaping.go` (`drawGlyph`: a glyph of shaped text drawn by its index, rasterized as a face draws a character) | `golang.org/x/image/font/opentype` (`Face.Glyph`) |
 
 ## Independent JPEG Group's library and libjpeg-turbo

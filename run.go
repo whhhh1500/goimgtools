@@ -289,6 +289,22 @@ func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, 
 			}
 		}
 	}
+	// Overlays alone on a JPEG for the JPEG encoder, taking its YCbCr: the
+	// bands no overlay reaches go on as they were decoded, not converted to
+	// RGB and back (each Composite asks for its rows, see compositeOp).
+	// Not for WebP, whose encoder decides by the first strip how to convert
+	// them all, nor with MaxFileSize or MinSSIM, which record the strips
+	// of one type.
+	if format == "jpeg" && encoder == "jpeg" && m.maxBytes == 0 && m.minSSIM == 0 && pre.k <= 1 && m.onlyOverlays(r) {
+		if j, ok := src.(interface {
+			ConvertRows(y0, y1 int) bool
+			Subsampling() (image.YCbCrSubsampleRatio, bool, bool)
+		}); ok {
+			if in, grey, ok := j.Subsampling(); ok && !grey && m.takesYCbCr(encoder, in) && j.ConvertRows(0, 0) {
+				r.rgbRows = j
+			}
+		}
+	}
 	if (top || sizeOnly) && m.ctx != nil {
 		src = cancelable{src, m.ctx}
 	}

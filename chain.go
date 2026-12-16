@@ -41,6 +41,9 @@ type run struct {
 	maxPixels int64
 	// hooks go around every step (see Around).
 	hooks []Hook
+	// rgbRows, when set, is a JPEG decoder that hands out as YCbCr the
+	// bands no overlay reaches: each Composite asks for its rows in RGB.
+	rgbRows interface{ ConvertRows(y0, y1 int) bool }
 }
 
 // fits holds the size of what a step makes against the limit.
@@ -128,6 +131,28 @@ func (t turnOp) orientation(r *run) ops.Orientation {
 
 func (t turnOp) apply(src pipeline.Source, r *run) (pipeline.Source, error) {
 	return ops.Orient(src, t.orientation(r)), nil
+}
+
+// onlyOverlays reports whether the chain is Composites and nothing else
+// but turns that leave the image as it is.
+func (m *Image) onlyOverlays(r *run) bool {
+	if len(m.hooks) > 0 {
+		return false
+	}
+	some := false
+	for _, op := range m.chain {
+		switch op := op.(type) {
+		case compositeOp:
+			some = true
+		case turnOp:
+			if op.orientation(r) != ops.Upright {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return some
 }
 
 // untouched reports whether the operations leave the image as it is: there
@@ -587,16 +612,6 @@ func (c compositeOp) apply(src pipeline.Source, r *run) (pipeline.Source, error)
 		}
 		overlay = overlay.Clone().Resize(share(b.Dx(), o.WidthRatio), share(b.Dy(), o.HeightRatio))
 	}
-	osrc, closer, _, _, err := overlay.build(env, false)
-	if err != nil {
-		return nil, fmt.Errorf("overlay: %w", err)
-	}
-	top, err := pipeline.Collect(osrc)
-	osrc.Close()
-	closer.Close()
-	if err != nil {
-		return nil, fmt.Errorf("overlay: %w", err)
-	}
 	if !(o.Opacity >= 0 && o.Opacity <= 1) {
 		return nil, errors.New("goimgtools: Composite opacity must be 0 to 1")
 	}
@@ -604,21 +619,60 @@ func (c compositeOp) apply(src pipeline.Source, r *run) (pipeline.Source, error)
 	if !ok {
 		return nil, errors.New("goimgtools: unknown Composite blend mode")
 	}
-	place := func(m image.Image, x, y int) (pipeline.Source, error) {
-		// Faded last: a turned overlay is resampled first, at full
-		// strength, so its edges cannot come out stronger than asked.
-		if o.Opacity != 0 && o.Opacity != 1 {
-			m = ops.Fade(m, o.Opacity)
-		}
-		if o.Tile {
-			// A gap beyond any image leaves the one copy; capped so that
-			// adding it to a size cannot overflow.
-			const far = 1 << 30
-			return ops.OverlayTiled(src, m, x, y, min(o.TileGapX, far), min(o.TileGapY, far), mode)
-		}
-		return ops.Overlay(src, m, x, y, mode)
+	osrc, closer, _, _, err := overlay.build(env, false)
+	if err != nil {
+		return nil, fmt.Errorf("overlay: %w", err)
 	}
-	b, tb := src.Bounds(), top.Bounds()
+	// The overlay is not held whole unless it has to be: read strip by
+	// strip as the image goes; turned, held once (as the source of the
+	// turn) and the turned rows worked out as they are needed; repeated,
+	// held once as it is drawn. Faded where it is drawn from, never in a
+	// copy of its own.
+	opened := true
+	defer func() {
+		if opened {
+			osrc.Close()
+			closer.Close()
+		}
+	}()
+	var tiled func(l ops.Layer, x, y int) (pipeline.Source, error)
+	b, tb := src.Bounds(), osrc.Bounds()
+	// Where the image goes on as YCbCr (r.rgbRows), the rows the overlay
+	// reaches are asked for in RGB, all of them where it changes the image
+	// beyond itself, and it passes the others on as they are.
+	wantRows := func(y, h int) {
+		if r.rgbRows == nil {
+			return
+		}
+		if o.Tile || ops.Consumes(mode) {
+			y, h = 0, b.Dy()
+		}
+		r.rgbRows.ConvertRows(b.Min.Y+max(0, y), b.Min.Y+min(b.Dy(), y+h))
+	}
+	passOn := func(s pipeline.Source, err error) (pipeline.Source, error) {
+		if p, ok := s.(interface{ PassYCbCr() }); ok && r.rgbRows != nil {
+			p.PassYCbCr()
+		}
+		return s, err
+	}
+	place := func(x, y int) (pipeline.Source, error) {
+		opened = false
+		wantRows(y, tb.Dy())
+		if o.Tile {
+			l, err := ops.CollectLayer(osrc, closer, o.Opacity, mode)
+			if err != nil {
+				return nil, fmt.Errorf("overlay: %w", err)
+			}
+			return tiled(l, x, y)
+		}
+		return passOn(ops.OverlayLayer(src, ops.StreamLayer(osrc, closer, o.Opacity, mode), x, y, mode))
+	}
+	tiled = func(l ops.Layer, x, y int) (pipeline.Source, error) {
+		// A gap beyond any image leaves the one copy; capped so that
+		// adding it to a size cannot overflow.
+		const far = 1 << 30
+		return ops.OverlayLayerTiled(src, l, x, y, min(o.TileGapX, far), min(o.TileGapY, far), mode)
+	}
 	gx, gy := 0, 0 // the top-left corner
 	if o.Gravity != DefaultPosition {
 		var ok bool
@@ -630,7 +684,7 @@ func (c compositeOp) apply(src pipeline.Source, r *run) (pipeline.Source, error)
 	if simple {
 		x := []int{0, (b.Dx() - tb.Dx()) / 2, b.Dx() - tb.Dx()}[gx]
 		y := []int{0, (b.Dy() - tb.Dy()) / 2, b.Dy() - tb.Dy()}[gy]
-		return place(top, x+o.Left, y+o.Top)
+		return place(x+o.Left, y+o.Top)
 	}
 	for _, v := range []float64{o.LeftRatio, o.TopRatio, o.AnchorX, o.AnchorY, o.Angle, o.PivotX, o.PivotY} {
 		if math.IsNaN(v) || math.IsInf(v, 0) {
@@ -648,7 +702,7 @@ func (c compositeOp) apply(src pipeline.Source, r *run) (pipeline.Source, error)
 		return nil, errors.New("goimgtools: unknown Anchor position")
 	}
 	if math.Mod(o.Angle, 360) == 0 {
-		return place(top, int(math.Floor(px-ax+0.5)), int(math.Floor(py-ay+0.5)))
+		return place(int(math.Floor(px-ax+0.5)), int(math.Floor(py-ay+0.5)))
 	}
 	// The point it turns around: by default the anchor.
 	vx, vy, ok := o.Pivot.point(w, h, ax, ay, o.PivotX, o.PivotY)
@@ -656,8 +710,18 @@ func (c compositeOp) apply(src pipeline.Source, r *run) (pipeline.Source, error)
 		return nil, errors.New("goimgtools: unknown Pivot position")
 	}
 	// Before the turn the pivot is at this place of the image; it stays.
-	turned, x, y := ops.RotateOverlay(top, o.Angle, vx, vy, px-ax+vx, py-ay+vy)
-	return place(turned, x, y)
+	// Faded last: a turned overlay is resampled first, at full strength,
+	// so its edges cannot come out stronger than asked.
+	opened = false
+	l, x, y, err := ops.TurnedLayer(osrc, closer, o.Angle, vx, vy, px-ax+vx, py-ay+vy, o.Opacity, mode, o.Tile)
+	if err != nil {
+		return nil, fmt.Errorf("overlay: %w", err)
+	}
+	wantRows(y, l.Bounds().Dy())
+	if o.Tile {
+		return tiled(l, x, y)
+	}
+	return passOn(ops.OverlayLayer(src, l, x, y, mode))
 }
 
 // turnsFrom combines the turns that stand one after the other from

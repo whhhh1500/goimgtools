@@ -535,7 +535,9 @@ func (m *Image) Flatten(background color.Color) *Image {
 
 // Composite draws overlay (for example a watermark) on top of the image.
 // The overlay may have its own chain, e.g. Open("logo.png").Resize(200, 0).
-// It is held in memory whole, so it should be small.
+// It is read along with the image, a few rows at a time, so it may be of
+// any size; turned (Angle) it is held once, as it comes, and repeated
+// (Tile) once as it is drawn, counted towards the memory limit.
 func (m *Image) Composite(overlay *Image, opts ...CompositeOptions) *Image {
 	m.atMostOne("Composite", len(opts))
 	if overlay == nil {

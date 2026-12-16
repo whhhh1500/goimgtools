@@ -258,7 +258,7 @@ Composite(logo, goimgtools.CompositeOptions{LeftRatio: 1.0 / 3, TopRatio: 1.0 / 
 Composite(logo, goimgtools.CompositeOptions{Gravity: goimgtools.SouthEast, Left: -24, Top: -24, WidthRatio: 0.15})
 ```
 
-The entire watermark is held in memory (counting towards the memory limit), so it should be a small image. See [sample-effects.png](sample-effects.png) for examples.
+The watermark is read along with the image, a few rows at a time, so it may be of any size. Turned (`Angle`), it is held in memory once, as it comes; repeated (`Tile`), once as it is drawn (and, turned, as it comes too while the turned picture is worked out); either counts towards the memory limit. See [sample-effects.png](sample-effects.png) for examples.
 
 ## Text
 
