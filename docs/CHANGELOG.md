@@ -2,7 +2,11 @@ English | [中文](zh-CN/CHANGELOG.md)
 
 # Changelog
 
-## Unreleased
+## 0.4.2 (2026-12-17)
+
+### Upgrading from 0.4.1
+
+Nothing was added to the exported API, removed or changed: what built with 0.4.1 builds as it is. Output that is not 0.4.1's: an overlay turned by `Angle` whose chain is a `Resize` alone that enlarges it (see Changes).
 
 ### Changes
 
