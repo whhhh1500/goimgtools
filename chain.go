@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"io"
 	"math"
 	"slices"
 
@@ -619,7 +620,20 @@ func (c compositeOp) apply(src pipeline.Source, r *run) (pipeline.Source, error)
 	if !ok {
 		return nil, errors.New("goimgtools: unknown Composite blend mode")
 	}
-	osrc, closer, _, _, err := overlay.build(env, false)
+	// Turned, an overlay its recipe only enlarges is enlarged in the
+	// sampling of the turn, from its pixels as read (see
+	// ops.ScaledTurnedLayer): held at its own size, not the larger one.
+	var (
+		osrc    pipeline.Source
+		closer  io.Closer
+		scaleTo image.Point // the size the turn enlarges osrc to
+		err     error
+	)
+	if z, ok := overlay.scaledOnly(); ok && !math.IsNaN(o.Angle) && !math.IsInf(o.Angle, 0) && math.Mod(o.Angle, 360) != 0 {
+		osrc, closer, scaleTo, err = overlay.buildEnlarging(env, z)
+	} else {
+		osrc, closer, _, _, err = overlay.build(env, false)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("overlay: %w", err)
 	}
@@ -637,6 +651,9 @@ func (c compositeOp) apply(src pipeline.Source, r *run) (pipeline.Source, error)
 	}()
 	var tiled func(l ops.Layer, x, y int) (pipeline.Source, error)
 	b, tb := src.Bounds(), osrc.Bounds()
+	if scaleTo != (image.Point{}) {
+		tb = image.Rectangle{Max: scaleTo}
+	}
 	// Where the image goes on as YCbCr (r.rgbRows), the rows the overlay
 	// reaches are asked for in RGB, all of them where it changes the image
 	// beyond itself, and it passes the others on as they are.
@@ -713,7 +730,7 @@ func (c compositeOp) apply(src pipeline.Source, r *run) (pipeline.Source, error)
 	// Faded last: a turned overlay is resampled first, at full strength,
 	// so its edges cannot come out stronger than asked.
 	opened = false
-	l, x, y, err := ops.TurnedLayer(osrc, closer, o.Angle, vx, vy, px-ax+vx, py-ay+vy, o.Opacity, mode, o.Tile)
+	l, x, y, err := ops.ScaledTurnedLayer(osrc, closer, tb.Dx(), tb.Dy(), o.Angle, vx, vy, px-ax+vx, py-ay+vy, o.Opacity, mode, o.Tile)
 	if err != nil {
 		return nil, fmt.Errorf("overlay: %w", err)
 	}
@@ -722,6 +739,74 @@ func (c compositeOp) apply(src pipeline.Source, r *run) (pipeline.Source, error)
 		return tiled(l, x, y)
 	}
 	return passOn(ops.OverlayLayer(src, l, x, y, mode))
+}
+
+// scaledOnly returns the Resize of an overlay whose recipe is that alone,
+// one that scales the whole image (FitInside, FitOutside or FitFill) with
+// MethodDefault and KernelCubic, neither in linear light nor with
+// FastShrinkOnLoad: one a turn can sample for, from the image as read (see
+// buildEnlarging).
+func (m *Image) scaledOnly() (resizeOp, bool) {
+	if len(m.chain) != 1 || len(m.hooks) > 0 {
+		return resizeOp{}, false
+	}
+	z, ok := m.chain[0].(resizeOp)
+	o := z.spec.o
+	return z, ok && o.Method == MethodDefault && o.Kernel == KernelCubic && o.CustomKernel == nil && !o.LinearLight && !o.FastShrinkOnLoad &&
+		(o.Fit == FitInside || o.Fit == FitOutside || o.Fit == FitFill)
+}
+
+// buildEnlarging is build for the overlay m, whose recipe is the Resize z
+// alone (see scaledOnly), to be turned: when z enlarges the image, the
+// image as read and the size z makes it (the turn samples it once for
+// both); otherwise as build, and no size.
+func (m *Image) buildEnlarging(env *pipeline.Env, z resizeOp) (pipeline.Source, io.Closer, image.Point, error) {
+	var none image.Point
+	if m.err != nil {
+		return nil, nil, none, m.err
+	}
+	f, format, err := m.openInput()
+	if err != nil {
+		return nil, nil, none, err
+	}
+	if format == "svg" {
+		// Drawn at the size wanted, sharp at any (see buildFrom).
+		src, closer, _, _, err := m.buildFrom(env, false, f, format, false, "")
+		return src, closer, none, err
+	}
+	// Without the Resize: for z (no FastShrinkOnLoad, MethodDefault) and
+	// this format the decoder is the same with it.
+	bare := *m
+	bare.chain = nil
+	src, closer, _, _, err := bare.buildFrom(env, false, f, format, false, "")
+	if err != nil {
+		return nil, nil, none, err
+	}
+	b := src.Bounds()
+	r := &run{exifOrient: pipeline.ExifOrientation(pipeline.MetaOf(src).Exif), maxPixels: m.outputLimit()}
+	dw, dh := z.spec.target(b.Dx(), b.Dy())
+	if err := r.fits(dw, dh); err != nil {
+		src.Close()
+		closer.Close()
+		return nil, nil, none, err
+	}
+	if dw >= b.Dx() && dh >= b.Dy() && (dw > b.Dx() || dh > b.Dy()) {
+		return src, closer, image.Pt(dw, dh), nil
+	}
+	// Made smaller (or left): the smaller image is the one to hold. On a
+	// panic the chain closes itself (applyOps); the input too, as buildFrom.
+	defer func() {
+		if v := recover(); v != nil {
+			closer.Close()
+			panic(v)
+		}
+	}()
+	if src, err = applyOps(m.chain, src, r, preShrunk{}); err != nil {
+		src.Close()
+		closer.Close()
+		return nil, nil, none, err
+	}
+	return src, closer, none, nil
 }
 
 // turnsFrom combines the turns that stand one after the other from

@@ -537,7 +537,11 @@ func (m *Image) Flatten(background color.Color) *Image {
 // The overlay may have its own chain, e.g. Open("logo.png").Resize(200, 0).
 // It is read along with the image, a few rows at a time, so it may be of
 // any size; turned (Angle) it is held once, as it comes, and repeated
-// (Tile) once as it is drawn, counted towards the memory limit.
+// (Tile) once as it is drawn, counted towards the memory limit. An overlay
+// whose chain is a Resize alone that enlarges it (the default Method and
+// Kernel, FitInside, FitOutside or FitFill, without LinearLight or
+// FastShrinkOnLoad) is turned from its pixels as read, enlarged in the same
+// resampling: held at the size it was read, not the larger one.
 func (m *Image) Composite(overlay *Image, opts ...CompositeOptions) *Image {
 	m.atMostOne("Composite", len(opts))
 	if overlay == nil {

@@ -358,8 +358,18 @@ type turnedLayer struct {
 //
 // With tile the layer is worked out whole at once, to be repeated.
 func TurnedLayer(src pipeline.Source, closer io.Closer, deg, px, py, cx, cy, opacity float64, mode int, tile bool) (Layer, int, int, error) {
+	b := src.Bounds()
+	return ScaledTurnedLayer(src, closer, b.Dx(), b.Dy(), deg, px, py, cx, cy, opacity, mode, tile)
+}
+
+// ScaledTurnedLayer is TurnedLayer of src enlarged to dw × dh (px and py in
+// the enlarged pixels; neither side smaller than src's, as the sampling does
+// not widen for a reduction): enlarged and turned in one sampling (see
+// turner.scaledRows), src held as it is. Of its own size, src is turned as
+// TurnedLayer has it.
+func ScaledTurnedLayer(src pipeline.Source, closer io.Closer, dw, dh int, deg, px, py, cx, cy, opacity float64, mode int, tile bool) (Layer, int, int, error) {
 	env := pipeline.EnvOf(src)
-	t, err := newTurner(src, closer, deg, px, py, cx, cy)
+	t, err := newTurner(src, closer, dw, dh, deg, px, py, cx, cy)
 	if err != nil {
 		return nil, 0, 0, err
 	}

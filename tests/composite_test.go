@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"bytes"
 	"image"
 	"image/color"
 	stddraw "image/draw"
@@ -256,5 +257,81 @@ func TestCompositeJPEGBands(t *testing.T) {
 		if same := string(got) == string(want); same == (c.name == "jpeg") {
 			t.Errorf("%s: the same as through RGB: %v", c.name, same)
 		}
+	}
+}
+
+// TestCompositeTurnEnlarged: a turned overlay that its recipe only
+// enlarges (a Resize alone) is enlarged in the sampling of the turn, from
+// its pixels as read: held at its own size, so it fits a memory limit its
+// enlarged copy would not; close to the overlay enlarged and then turned;
+// the same with any number of threads and read from a reader. One its
+// Resize makes smaller is turned as before, to the byte.
+func TestCompositeTurnEnlarged(t *testing.T) {
+	const W, H = 900, 700
+	base := image.NewRGBA(image.Rect(0, 0, W, H))
+	for y := 0; y < H; y++ {
+		for x := 0; x < W; x++ {
+			base.SetRGBA(x, y, color.RGBA{uint8(x / 4), uint8(y / 3), 120, 255})
+		}
+	}
+	in := pngBytes(t, base)
+	// A logo of strokes on transparency, as a text watermark.
+	logo := image.NewNRGBA(image.Rect(0, 0, 600, 200))
+	for y := 0; y < 200; y++ {
+		for x := 0; x < 600; x++ {
+			v := float64(math.Sin(float64(x)*0.11)*math.Cos(float64(y)*0.09)) + math.Sin(float64(x+y)*0.03)
+			if y > 20 && y < 180 && x > 15 && x < 585 && v > 0.6 {
+				logo.SetNRGBA(x, y, color.NRGBA{255, 240, uint8(x / 3), uint8(math.Min(1, (v-0.6)*4) * 255)})
+			}
+		}
+	}
+	lp := pngBytes(t, logo)
+	// 3.4 times larger: 2040 x 680, 5.6MB with its border, the logo 0.5MB.
+	opts := CompositeOptions{Anchor: CustomPosition, AnchorX: 600, AnchorY: 0, Angle: 45, Pivot: CustomPosition, PivotX: 1020, PivotY: 340, Opacity: 0.9}
+	run := func(over *Image, limit int64, threads int) ([]byte, error) {
+		return FromBytes(in).MemoryLimit(limit).Threads(threads).Composite(over, opts).PNG().ToBytes()
+	}
+	enlarge := func(m *Image) *Image { return m.Resize(2040, 680, ResizeOptions{Fit: FitFill}) }
+	got, err := run(enlarge(FromBytes(lp)), 4<<20, 1)
+	if err != nil {
+		t.Fatalf("enlarged and turned within 4MB: %v", err)
+	}
+	big, err := enlarge(FromBytes(lp)).PNG().ToBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(FromBytes(big), 4<<20, 1); err == nil {
+		t.Errorf("the enlarged overlay turned within 4MB: no error")
+	}
+	want, err := run(FromBytes(big), 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, d, _ := psnrOf(decodePNG(t, got), decodePNG(t, want))
+	t.Logf("against the overlay enlarged and then turned: PSNR %.2f dB, largest difference %d", p, d)
+	if p < 40 {
+		t.Errorf("against the overlay enlarged and then turned: PSNR %.2f dB (largest difference %d)", p, d)
+	}
+	for _, threads := range []int{4, 8} {
+		if again, err := run(enlarge(FromBytes(lp)), 0, threads); err != nil || string(again) != string(got) {
+			t.Errorf("with %d threads: the same %v, error %v", threads, string(again) == string(got), err)
+		}
+	}
+	if again, err := run(enlarge(FromReader(bytes.NewReader(lp))), 4<<20, 1); err != nil || string(again) != string(got) {
+		t.Errorf("read from a reader: the same %v, error %v", string(again) == string(got), err)
+	}
+	// Made smaller: as the overlay resized and then turned, to the byte.
+	shrink := func(m *Image) *Image { return m.Resize(300, 0) }
+	opts.PivotX, opts.PivotY = 150, 50
+	got, err = run(shrink(FromBytes(lp)), 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	small, err := shrink(FromBytes(lp)).PNG().ToBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want, err = run(FromBytes(small), 0, 1); err != nil || string(got) != string(want) {
+		t.Errorf("made smaller: the same as resized first %v, error %v", string(got) == string(want), err)
 	}
 }

@@ -2,6 +2,11 @@ English | [中文](zh-CN/CHANGELOG.md)
 
 # Changelog
 
+## Unreleased
+
+### Changes
+
+- A turned overlay (`Composite` with `Angle`) whose chain is a `Resize` alone that enlarges it (the default `Method` and `Kernel`, `FitInside`, `FitOutside` or `FitFill`, without `LinearLight` or `FastShrinkOnLoad`) is no longer enlarged into an image of its own and that turned: the turn samples the overlay as it was read, enlarging and turning it at once (Catmull-Rom, the kernel of `KernelCubic`), and smooths its outer edges by how much of each pixel they cover. Only the overlay as read is held, not the enlarged copy with a border: a text of 2048×683 enlarged 3.4 times (6963×2322) and turned by 45°, which needed 64.7MB for that copy and was refused with the default memory limit, now holds 5.6MB. On the cover of 6855×9200 (see 0.4.1), on one thread, written with `ToBytes` (working set of the whole program): that text 52.4MB and 1.04s (with a limit of 512MB, 0.4.1 took 112.3MB and 1.41s); two such overlapping, turned by 45° and -30°, 57.9MB and 1.66s instead of 174.5MB and 2.19s; the logo of 6000×2000 turned by 30° 46.1MB and 1.07s instead of 93.6MB and 1.54s (on 8 threads 61.3MB and 0.47s instead of 114.4MB and 0.68s); the line of text enlarged to 3124×625 and turned by 30°, with the logo, 47.7MB and 0.460s instead of 56.1MB and 0.462s, with `ToWriter` 21.6MB and 0.379s instead of 30.1MB and 0.404s. What changes for a caller: such turned overlays are resampled once instead of twice, so their pixels differ slightly from 0.4.1's. Against the overlay enlarged and then turned: 45dB to 49dB on the overlay alone (its channels multiplied by alpha; the largest difference 19 to 40 levels, at its edges), 60dB on a whole image with the overlay at opacity 0.9 (the largest difference 4 levels). Overlays that a `Resize` makes smaller, or that have other operations, are turned as before, the same files.
 ## 0.4.1 (2026-12-17)
 
 ### Upgrading from 0.4.0
