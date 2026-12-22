@@ -475,6 +475,9 @@ func (t *rotated) pillowBicubic(xin, yin float64, at func(x, y int) ([4]uint8, e
 		if err != nil {
 			return [4]uint8{}, false, err
 		}
+		if !t.pil.premul {
+			return bicubic16(tl[((y%tileSide)*tileSide+x%tileSide)*4:], 4*tileSide, t.pil.bands, dx, dy), true, nil
+		}
 		for j := 0; j < 4; j++ {
 			o := (((y+j)%tileSide)*tileSide + x%tileSide) * 4
 			for i := 0; i < 4; i++ {
@@ -487,6 +490,35 @@ func (t *rotated) pillowBicubic(xin, yin float64, at func(x, y int) ([4]uint8, e
 			}
 		}
 		have = [4]bool{true, true, true, true}
+	}
+	if c != nil && !have[3] && !t.pil.premul && x >= 0 && y >= 0 && x+3 < t.sw && y+3 < t.sh {
+		// A window within the image that two or four tiles share, put
+		// together from them.
+		var win [64]uint8
+		nx, ny := min(4, tileSide-x%tileSide), min(4, tileSide-y%tileSide)
+		for j := 0; j < 4; j += ny {
+			rows := ny
+			if j > 0 {
+				rows = 4 - j
+			}
+			for i := 0; i < 4; i += nx {
+				cols := nx
+				if i > 0 {
+					cols = 4 - i
+				}
+				tl, err := c.tile(t.sc, ((y+j)/tileSide)*t.tilesX+(x+i)/tileSide)
+				if err != nil {
+					return [4]uint8{}, false, err
+				}
+				for k := range rows {
+					q := tl[(((y+j+k)%tileSide)*tileSide+(x+i)%tileSide)*4:]
+					for l := range cols {
+						copy(win[16*(j+k)+4*(i+l):][:4], q[4*l:][:4])
+					}
+				}
+			}
+		}
+		return bicubic16(win[:], 16, t.pil.bands, dx, dy), true, nil
 	}
 	// Otherwise each pixel at gives, the tile of the one before used again
 	// when it is the same.
@@ -547,4 +579,31 @@ func (t *rotated) pillowBicubic(xin, yin float64, at func(x, y int) ([4]uint8, e
 		}
 	}
 	return v, true, nil
+}
+
+// levels are the levels as float64: a load where a conversion takes
+// longer.
+var levels = func() (v [256]float64) {
+	for i := range v {
+		v[i] = float64(i)
+	}
+	return v
+}()
+
+// bicubic16 is what pillowBicubic makes of the 4 x 4 pixels at the start of
+// p, whose rows are step bytes apart: the same sums in the same order.
+func bicubic16(p []uint8, step, bands int, dx, dy float64) (v [4]uint8) {
+	p = p[:3*step+16]
+	for b := 0; b < bands; b++ {
+		var r [4]float64
+		for j := range r {
+			q := p[j*step+b:][:13]
+			v1, v2, v3, v4 := levels[q[0]], levels[q[4]], levels[q[8]], levels[q[12]]
+			r[j] = v2 + float64(dx*((v3-v1)+float64(dx*(float64(2*(v1-v2))+v3-v4+float64(dx*(v2-v1-v3+v4))))))
+		}
+		v1, v2, v3, v4 := r[0], r[1], r[2], r[3]
+		s := v2 + float64(dy*((v3-v1)+float64(dy*(float64(2*(v1-v2))+v3-v4+float64(dy*(v2-v1-v3+v4))))))
+		v[b] = uint8(max(0, min(255, s)))
+	}
+	return v
 }

@@ -17,9 +17,10 @@ import (
 // can be a level apart on a few pixels).
 
 type labsTable struct {
-	v2Y  [256]float32 // sRGB level to linear light
-	y2v  [257]int32   // linear light (in 255 steps) to sRGB level
-	cbrt []float32    // f(t) of L*a*b* at i/100000
+	v2Y  [256]float32       // sRGB level to linear light
+	y2v  [257]int32         // linear light (in 255 steps) to sRGB level
+	cbrt []float32          // f(t) of L*a*b* at i/100000
+	xyz  [3][256][3]float32 // of each channel's levels, their parts of X, Y and Z
 }
 
 const labsQuant = 100000
@@ -43,6 +44,12 @@ var labsOnce = sync.OnceValue(func() *labsTable {
 		}
 	}
 	t.y2v[256] = t.y2v[255]
+	for c, k := range [3][3]float32{{0.4124, 0.2126, 0.0193}, {0.3576, 0.7152, 0.1192}, {0.1805, 0.0722, 0.9505}} {
+		for i, v := range t.v2Y {
+			v = float32(float64(v) * 100)
+			t.xyz[c][i] = [3]float32{k[0] * v, k[1] * v, k[2] * v}
+		}
+	}
 	for i := range t.cbrt {
 		y := float32(float64(i) / labsQuant)
 		if y < 0.008856 {
@@ -64,12 +71,8 @@ func (t *labsTable) cb(v float32, white float64) float32 {
 
 // toLabS converts an sRGB pixel to LabS.
 func (t *labsTable) toLabS(r, g, b uint8) (L, A, B int32) {
-	R := float32(float64(t.v2Y[r]) * 100)
-	G := float32(float64(t.v2Y[g]) * 100)
-	Bl := float32(float64(t.v2Y[b]) * 100)
-	x := float32(float32(0.4124*R)+float32(0.3576*G)) + float32(0.1805*Bl)
-	y := float32(float32(0.2126*R)+float32(0.7152*G)) + float32(0.0722*Bl)
-	z := float32(float32(0.0193*R)+float32(0.1192*G)) + float32(0.9505*Bl)
+	R, G, Bl := &t.xyz[0][r], &t.xyz[1][g], &t.xyz[2][b]
+	x, y, z := R[0]+G[0]+Bl[0], R[1]+G[1]+Bl[1], R[2]+G[2]+Bl[2]
 	cbx, cby, cbz := t.cb(x, 95.0470), t.cb(y, 100.0), t.cb(z, 108.8827)
 	l := float32(116*cby) - 16
 	a := float32(500 * (cbx - cby))

@@ -418,8 +418,18 @@ func medianRow(win [][]uint8, dst []uint8, width, r, rank, channels int) {
 	}
 	for x := 0; x < width; x++ {
 		if x > 0 {
-			add(x-r-1, -1)
-			add(x+r, 1)
+			// The column left behind and the one coming in, row by row.
+			o, i := 4*max(0, x-r-1), 4*min(x+r, width-1)
+			for c := 0; c < channels; c++ {
+				h, m, n := &hist[c], med[c], 0
+				for _, row := range win {
+					was, is := int(row[o+c]), int(row[i+c])
+					h[was]--
+					h[is]++
+					n += (was-m)>>(bits.UintSize-1) - (is-m)>>(bits.UintSize-1)
+				}
+				below[c] += n
+			}
 		}
 		for c := 0; c < channels; c++ {
 			h, m, n := &hist[c], med[c], below[c]
@@ -480,12 +490,30 @@ func Convolve(src pipeline.Source, width, height int, kernel []float64, scale, o
 		ik[i] = int64(v)
 	}
 	fk := append([]float64(nil), kernel...)
-	return newWindow(src, ry, func() func(win [][]uint8, dst []uint8) {
+	packed := whole && abs*255 < 1<<20
+	ws, err := newWindow(src, ry, func() func(win [][]uint8, dst []uint8) {
+		if packed {
+			sums, px := make([]int64, w), make([]int64, w+2*rx)
+			return func(win [][]uint8, dst []uint8) {
+				convolvePacked(win, dst, w, rx, ry, width, ik, scale, offset, sums, px)
+			}
+		}
 		cols := make([]int, width)
 		return func(win [][]uint8, dst []uint8) {
 			convolveRow(win, dst, w, rx, ry, width, cols, whole, ik, fk, scale, offset)
 		}
 	})
+	if err != nil {
+		return nil, err
+	}
+	// Its scratch, for each part of the work; without the room for it the
+	// rows are made the plain way, the same.
+	if need := int64(ws.env.Helpers()+1) * int64(2*w+2*rx) * 8; packed {
+		if packed = ws.env.Budget.Reserve(need, "convolution rows") == nil; packed {
+			ws.reserved += need
+		}
+	}
+	return ws, nil
 }
 
 // convolveRow makes a row of Convolve; cols is its scratch, a column offset
@@ -543,4 +571,54 @@ func truncLevel(v float64) uint8 {
 	// value this is given (no infinity; NaN stays NaN either way), without
 	// their calls.
 	return uint8(max(0, min(255, v)))
+}
+
+// convolvePacked is convolveRow for whole weights that keep every sum below
+// 2^20: the three channels of a pixel are summed in one word, 21 bits
+// apart. sums and px (the pixels of a row packed, the edges repeated) are
+// its scratch.
+func convolvePacked(win [][]uint8, dst []uint8, w, rx, ry, width int, ik []int64, scale, offset float64, sums, px []int64) {
+	clear(sums)
+	for j, row := range win {
+		kr := ik[j*width : j*width+width]
+		in := px[rx : rx+w]
+		for x := range in {
+			v := int64(binary.LittleEndian.Uint32(row[4*x:]))
+			in[x] = v&0xff | v&0xff00<<13 | v&0xff0000<<26
+		}
+		for i := range rx {
+			px[i], px[rx+w+i] = in[0], in[w-1]
+		}
+		if width == 3 {
+			k0, k1, k2 := kr[0], kr[1], kr[2]
+			a := px[:w+2]
+			for x := range sums {
+				sums[x] += k0*a[x] + k1*a[x+1] + k2*a[x+2]
+			}
+			continue
+		}
+		for i, k := range kr {
+			if k == 0 {
+				continue
+			}
+			for x, v := range px[i:][:w] {
+				sums[x] += k * v
+			}
+		}
+	}
+	centre := win[ry]
+	plain := scale == 1 && offset == 0
+	for x, s := range sums {
+		s0 := s << 43 >> 43
+		s = (s - s0) >> 21
+		s1 := s << 43 >> 43
+		s2 := (s - s1) >> 21
+		d := dst[4*x : 4*x+4 : 4*x+4]
+		if plain {
+			d[0], d[1], d[2] = uint8(max(0, min(s0, 255))), uint8(max(0, min(s1, 255))), uint8(max(0, min(s2, 255)))
+		} else {
+			d[0], d[1], d[2] = truncLevel(float64(s0)/scale+offset), truncLevel(float64(s1)/scale+offset), truncLevel(float64(s2)/scale+offset)
+		}
+		d[3] = centre[4*x+3]
+	}
 }

@@ -1,5 +1,7 @@
 package vp8lenc
 
+import "math/bits"
+
 // Near-lossless coding, and the cleaning of fully transparent pixels, as
 // libwebp does them with its predictor (src/enc/predictor_enc.c, BSD
 // licence). Where a pixel differs from one of its four neighbours by more
@@ -137,22 +139,17 @@ func nearLosslessComponent(value, predict, boundary uint8, q int) uint8 {
 	boundaryResidual := int(boundary - predict)
 	lower := residual &^ (q - 1)
 	upper := lower + q
-	// Ties go to the value nearer the prediction.
-	bias := 0
-	if int(boundary-value) < boundaryResidual {
-		bias = 1
-	}
-	if residual-lower < upper-residual+bias {
-		if residual > boundaryResidual && lower <= boundaryResidual {
-			// Half the step, not to cross the boundary.
-			return uint8(lower + q>>1)
-		}
-		return uint8(lower)
-	}
-	if residual <= boundaryResidual && upper > boundaryResidual {
-		return uint8(lower + q>>1)
-	}
-	return uint8(upper)
+	// Without branches, which the noise of a photograph would mispredict:
+	// each of these is -1 where it holds. Ties go to the value nearer the
+	// prediction.
+	const sign = bits.UintSize - 1
+	bias := (int(boundary-value) - boundaryResidual) >> sign // -1: one more
+	down := (2*residual - lower - upper + bias) >> sign
+	past := (boundaryResidual - residual) >> sign
+	// Half the step, not to cross the boundary.
+	half := down&past&^((boundaryResidual-lower)>>sign) | ^down&^past&((boundaryResidual-upper)>>sign)
+	step := q &^ down
+	return uint8(lower + step + half&(q>>1-step))
 }
 
 // nearLossless is the residual of v predicted as p with every channel
