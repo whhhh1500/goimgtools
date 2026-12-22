@@ -21,6 +21,7 @@ import (
 	"github.com/whhhh1500/goimgtools/internal/jpegstream"
 	"github.com/whhhh1500/goimgtools/internal/metric"
 	"github.com/whhhh1500/goimgtools/internal/ops"
+	"github.com/whhhh1500/goimgtools/internal/outbuf"
 	"github.com/whhhh1500/goimgtools/internal/pdfwrite"
 	"github.com/whhhh1500/goimgtools/internal/pngstream"
 	"github.com/whhhh1500/goimgtools/pipeline"
@@ -821,52 +822,22 @@ func (m *Image) PNG(opts ...PNGOptions) *Image {
 func (m *Image) ToWriter(w io.Writer) error { return m.write(w, "") }
 
 // ToBytes runs the chain and returns the encoded result. (ToWriter takes
-// less memory: the result is never held whole.)
-func (m *Image) ToBytes() ([]byte, error) {
-	var buf chunkBuffer
-	if err := m.write(&buf, ""); err != nil {
+// less memory: the result is never held whole.) A result beyond 1MB, or
+// 1/64 of the memory limit where that is more, is collected in a temporary
+// file (see TempDir), so that it is in memory only at the end, and once;
+// where no file can be written it is collected in memory.
+func (m *Image) ToBytes() (data []byte, err error) {
+	defer guard(&err)
+	limit := m.limit
+	if limit <= 0 {
+		limit = DefaultMemoryLimit
+	}
+	buf := outbuf.New(m.tempDir, max(1<<20, limit/64))
+	defer buf.Close()
+	if err := m.write(buf, ""); err != nil {
 		return nil, err
 	}
-	return buf.bytes(), nil
-}
-
-// chunkBuffer collects output in pieces that are never copied while it
-// grows, each a quarter of what came before (64KB to 8MB), and puts them
-// together once at the end in a slice of exactly that size. A
-// bytes.Buffer copies itself into one twice as large as it grows, so it
-// had allocated 2.4 times the result and held up to three times it at
-// once, and what it returned took a quarter more than its length (a JPEG
-// of 13.6MB: 32.5MB allocated, a slice of 16.8MB).
-type chunkBuffer struct {
-	done [][]byte
-	cur  []byte
-	n    int
-}
-
-func (c *chunkBuffer) Write(p []byte) (int, error) {
-	n := len(p)
-	for len(p) > 0 {
-		if len(c.cur) == cap(c.cur) {
-			if c.cur != nil {
-				c.done = append(c.done, c.cur)
-			}
-			c.cur = make([]byte, 0, min(8<<20, max(64<<10, c.n/4)))
-		}
-		k := copy(c.cur[len(c.cur):cap(c.cur)], p)
-		c.cur, p, c.n = c.cur[:len(c.cur)+k], p[k:], c.n+k
-	}
-	return n, nil
-}
-
-func (c *chunkBuffer) bytes() []byte {
-	out := make([]byte, 0, c.n)
-	for i, b := range c.done {
-		out = append(out, b...)
-		c.done[i] = nil
-	}
-	out = append(out, c.cur...)
-	c.done, c.cur = nil, nil
-	return out
+	return buf.Bytes()
 }
 
 // ToFile runs the chain and writes the result to path. Without an explicit

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image"
 	"math/rand/v2"
+	"reflect"
 	"testing"
 
 	"github.com/whhhh1500/goimgtools/internal/testutil"
@@ -42,6 +43,58 @@ func TestGroupReplay(t *testing.T) {
 				t.Errorf("%s effort %d: %d bytes from the kept symbols, %d replaying the tokens", name, effort, len(kept), len(replayed))
 			}
 			checkFile(t, fmt.Sprintf("%s effort %d", name, effort), kept, imgs[name])
+		}
+	}
+}
+
+// TestLiteralCounts: a pixel's four symbols counted at once are counted, and
+// listed for their block in the order, that adding them one by one gives,
+// beside copies and cache hits, in blocks of few and of many values.
+func TestLiteralCounts(t *testing.T) {
+	r := rand.New(rand.NewPCG(7, 8))
+	for _, c := range []struct {
+		w, h      int
+		hbits     uint
+		cacheBits uint
+		spread    int // distinct values per channel
+	}{
+		{300, 200, 2, 0, 256}, {300, 200, 5, 10, 256}, {97, 31, 3, 4, 40}, {640, 480, 4, 0, 1}, {700, 600, 9, 0, 2},
+	} {
+		var gs [2]*grouper
+		for i := range gs {
+			gs[i] = newGrouper(c.w, c.h, c.hbits, c.cacheBits, 8, false, &grouperScratch{}, true, int64(c.w*c.h*4))
+		}
+		for y := 0; y < c.h; y++ {
+			for x := 0; x < c.w; x++ {
+				k := r.IntN(16)
+				a, b := 1+r.IntN(50), uint32(1+r.IntN(1000))
+				v := func() uint32 { return uint32(r.IntN(c.spread)) }
+				p := v()<<24 | v()<<16 | v()<<8 | v()
+				for i, g := range gs {
+					switch {
+					case k == 0:
+						g.copyRef(x, y, a, b)
+					case k == 1 && c.cacheBits != 0:
+						g.cacheHit(x, y, b&(1<<c.cacheBits-1))
+					case i == 0:
+						g.literal(x, y, p)
+					default:
+						g.add(x, y, int(p>>8&0xff))
+						g.add(x, y, g.green+int(p>>16&0xff))
+						g.add(x, y, g.green+256+int(p&0xff))
+						g.add(x, y, g.green+512+int(p>>24))
+					}
+				}
+			}
+			if !reflect.DeepEqual(gs[0].row, gs[1].row) || !reflect.DeepEqual(gs[0].touched, gs[1].touched) {
+				t.Fatalf("%+v: the counts differ after row %d", c, y)
+			}
+		}
+		for _, g := range gs {
+			g.endReplay()
+		}
+		if !gs[0].keep || !reflect.DeepEqual(gs[0].blks, gs[1].blks) || !reflect.DeepEqual(gs[0].assign, gs[1].assign) {
+			t.Fatalf("%+v: the blocks kept or their groups differ", c)
 		}
 	}
 }

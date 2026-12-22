@@ -8,6 +8,7 @@ import (
 	stddraw "image/draw"
 	"image/gif"
 	"io/fs"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -406,6 +407,62 @@ func TestFileOutputInPlace(t *testing.T) {
 		if !bytes.Equal(got, want) {
 			t.Errorf("%s: %d bytes, through a writer %d", c.name, len(got), len(want))
 		}
+	}
+}
+
+// TestToBytesLarge: ToBytes gives what ToWriter writes, in a slice of that
+// size, whether the output stays in memory or goes through a temporary
+// file, and with no place for one; no file is left, nor after a run that
+// fails once there is one.
+func TestToBytesLarge(t *testing.T) {
+	rng := rand.New(rand.NewPCG(61, 62))
+	noise := func(w, h int) *image.NRGBA {
+		m := image.NewNRGBA(image.Rect(0, 0, w, h))
+		for i := range m.Pix {
+			m.Pix[i] = byte(rng.Uint32()) | byte(i&3/3*255)
+		}
+		return m
+	}
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing")
+	for _, c := range []struct {
+		name string
+		m    *Image
+		big  bool
+	}{
+		{"a small PNG", FromImage(noise(200, 100)).PNG(), false},
+		{"a large PNG", FromImage(noise(900, 700)).PNG(), true},
+		{"a large JPEG", FromImage(noise(1800, 1500)).JPEG(JPEGOptions{Quality: 95}), true},
+	} {
+		var want bytes.Buffer
+		if err := c.m.ToWriter(&want); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if big := want.Len() > 1<<20; big != c.big {
+			t.Fatalf("%s: %d bytes", c.name, want.Len())
+		}
+		for _, at := range []string{dir, missing} {
+			for _, limit := range []int64{16 << 20, 0, 1 << 30} {
+				got, err := c.m.TempDir(at).MemoryLimit(limit).ToBytes()
+				if err != nil {
+					t.Fatalf("%s, limit %d, %s: %v", c.name, limit, at, err)
+				}
+				if !bytes.Equal(got, want.Bytes()) || cap(got) > len(got)+len(got)/8+64 {
+					t.Errorf("%s, limit %d, %s: %d bytes in a slice of %d, through a writer %d", c.name, limit, at, len(got), cap(got), want.Len())
+				}
+			}
+		}
+	}
+	// An input that ends early, once more than 1MB has been written.
+	var whole bytes.Buffer
+	if err := FromImage(noise(1800, 1500)).JPEG(JPEGOptions{Quality: 95}).ToWriter(&whole); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := FromBytes(whole.Bytes()[:whole.Len()*4/5]).TempDir(dir).PNG().ToBytes(); err == nil || got != nil {
+		t.Errorf("a truncated input: %d bytes, %v", len(got), err)
+	}
+	if es, _ := os.ReadDir(dir); len(es) != 0 {
+		t.Errorf("%d files left", len(es))
 	}
 }
 

@@ -13,6 +13,7 @@ package deflate
 import (
 	"encoding/binary"
 	"math/bits"
+	"unsafe"
 )
 
 const (
@@ -65,6 +66,16 @@ func (mf *hcMatchfinder) init() {
 // slide moves the base on by the window: positions in the window before
 // become negative, and older ones none.
 func (mf *hcMatchfinder) slide() {
+	if useSIMD {
+		slideSIMD(&mf.hash3[0], len(mf.hash3))
+		slideSIMD(&mf.hash4[0], len(mf.hash4))
+		slideSIMD((*int16)(unsafe.Pointer(&mf.next[0])), hcHops*len(mf.next))
+		return
+	}
+	mf.slideGo()
+}
+
+func (mf *hcMatchfinder) slideGo() {
 	for i, v := range mf.hash3 {
 		mf.hash3[i] = v&^(v>>15) | mfInitVal
 	}

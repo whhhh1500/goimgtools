@@ -145,42 +145,38 @@ func openFile(path string, index int) (*Font, error) {
 	if err != nil {
 		return nil, err
 	}
-	fonts, err := parseFile(file)
+	f, n, err := parseFile(file, index)
 	if err != nil {
 		file.Close()
 		return nil, fmt.Errorf("goimgtools: %s is not a font file: %w", path, err)
 	}
-	if index < 0 || index >= len(fonts) {
+	if index < 0 || index >= n {
 		file.Close()
-		return nil, fmt.Errorf("goimgtools: %s holds %d fonts, there is no #%d", path, len(fonts), index)
+		return nil, fmt.Errorf("goimgtools: %s holds %d fonts, there is no #%d", path, n, index)
 	}
-	return &Font{Info: describe(fonts[index], file, path, index), f: fonts[index], file: file}, nil
+	return &Font{Info: describe(f, file, path, index), f: f, file: file}, nil
 }
 
-// parseFile returns the fonts of a font or collection file.
-func parseFile(file *os.File) ([]*sfnt.Font, error) {
+// parseFile returns font number index of a font or collection file, and how
+// many fonts the file holds. The others of a collection are not parsed:
+// each would read its character map.
+func parseFile(file *os.File, index int) (f *sfnt.Font, n int, err error) {
 	var magic [4]byte
 	if _, err := file.ReadAt(magic[:], 0); err != nil {
-		return nil, errors.New("too short")
+		return nil, 0, errors.New("too short")
 	}
 	if string(magic[:]) != "ttcf" {
-		f, err := sfnt.ParseReaderAt(file)
-		if err != nil {
-			return nil, err
-		}
-		return []*sfnt.Font{f}, nil
+		f, err = sfnt.ParseReaderAt(file)
+		return f, 1, err
 	}
 	c, err := sfnt.ParseCollectionReaderAt(file)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	fonts := make([]*sfnt.Font, c.NumFonts())
-	for i := range fonts {
-		if fonts[i], err = c.Font(i); err != nil {
-			return nil, err
-		}
+	if n = c.NumFonts(); index >= 0 && index < n {
+		f, err = c.Font(index)
 	}
-	return fonts, nil
+	return f, n, err
 }
 
 // OpenData parses a font, or the first font of a collection, held in
@@ -284,13 +280,15 @@ func System() []FontInfo {
 					return nil
 				}
 				defer file.Close()
-				fonts, err := parseFile(file)
-				if err != nil {
-					return nil // not a font this library reads
+				var fonts []FontInfo
+				for i, n := 0, 1; i < n; i++ {
+					var f *sfnt.Font
+					if f, n, err = parseFile(file, i); err != nil {
+						return nil // not a font this library reads
+					}
+					fonts = append(fonts, describe(f, file, path, i))
 				}
-				for i, f := range fonts {
-					systemFonts = append(systemFonts, describe(f, file, path, i))
-				}
+				systemFonts = append(systemFonts, fonts...)
 				return nil
 			})
 		}
@@ -417,6 +415,41 @@ func Defaults() []FontInfo {
 	return defaultFonts
 }
 
+var (
+	usualOnce  sync.Once
+	usualFonts []FontInfo
+)
+
+// usual is Defaults for drawing: the same files in the same order, but only
+// looked for, not opened. Defaults opens each of them, some twenty, to name
+// it and leave out what is no font, which took 3MB of the 14MB of a text
+// watermark, where most text is drawn with one or two. Where none of the
+// usual Chinese-capable fonts is there it is Defaults.
+func usual() []FontInfo {
+	usualOnce.Do(func() { usualFonts = present(knownFiles(), fallbackFiles()) })
+	return usualFonts
+}
+
+// present lists those of the files known that are there, the built-in
+// font, and those of the files fallback; Defaults when none of known is.
+func present(known, fallback []string) []FontInfo {
+	var out []FontInfo
+	add := func(files []string) {
+		for _, path := range files {
+			if st, err := os.Stat(path); err == nil && !st.IsDir() {
+				out = append(out, FontInfo{Path: path})
+			}
+		}
+	}
+	add(known)
+	if len(out) == 0 {
+		return Defaults()
+	}
+	out = append(out, FontInfo{}) // the built-in font
+	add(fallback)
+	return out
+}
+
 // FontBytes is what one open font is counted as in the memory budget. A
 // font opened from a file keeps its character map in memory and reads
 // glyphs from the file as they are drawn: measured at 0.07 to 0.13MB for
@@ -437,7 +470,8 @@ func (s *Set) First() *Font {
 
 type Set struct {
 	fonts   []*Font
-	pending []FontInfo
+	pending []FontInfo // the fonts of usual not opened yet
+	opened  bool       // one of them has opened, or the list is now Defaults
 	reserve func(n int64) error
 	held    int64
 	buf     sfnt.Buffer
@@ -468,7 +502,7 @@ func Load(specs []string, data [][]byte, reserve func(n int64) error) (*Set, err
 			return nil, err
 		}
 	}
-	s.pending = Defaults()
+	s.pending = usual()
 	if len(s.fonts) == 0 { // text needs at least one font for its metrics
 		if err := s.more(); err != nil {
 			s.Close(nil)
@@ -495,18 +529,27 @@ func (s *Set) add(open func() (*Font, error)) error {
 func (s *Set) more() error {
 	for len(s.pending) > 0 {
 		info := s.pending[0]
+		if info.Path == "" && !s.opened {
+			// No file before the built-in font holds a font: Defaults
+			// looks among all the fonts of the system for one.
+			s.pending, s.opened = Defaults(), true
+			continue
+		}
 		s.pending = s.pending[1:]
 		if err := s.reserve(FontBytes); err != nil {
 			return err
 		}
 		s.held += FontBytes
-		f := builtIn()
-		if info.Path != "" {
+		var f *Font
+		if info.Path == "" {
+			f = builtIn()
+		} else {
 			var err error
 			if f, err = openFile(info.Path, info.Index); err != nil {
 				continue // its reservation is given back at Close
 			}
 		}
+		s.opened = true
 		s.fonts = append(s.fonts, f)
 		return nil
 	}

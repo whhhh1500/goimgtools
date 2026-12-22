@@ -63,6 +63,23 @@ func TestSlideSIMD(t *testing.T) {
 	if *a != *b {
 		t.Fatal("the slide differs from the Go code's")
 	}
+	// The lazy parsing's tables, whose links are four positions in a word.
+	c, d := new(hcMatchfinder), new(hcMatchfinder)
+	fill(c.hash3[:])
+	fill(c.hash4[:])
+	for i := range c.next {
+		var p [hcHops]int16
+		fill(p[:])
+		for _, v := range p {
+			c.next[i] = c.next[i]<<16 | uint64(uint16(v))
+		}
+	}
+	*d = *c
+	c.slide()
+	d.slideGo()
+	if *c != *d {
+		t.Fatal("the slide of the lazy parsing's tables differs from the Go code's")
+	}
 }
 
 // residuals are bytes like the filtered rows of a photograph: small
@@ -102,7 +119,7 @@ func TestAssemblySame(t *testing.T) {
 		"text": s["text"][:150000], "zeros": s["zeros"][:300000], "random": s["random"][:100000], "short": s["short"],
 		"both": append(residuals(200<<10, 3), s["rows"][:150000]...),
 	}
-	for _, p := range []Params{nine, eight, Level10, Level12} {
+	for _, p := range []Params{nine, eight, Level10, Level12, LazyLevel7, LazyLevel9} {
 		for name, d := range data {
 			var out [2][]byte
 			for k := range out {

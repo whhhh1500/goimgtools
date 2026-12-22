@@ -2,6 +2,15 @@ English | [中文](zh-CN/CHANGELOG.md)
 
 # Changelog
 
+## Unreleased
+
+### Changes
+
+- The first text a program draws (`Text`, a text watermark, the text of an SVG) takes less memory, the pixels the same. The default fonts are looked for as files, and each is opened only when a character needs it; the first text used to open all of them, some twenty on Windows, and every font of a collection, to see that they are fonts. The photograph of 6000×4000 on one thread (working set of the whole program, the median of 15 runs): with a text watermark 10.8MB instead of 14.0MB, with one in Chinese 10.3MB instead of 14.1MB, with one tiled across the image 12.8MB instead of 14.3MB.
+- `ToBytes` takes less memory, in the same time. A result beyond 1MB, or 1/64 of the memory limit where that is more, is collected in a temporary file (see `TempDir`), which is read at the end into a slice of exactly its size and deleted; the pieces it used to be collected in were in memory beside that slice. Where no file can be written (no such directory, a full disk) it is collected in memory as before. On the cover of 6855×9200 (see 0.4.1), a JPEG of 13.6MB, on one thread: 33.6MB instead of 45.5MB (working set); with the logo and the text 37.0MB instead of 49.0MB. Eight photographs of 6000×4000 written at once at quality 92: at most 98MB instead of 166MB.
+- PNG at the default level, 7, takes 5 to 6% less time, the files the same: the tables of its compressor are moved on with the vector code that levels 8 to 10 use (AVX2 and NEON). The PNG of 6000×4000: 1.66s instead of 1.76s on one thread, 0.77s instead of 0.83s on four.
+- Lossless WebP takes less time, the files the same: the four values of a pixel are counted in one step. How much depends on how many pixels are written as they are, not as copies of earlier ones: the photograph of 6000×4000 from a PNG 4.51s instead of 4.77s on one thread, from a JPEG 4.38s instead of 5.41s; a screenshot 1.89s instead of 2.08s; game artwork full of repeats about the same.
+
 ## 0.4.2 (2026-12-17)
 
 ### Upgrading from 0.4.1
@@ -11,6 +20,7 @@ Nothing was added to the exported API, removed or changed: what built with 0.4.1
 ### Changes
 
 - A turned overlay (`Composite` with `Angle`) whose chain is a `Resize` alone that enlarges it (the default `Method` and `Kernel`, `FitInside`, `FitOutside` or `FitFill`, without `LinearLight` or `FastShrinkOnLoad`) is no longer enlarged into an image of its own and that turned: the turn samples the overlay as it was read, enlarging and turning it at once (Catmull-Rom, the kernel of `KernelCubic`), and smooths its outer edges by how much of each pixel they cover. Only the overlay as read is held, not the enlarged copy with a border: a text of 2048×683 enlarged 3.4 times (6963×2322) and turned by 45°, which needed 64.7MB for that copy and was refused with the default memory limit, now holds 5.6MB. On the cover of 6855×9200 (see 0.4.1), on one thread, written with `ToBytes` (working set of the whole program): that text 52.4MB and 1.04s (with a limit of 512MB, 0.4.1 took 112.3MB and 1.41s); two such overlapping, turned by 45° and -30°, 57.9MB and 1.66s instead of 174.5MB and 2.19s; the logo of 6000×2000 turned by 30° 46.1MB and 1.07s instead of 93.6MB and 1.54s (on 8 threads 61.3MB and 0.47s instead of 114.4MB and 0.68s); the line of text enlarged to 3124×625 and turned by 30°, with the logo, 47.7MB and 0.460s instead of 56.1MB and 0.462s, with `ToWriter` 21.6MB and 0.379s instead of 30.1MB and 0.404s. What changes for a caller: such turned overlays are resampled once instead of twice, so their pixels differ slightly from 0.4.1's. Against the overlay enlarged and then turned: 45dB to 49dB on the overlay alone (its channels multiplied by alpha; the largest difference 19 to 40 levels, at its edges), 60dB on a whole image with the overlay at opacity 0.9 (the largest difference 4 levels). Overlays that a `Resize` makes smaller, or that have other operations, are turned as before, the same files.
+
 ## 0.4.1 (2026-12-17)
 
 ### Upgrading from 0.4.0

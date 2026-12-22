@@ -173,11 +173,24 @@ func (g *grouper) add(x, y int, sym int) {
 	*c++
 }
 
+// literal adds the four symbols of a pixel, as four calls of add do. Nearly
+// always the block has all four already, and only their counts go up.
 func (g *grouper) literal(x, y int, p uint32) {
-	g.add(x, y, int(p>>8&0xff))
-	g.add(x, y, g.green+int(p>>16&0xff))
-	g.add(x, y, g.green+256+int(p&0xff))
-	g.add(x, y, g.green+512+int(p>>24))
+	if r := y >> g.hbits; r != g.curRow {
+		g.flushRows(r)
+	}
+	t := x >> g.hbits
+	row := g.row[t*g.alpha:][:g.alpha]
+	s0, s1, s2, s3 := int(p>>8&0xff), g.green+int(p>>16&0xff), g.green+256+int(p&0xff), g.green+512+int(p>>24)
+	c0, c1, c2, c3 := row[s0], row[s1], row[s2], row[s3]
+	if c0 == 0 || c1 == 0 || c2 == 0 || c3 == 0 {
+		g.add(x, y, s0)
+		g.add(x, y, s1)
+		g.add(x, y, s2)
+		g.add(x, y, s3)
+		return
+	}
+	row[s0], row[s1], row[s2], row[s3] = c0+1, c1+1, c2+1, c3+1
 }
 
 func (g *grouper) cacheHit(x, y int, index uint32) {
