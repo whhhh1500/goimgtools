@@ -91,6 +91,16 @@ func (m *mbFilter) sums(p int, a, b []uint8, y, yy, xy *[100]uint32) {
 // plane.
 type planeSums struct {
 	x, xx [100]uint32
+	// Of each window: the square of x, and n*xx less it.
+	sq  [100]uint32
+	dev [100]int64
+}
+
+func (s *planeSums) finish(w *[100]uint32) {
+	for i, x := range s.x {
+		s.sq[i] = x * x
+		s.dev[i] = int64(s.xx[i])*int64(w[i]) - int64(s.sq[i])
+	}
 }
 
 // windowWeights are the total weights of the windows of each plane: those
@@ -122,6 +132,7 @@ func (m *mbFilter) measure(src *[384]uint8, sg *segment, seg int, st *filterStat
 		v := src[pl.off : pl.off+pl.n*pl.n]
 		if useSIMD {
 			m.sums(p, v, v, &s.x, &s.xx, &m.xy)
+			s.finish(&windowWeights[p])
 			continue
 		}
 		for i, x := range v {
@@ -132,6 +143,7 @@ func (m *mbFilter) measure(src *[384]uint8, sg *segment, seg int, st *filterStat
 			m.prod[i] = uint32(x) * uint32(x)
 		}
 		winSums(m.prod[:len(v)], pl.n, s.xx[:])
+		s.finish(&windowWeights[p])
 	}
 	base := m.ssim(src, &m.rec)
 	st[seg][0] += base
@@ -192,7 +204,20 @@ func (m *mbFilter) ssim(src, rec *[384]uint8) float64 {
 		k := (pl.hi - pl.lo) * (pl.hi - pl.lo)
 		w := &windowWeights[p]
 		for i := 0; i < k; i++ {
-			total += ssimOf(s.x[i], m.y[i], s.xx[i], m.xy[i], m.yy[i], w[i])
+			// libwebp's SSIMCalculation, what depends on the source alone
+			// worked out before; the products stay below 2^63.
+			n, xm, ym := int64(w[i]), int64(s.x[i]), int64(m.y[i])
+			n2, xmxm, ymym := n*n, int64(s.sq[i]), ym*ym
+			if xmxm+ymym < 64*n2 {
+				total++ // too dark to matter
+				continue
+			}
+			xmym := xm * ym
+			sxy := int64(m.xy[i])*n - xmym
+			syy := int64(m.yy[i])*n - ymym
+			num := (2*xmym + 20*n2) * ((2*max(sxy, 0) + 60*n2) >> 8)
+			den := (xmxm + ymym + 20*n2) * ((s.dev[i] + syy + 60*n2) >> 8)
+			total += float64(num) / float64(den)
 		}
 	}
 	return total
@@ -293,26 +318,6 @@ func win8(v *[8]uint32, out *[6]uint32) {
 		s += b[k+4] - b[k]
 		out[k] = s
 	}
-}
-
-// ssimOf is libwebp's SSIMCalculation: the SSIM of a window from its
-// weighted sums and its total weight n.
-func ssimOf(xm, ym, xxm, xym, yym, n uint32) float64 {
-	w2 := uint64(n) * uint64(n)
-	c1, c2, c3 := 20*w2, 60*w2, 64*w2
-	xmxm, ymym := uint64(xm)*uint64(xm), uint64(ym)*uint64(ym)
-	if xmxm+ymym < c3 {
-		return 1 // too dark to matter
-	}
-	xmym := int64(xm) * int64(ym)
-	sxy := int64(xym)*int64(n) - xmym
-	sxx := uint64(xxm)*uint64(n) - xmxm
-	syy := uint64(yym)*uint64(n) - ymym
-	numS := (2*uint64(max(sxy, 0)) + c2) >> 8
-	denS := (sxx + syy + c2) >> 8
-	fnum := (2*uint64(xmym) + c1) * numS
-	fden := (xmxm + ymym + c1) * denS
-	return float64(fnum) / float64(fden)
 }
 
 // filterInner applies the normal loop filter at level (sharpness 0) to

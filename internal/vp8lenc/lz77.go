@@ -56,21 +56,29 @@ func (s *stats) addLit(p uint32) {
 	s.lit[1][p>>16&0xff]++
 	s.lit[2][p&0xff]++
 	s.lit[3][p>>24]++
-	if len(s.cands) != 0 {
-		h := p * cacheMult
-		for i := range s.cands {
-			c := &s.cands[i]
-			k := h >> c.shift
-			if c.tab[k] == p {
-				c.hit[k]++
-				c.hitCh[0][p>>8&0xff]++
-				c.hitCh[1][p>>16&0xff]++
-				c.hitCh[2][p&0xff]++
-				c.hitCh[3][p>>24]++
-			} else {
-				c.tab[k] = p
-			}
+	if len(s.cands) == 0 {
+		return
+	}
+	// From the largest cache down: the last pixel of a smaller cache's entry
+	// is the last of all those of the larger ones that make it up, so that a
+	// pixel a cache does not have no smaller one has.
+	h := p * cacheMult
+	i := len(s.cands) - 1
+	for ; i >= 0; i-- {
+		c := &s.cands[i]
+		k := h >> c.shift
+		if c.tab[k] != p {
+			break
 		}
+		c.hit[k]++
+		c.hitCh[0][p>>8&0xff]++
+		c.hitCh[1][p>>16&0xff]++
+		c.hitCh[2][p&0xff]++
+		c.hitCh[3][p>>24]++
+	}
+	for ; i >= 0; i-- {
+		c := &s.cands[i]
+		c.tab[h>>c.shift] = p
 	}
 }
 

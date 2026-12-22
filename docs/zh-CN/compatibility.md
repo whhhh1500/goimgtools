@@ -36,7 +36,7 @@ PNG、JPEG、GIF、BMP、TIFF 的解码与编码以及默认缩放均改写自�
 - **更多种 TIFF**：除 `x/image` 能读的之外，还能读 BigTIFF（8 字节偏移）、2 位与 4 位的灰度和调色板、灰度带透明、CMYK：灰度与调色板的像素与 Pillow 相同，CMYK 像 CMYK JPEG 那样转成 sRGB（经文件的配置或默认配置；与 LittleCMS 相差不超过 1），BigTIFF 的像素与内容相同的普通 TIFF 相同（libvips 写出的十三种）。还能读 zstd 压缩的块与 WebP 图像作的块（像素与 libvips 读出的相同）、浮点样本（按 0 到 1 的线性光，与 libvips 的理解一致：转成 16 位 sRGB，与 libvips 逐像素相同）与 CIELAB（经 D50，即 libtiff 与 Photoshop 的含义：与公式相差不超过半级；libvips 读写的 Lab 相对 D65，所以它自己写的 Lab 文件在这里最多差 17）。
 - **分辨率**：输入记录的分辨率默认写入 JPEG、PNG、TIFF、BMP 输出（JFIF 段、pHYs 块、分辨率标签、文件头字段），标准库不写这些；输入没有分辨率时，JPEG 输出不变（没有 JFIF 段）；调用 `Density(0)` 后所有输出均不变。分辨率的读取方式与 sharp 0.35 相同（在 sharp 写出的 JPEG、PNG、TIFF、WebP 文件上核对，sharp 也能读回本库写出的值）：优先取 EXIF 的，每英寸 25.4 像素及以下视为未记录；按每米或每厘米存储、可由整数 dpi 换算得到的值还原为该整数，sharp 则把所有分辨率都四舍五入为整数。
 - **ICC**：输入带有 ICC 色彩配置时默认写入输出，因此此类图像的输出比标准库编码多出 ICC 数据；调用 `StripICC()` 后两者相同。
-- 以 JPEG、YCbCr、CMYK 等为来源输出 PNG 时写为 8 位 RGB；`png.Encode` 写为 16 位。
+- 以 JPEG、YCbCr、CMYK 等为来源输出 PNG 时写为 8 位 RGB；`png.Encode` 写为 16 位。7 级（默认）起，不超过 256 色的真彩图在更小时改用调色板或灰度写出，`png.Decode` 因此给出像素相同的 `image.Paletted` 或 `image.Gray`；6 级仍为真彩。
 - 基线 JPEG 文件若在一次完整扫描之后再出现扫描（极少见），则予以拒绝。
 - 尺寸为 0 的 GIF / BMP / WebP 予以拒绝；标准库返回空图像。
 - `x/image` 拒绝读取的 WebP 动画，本库读出其第一帧在画布上的样子：帧位于其位置，画布其余部分透明；帧内像素与该帧码流作为静态图像解码的结果相同。

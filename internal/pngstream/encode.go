@@ -29,6 +29,10 @@ type Options struct {
 	// Density, when above 0, is the resolution to record in a pHYs chunk,
 	// in pixels per inch (stored per metre).
 	Density float64
+	// Reduce writes an 8-bit image of at most 256 colours as a palette, or
+	// as gray, where that is smaller, from level 7 on (up to 6 the file is
+	// the one png.Encode writes).
+	Reduce bool
 	// alpha writes 8-bit RGBA strips with their alpha channel even when
 	// every pixel is opaque: the frames of an APNG must all have the
 	// colour type of the file. keepPalette writes a palette as it is at
@@ -190,6 +194,19 @@ func Encode(w io.Writer, src pipeline.Source, o *Options) error {
 			p.Palette = pal
 			return p, nil
 		}
+	}
+
+	if hasAlpha && bits == 8 && o != nil && o.Reduce && level >= 7 {
+		few, next, err := collectFew(env, b, pull)
+		if err != nil {
+			return err
+		}
+		defer few.close()
+		if next == nil {
+			conv.release()
+			return few.encode(w, *o)
+		}
+		pull = next
 	}
 
 	if hasAlpha {

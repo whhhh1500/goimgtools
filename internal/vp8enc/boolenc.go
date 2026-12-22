@@ -13,9 +13,9 @@ import (
 // after it into zeros, so that byte (prev) and the count of 0xff bytes
 // following it (run) are held back until a later byte settles them.
 type boolEnc struct {
-	rng      int32 // range minus 1
-	value    int32
-	nbBits   int32
+	rng      uint32 // range minus 1
+	value    uint64
+	nbBits   int32 // finished bits waiting in value, less 8
 	run      int
 	havePrev bool
 	prev     byte
@@ -47,8 +47,15 @@ func (b *boolEnc) drain() {
 	b.n = 0
 }
 
+// flush takes the finished bytes out of value.
 func (b *boolEnc) flush() {
-	s := uint(8 + b.nbBits)
+	for b.nbBits > 0 {
+		b.flushByte()
+	}
+}
+
+func (b *boolEnc) flushByte() {
+	s := uint(8+b.nbBits) & 63
 	v := b.value >> s
 	b.value -= v << s
 	b.nbBits -= 8
@@ -76,22 +83,25 @@ func (b *boolEnc) flush() {
 }
 
 // putBit codes one bit; prob is the probability (out of 256) that it is 0.
+//
+// Nothing here branches on the bit or on whether the range has to grow,
+// which the processor could not guess; value gathers up to 32 finished
+// bits (39 with the last shift, under 57 bits in all) before they are
+// taken out.
 func (b *boolEnc) putBit(bit bool, prob uint8) {
-	split := (b.rng * int32(prob)) >> 8
+	var m uint32
 	if bit {
-		b.value += split + 1
-		b.rng -= split + 1
-	} else {
-		b.rng = split
+		m = 1
 	}
-	if b.rng < 127 {
-		shift := int32(bits.LeadingZeros8(uint8(b.rng + 1)))
-		b.rng = (b.rng+1)<<uint(shift) - 1
-		b.value <<= uint(shift)
-		b.nbBits += shift
-		if b.nbBits > 0 {
-			b.flush()
-		}
+	m = -m
+	split := b.rng * uint32(prob) >> 8
+	b.value += uint64((split + 1) & m)
+	r := split ^ (split^(b.rng-split-1))&m
+	shift := bits.LeadingZeros8(uint8(r + 1))
+	b.rng = (r+1)<<(uint(shift)&7) - 1
+	b.value <<= uint(shift) & 7
+	if b.nbBits += int32(shift); b.nbBits > 32 {
+		b.flush()
 	}
 }
 
@@ -105,9 +115,11 @@ func (b *boolEnc) putUint(v uint32, n int) {
 // finish pads the stream so every coded bit can be decoded, writes the held
 // back bytes and returns the partition's length.
 func (b *boolEnc) finish() (int64, error) {
-	b.putUint(0, int(9-b.nbBits))
-	b.nbBits = 0
 	b.flush()
+	b.putUint(0, int(9-b.nbBits))
+	b.flush()
+	b.nbBits = 0
+	b.flushByte()
 	if b.havePrev {
 		b.emit(b.prev)
 		b.havePrev = false

@@ -749,6 +749,11 @@ func (m *Image) JPEG(opts ...JPEGOptions) *Image {
 // 150 x 103), counted in the memory limit; level 6 or below gives the
 // standard library's speed and memory, and bytes that differ between Go
 // 1.26 and 1.27.
+//
+// From level 7 on, a true-colour image of at most 256 colours is written
+// with a palette, or as gray, where that file is smaller (icons and
+// diagrams about a third), the pixels the same; at level 6 or below it
+// stays in true colour.
 const DefaultPNGLevel = pngstream.DefaultLevel
 
 // PNGOptions are the optional settings of PNG.

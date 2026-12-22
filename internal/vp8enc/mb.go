@@ -437,8 +437,17 @@ func (c *mbCoder) searchI4(up *mbCtx, limit int64) bool {
 		}
 
 		best := int64(-1)
-		for _, m := range order[:tries] {
+	modes:
+		for i, m := range order[:tries] {
 			p := c.pred4[m][:]
+			// A mode that predicts what one before it does is coded as that
+			// one is, and costs no less (it would have come first).
+			err := perr[m] - int64(mc[m])*sg.lamY
+			for _, l := range order[:i] {
+				if perr[l]-int64(mc[l])*sg.lamY == err && c.pred4[l] == c.pred4[m] {
+					continue modes
+				}
+			}
 			fdct(src, 16, p, 4, &coef)
 			var last, bits int
 			if c.e.trellis && !c.e.trellisFinal {

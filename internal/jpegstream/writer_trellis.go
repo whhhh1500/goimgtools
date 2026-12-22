@@ -1,6 +1,9 @@
 package jpegstream
 
-import "math"
+import (
+	"math"
+	mathbits "math/bits"
+)
 
 // Trellis quantization, as mozjpeg does it (jcdctmgr.c, quantize_trellis;
 // Copyright (C) 2014, Mozilla Corporation, under the IJG and BSD licences
@@ -40,10 +43,16 @@ const (
 // trellisTables are the code lengths and constants a trellis needs for
 // one quantization table.
 type trellisTables struct {
-	q       *[blockSize]byte // the steps, zig-zag order
-	dcLen   [12]int          // code length of each DC size category
-	acLen   [256]int         // code length of each AC symbol, 0 for none
-	weight  [blockSize]float64
+	q      *[blockSize]byte // the steps, zig-zag order
+	dcLen  [12]int          // code length of each DC size category
+	acLen  [256]int         // code length of each AC symbol, 0 for none
+	weight [blockSize]float64
+	// For the AC trellis: the bits of a value of k+1 bits after a run of up
+	// to 15 zeros, code and value; the least of them over the runs; and the
+	// bits of up to three runs of 16 zeros.
+	acBits  [16][10]float64
+	minBits [10]float64
+	zrlBits [4]float64
 	nDC     int // DC candidates
 	lambda1 float64
 	lambda2 float64
@@ -58,6 +67,20 @@ func (e *encoder) trellisTables(q quantIndex) *trellisTables {
 		if v < len(theHuffmanLUT[2*q+1]) {
 			t.acLen[v] = int(theHuffmanLUT[2*q+1][v] >> 24)
 		}
+	}
+	for k := range t.minBits {
+		t.minBits[k] = math.Inf(1)
+		for run := range t.acBits {
+			b := math.Inf(1)
+			if n := t.acLen[run<<4|(k+1)]; n != 0 {
+				b = float64(n + k + 1)
+			}
+			t.acBits[run][k] = b
+			t.minBits[k] = min(t.minBits[k], b)
+		}
+	}
+	for i := range t.zrlBits {
+		t.zrlBits[i] = float64(i * t.acLen[0xf0])
 	}
 	for zig := 0; zig < blockSize; zig++ {
 		s := float64(t.q[zig])
@@ -79,79 +102,90 @@ type dcChoice struct {
 // the DCT) into zz and returns what the DC trellis needs; zz[0] is set to
 // the nearest DC, which the DC trellis may change.
 func (t *trellisTables) trellisBlock(b *block, zz *qblock) dcChoice {
-	// lambda for this block, from the energy of its AC coefficients.
-	var norm float64
-	for i := 1; i < blockSize; i++ {
-		v := float64(b[i])
-		norm += float64(v * v)
+	// lambda for this block, from the energy of its AC coefficients (whole
+	// numbers, whose sum a float64 holds exactly).
+	var sum int64
+	for _, v := range b[1:blockSize] {
+		sum += int64(v) * int64(v)
 	}
-	norm /= 63
+	norm := float64(sum) / 63
 	lambda := t.lambda1 / (t.lambda2 + norm)
 
 	var (
 		zeroDist [blockSize]float64 // distortion of zeroing 1..i
 		cost     [blockSize]float64 // best cost of coding 1..i, i coded
-		runStart [blockSize]int
-		val      [blockSize]int32 // the value chosen at i, signed
+		runStart [blockSize]uint8
+		val      [blockSize]int16 // the value chosen at i, signed
+		coded    [blockSize]uint8 // 0 and the positions with a value, in order
 	)
+	nc := 1
+	zd := 0.0
 	for i := 1; i < blockSize; i++ {
-		z := unzig[i]
-		x := b[z]
-		sign := int32(1)
-		if x < 0 {
-			x, sign = -x, -1
-		}
-		q := 8 * int32(t.q[i])
+		x := b[unzig[i]]
+		sign := x >> 31
+		x = x ^ sign - sign
 		w := float64(lambda * t.weight[i])
-		zeroDist[i] = zeroDist[i-1] + float64(float64(x)*float64(x)*w)
-		qval := (x + q/2) / q
-		if qval == 0 {
-			val[i], cost[i] = 0, math.MaxFloat64
-			continue
+		before := zd
+		zd += float64(float64(x) * float64(x) * w)
+		zeroDist[i] = zd
+		q := 8 * int32(t.q[i])
+		if x < q/2 {
+			continue // rounds to 0
 		}
-		qval = min(qval, 1<<10-1) // 8-bit samples: AC magnitudes of 10 bits
+		qval := min((x+q/2)/q, 1<<10-1) // 8-bit samples: AC magnitudes of 10 bits
 		// Candidates: the largest value of each bit length up to qval's,
-		// and qval itself.
-		n := bitLen(qval)
-		cost[i] = math.MaxFloat64
-		for j := 0; j < i; j++ {
-			if j != 0 && val[j] == 0 {
+		// and qval itself; the distortion of each, and the least any of them
+		// can cost after whatever run.
+		n := mathbits.Len32(uint32(qval))
+		var dist [10]float64
+		least := math.MaxFloat64
+		for k := range n {
+			cand := qval
+			if k < n-1 {
+				cand = 2<<k - 1
+			}
+			d := float64(cand*q - x)
+			dist[k] = float64(d * d * w)
+			least = min(least, t.minBits[k]+dist[k])
+		}
+		// From the nearest coefficient before back: the best is most often
+		// near, and what cannot be better is passed over. Of equals the
+		// farthest, and there the shortest value, is taken.
+		best, bestK, bestJ := math.MaxFloat64, 0, 0
+		for c := nc - 1; c >= 0; c-- {
+			j := int(coded[c&63])
+			base := before - zeroDist[j&63] + cost[j&63]
+			if least+base > best {
 				continue
 			}
 			run := i - 1 - j
-			zrl := run >> 4
-			if zrl > 0 && t.acLen[0xf0] == 0 {
-				continue
+			runBits := t.zrlBits[run>>4&3]
+			row := &t.acBits[run&15]
+			at, atK := math.MaxFloat64, 0
+			for k := range n {
+				if c := row[k] + runBits + dist[k] + base; c < at {
+					at, atK = c, k
+				}
 			}
-			runBits := zrl * t.acLen[0xf0]
-			run &= 15
-			for k := 0; k < n; k++ {
-				cand := qval
-				if k < n-1 {
-					cand = 2<<k - 1
-				}
-				code := t.acLen[run<<4|(k+1)]
-				if code == 0 {
-					continue
-				}
-				d := float64(cand*q - x)
-				c := float64(code+k+1+runBits) + float64(d*d*w)
-				c += zeroDist[i-1] - zeroDist[j] + cost[j]
-				if c < cost[i] {
-					cost[i], val[i], runStart[i] = c, cand*sign, j
-				}
+			if at <= best {
+				best, bestK, bestJ = at, atK, j
 			}
 		}
+		v := qval
+		if bestK < n-1 {
+			v = 2<<bestK - 1
+		}
+		cost[i], runStart[i], val[i] = best, uint8(bestJ), int16(v^sign-sign)
+		coded[nc&63] = uint8(i)
+		nc++
 	}
 	// The end of the block: after the last coefficient worth coding, an
 	// end-of-block code unless it is the last position.
 	eob := float64(t.acLen[0])
 	last := 0
 	best := zeroDist[blockSize-1] + eob
-	for i := 1; i < blockSize; i++ {
-		if val[i] == 0 {
-			continue
-		}
+	for _, i := range coded[1:nc] {
+		i := int(i)
 		c := cost[i] + zeroDist[blockSize-1] - zeroDist[i]
 		if i < blockSize-1 {
 			c += eob
@@ -161,11 +195,9 @@ func (t *trellisTables) trellisBlock(b *block, zz *qblock) dcChoice {
 		}
 	}
 	// Walk back the chosen path; everything off it is zero.
-	for i := 1; i < blockSize; i++ {
-		zz[i] = 0
-	}
-	for i := last; i > 0; i = runStart[i] {
-		zz[i] = int16(val[i])
+	clear(zz[1:])
+	for i := last; i > 0; i = int(runStart[i]) {
+		zz[i] = val[i]
 	}
 
 	dq := 8 * int32(t.q[0])

@@ -1,6 +1,9 @@
 package vp8lenc
 
-import "io"
+import (
+	"encoding/binary"
+	"io"
+)
 
 // tokenReader is where pass two reads the tokens from.
 type tokenReader interface {
@@ -85,6 +88,7 @@ func (w *walker) run(rd tokenReader, size int64, sink symSink) error {
 	var hdr [8]byte
 	var lits [255 * 4]byte
 	em, _ := sink.(*emitter)
+	gr, _ := sink.(*grouper)
 	for size > 0 {
 		if em != nil && em.bw.err != nil {
 			return em.bw.err // the output failed: no point in going on
@@ -120,6 +124,14 @@ func (w *walker) run(rd tokenReader, size int64, sink symSink) error {
 			return err
 		}
 		size -= int64(4 * n)
+		if gr != nil {
+			gr.literals(w, b)
+			continue
+		}
+		if em != nil {
+			em.literals(w, b)
+			continue
+		}
 		for ; len(b) >= 4; b = b[4:] {
 			w.literal(uint32(b[0])|uint32(b[1])<<8|uint32(b[2])<<16|uint32(b[3])<<24, sink)
 		}
@@ -150,6 +162,44 @@ func (e *emitter) literal(x, y int, p uint32) {
 	bw.put(g&0xffff|r&0xffff<<(g>>16), uint(g>>16+r>>16))
 	b, a := cs.c[2].enc[p&0xff], cs.c[3].enc[p>>24]
 	bw.put(b&0xffff|a&0xffff<<(b>>16), uint(b>>16+a>>16))
+}
+
+// literals writes the literal pixels of b (4 bytes each), as literal and
+// cacheHit do one at a time, moving w on.
+func (e *emitter) literals(w *walker, b []byte) {
+	bw := e.bw
+	for len(b) >= 4 {
+		cs, k := e.groups[0], w.width-w.x
+		if e.assign != nil {
+			t := w.x >> e.hbits
+			cs = e.groups[e.assign[(w.y>>e.hbits)*e.tw+t]]
+			k = min(k, (t+1)<<e.hbits-w.x)
+		}
+		k = min(k, len(b)/4)
+		ge, re, be, ae := cs.c[0].enc, cs.c[1].enc[:256], cs.c[2].enc[:256], cs.c[3].enc[:256]
+		shift, cache := (32-w.cacheBits)&31, w.cache
+		for q := b[:4*k]; len(q) >= 4; q = q[4:] {
+			p := binary.LittleEndian.Uint32(q)
+			if len(cache) != 0 {
+				w.ring[w.pos&w.ringMask] = p
+				w.pos++
+				h := p * cacheMult >> shift
+				if cache[h] == p {
+					cs.c[0].put(bw, numLiteral+numLength+h)
+					continue
+				}
+				cache[h] = p
+			}
+			g, r := ge[p>>8&0xff], re[p>>16&0xff]
+			bw.put(g&0xffff|r&0xffff<<(g>>16), uint(g>>16+r>>16))
+			b, a := be[p&0xff], ae[p>>24]
+			bw.put(b&0xffff|a&0xffff<<(b>>16), uint(b>>16+a>>16))
+		}
+		b = b[4*k:]
+		if w.x += k; w.x == w.width {
+			w.x, w.y = 0, w.y+1
+		}
+	}
 }
 
 func (e *emitter) cacheHit(x, y int, index uint32) {

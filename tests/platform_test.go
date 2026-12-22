@@ -122,15 +122,22 @@ func TestSameOnEveryProcessor(t *testing.T) {
 		{"jpeg trellis", func() ([]byte, error) {
 			return photo.Clone().JPEG(JPEGOptions{Quality: 77, Optimize: true, Trellis: true}).ToBytes()
 		}, "8b4c90a04ea104ff"},
+		// (The text has few colours, and is written as a palette or gray.)
 		// Levels 7 to 10 have a compressor of their own: one checksum for
 		// every Go version (level 10's Zopfli takes its logarithms with its own
 		// function, as math.Log may be fused on some processors).
 		{"png text level 7", func() ([]byte, error) {
 			return FromImage(textLike(320, 200)).PNG(PNGOptions{CompressionLevel: 7}).ToBytes()
-		}, "418404b13eac9f66"},
+		}, "1f5cc42113a8ce69"},
 		{"png text level 8", func() ([]byte, error) {
 			return FromImage(textLike(320, 200)).PNG(PNGOptions{CompressionLevel: 8}).ToBytes()
-		}, "d357dc37a756f138"},
+		}, "d4698233b2031def"},
+		{"png photo level 7", func() ([]byte, error) {
+			return photo.Clone().PNG(PNGOptions{CompressionLevel: 7}).ToBytes()
+		}, "7e444ef0c4dfb0fb"},
+		{"png photo level 8", func() ([]byte, error) {
+			return photo.Clone().PNG(PNGOptions{CompressionLevel: 8}).ToBytes()
+		}, "4b0e8a314fb0e290"},
 		{"png level 9", func() ([]byte, error) {
 			return photo.Clone().PNG(PNGOptions{CompressionLevel: 9}).ToBytes()
 		}, "cf4bd56ab990a358"},

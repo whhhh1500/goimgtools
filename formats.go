@@ -248,7 +248,7 @@ var builtin = []*formatDef{
 			if level == 0 {
 				level = DefaultPNGLevel
 			}
-			return pngstream.Encode(w, src, &pngstream.Options{Level: level, Exif: o.Exif, ICC: o.ICC, Xmp: o.Xmp, Density: o.Density})
+			return pngstream.Encode(w, src, &pngstream.Options{Level: level, Exif: o.Exif, ICC: o.ICC, Xmp: o.Xmp, Density: o.Density, Reduce: true})
 		},
 		check: checks[PNGOptions]("png"),
 	},

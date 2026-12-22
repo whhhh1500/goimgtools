@@ -1,6 +1,7 @@
 package vp8lenc
 
 import (
+	"encoding/binary"
 	"math"
 	"slices"
 )
@@ -42,7 +43,9 @@ type grouper struct {
 	// The block row being replayed: counts per block and unified symbol,
 	// and for each block the symbols that occur.
 	row     []uint16
-	touched [][]uint16
+	touched []uint16 // per tile, tcap symbols: those with a count, in the order they came
+	ntouch  []int    // per tile, how many
+	tcap    int
 	curRow  int
 
 	groups  []*group
@@ -94,7 +97,8 @@ func (g *grouper) offsets() [6]int {
 // megabytes behind for the collector.
 type grouperScratch struct {
 	row     []uint16
-	touched [][]uint16
+	touched []uint16
+	ntouch  []int
 	hists   [][]uint32
 	costs   [][]uint16
 }
@@ -116,13 +120,19 @@ func newGrouper(width, height int, hbits uint, cacheBits uint, ngroups int, lit1
 		clear(sc.row)
 	}
 	g.row = sc.row
-	for len(sc.touched) < g.tw {
-		sc.touched = append(sc.touched, nil)
+	// A block lists at most the symbols there are, or four a pixel (and one
+	// again each time its count passes 65535); one more for what is written
+	// past the end before it is known to be new.
+	px := 4 << (2 * hbits)
+	g.tcap = min(g.alpha+px>>16, px) + 4
+	if n := g.tw * g.tcap; cap(sc.touched) < n {
+		sc.touched = make([]uint16, n)
 	}
-	g.touched = sc.touched[:g.tw]
-	for i := range g.touched {
-		g.touched[i] = g.touched[i][:0]
+	if cap(sc.ntouch) < g.tw {
+		sc.ntouch = make([]int, g.tw)
 	}
+	g.touched, g.ntouch = sc.touched[:g.tw*g.tcap], sc.ntouch[:g.tw]
+	clear(g.ntouch)
 	g.assign = make([]uint16, g.tw*g.th) // kept by the split chosen
 	if keep && g.alpha <= blkMaxWords/2 {
 		g.keep = true
@@ -168,7 +178,8 @@ func (g *grouper) add(x, y int, sym int) {
 	t := x >> g.hbits
 	c := &g.row[t*g.alpha+sym]
 	if *c == 0 {
-		g.touched[t] = append(g.touched[t], uint16(sym))
+		g.touched[t*g.tcap+g.ntouch[t]] = uint16(sym)
+		g.ntouch[t]++
 	}
 	*c++
 }
@@ -235,7 +246,7 @@ func (g *grouper) flushRows(next int) {
 		return // rerun
 	}
 	for t := 0; t < g.tw; t++ {
-		syms := g.touched[t]
+		syms := g.touched[t*g.tcap:][:g.ntouch[t]]
 		if len(syms) == 0 {
 			g.assign[g.curRow*g.tw+t] = g.last
 			continue
@@ -269,7 +280,7 @@ func (g *grouper) flushRows(next int) {
 			hist[s] += uint32(counts[s])
 			counts[s] = 0
 		}
-		g.touched[t] = syms[:0]
+		g.ntouch[t] = 0
 		g.last = uint16(best)
 		g.assign[g.curRow*g.tw+t] = g.last
 	}
@@ -545,4 +556,65 @@ func (g *grouper) result() []*histSet {
 		}
 	}
 	return sets
+}
+
+// literals counts the literal pixels of b (4 bytes each), as literal and
+// cacheHit do one at a time, moving w on.
+func (g *grouper) literals(w *walker, b []byte) {
+	for len(b) >= 4 {
+		if r := w.y >> g.hbits; r != g.curRow {
+			g.flushRows(r)
+		}
+		t := w.x >> g.hbits
+		k := min((t+1)<<g.hbits, w.width) - w.x
+		k = min(k, len(b)/4)
+		row := g.row[t*g.alpha:][:g.alpha]
+		syms := g.touched[t*g.tcap:][:g.tcap]
+		n := g.ntouch[t]
+		green, shift := g.green, (32-w.cacheBits)&31
+		cache := w.cache
+		for q := b[:4*k]; len(q) >= 4; q = q[4:] {
+			p := binary.LittleEndian.Uint32(q)
+			if len(cache) != 0 {
+				w.ring[w.pos&w.ringMask] = p
+				w.pos++
+				h := int(p * cacheMult >> shift)
+				if cache[h] == p {
+					s := numLiteral + numLength + h
+					c := row[s]
+					syms[n] = uint16(s)
+					if c == 0 {
+						n++
+					}
+					row[s] = c + 1
+					continue
+				}
+				cache[h] = p
+			}
+			s0, s1, s2, s3 := int(p>>8&0xff), green+int(p>>16&0xff), green+256+int(p&0xff), green+512+int(p>>24)
+			c0, c1, c2, c3 := row[s0], row[s1], row[s2], row[s3]
+			row[s0], row[s1], row[s2], row[s3] = c0+1, c1+1, c2+1, c3+1
+			syms[n] = uint16(s0)
+			if c0 == 0 {
+				n++
+			}
+			syms[n] = uint16(s1)
+			if c1 == 0 {
+				n++
+			}
+			syms[n] = uint16(s2)
+			if c2 == 0 {
+				n++
+			}
+			syms[n] = uint16(s3)
+			if c3 == 0 {
+				n++
+			}
+		}
+		g.ntouch[t] = n
+		b = b[4*k:]
+		if w.x += k; w.x == w.width {
+			w.x, w.y = 0, w.y+1
+		}
+	}
 }
