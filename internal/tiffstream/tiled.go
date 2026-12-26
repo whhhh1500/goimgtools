@@ -2,7 +2,6 @@ package tiffstream
 
 import (
 	"bytes"
-	"compress/zlib"
 	"errors"
 	"image"
 	"image/color"
@@ -10,8 +9,10 @@ import (
 	"math"
 
 	"github.com/whhhh1500/goimgtools/internal/density"
+	"github.com/whhhh1500/goimgtools/internal/gflate"
 	"github.com/whhhh1500/goimgtools/internal/jpegstream"
 	"github.com/whhhh1500/goimgtools/internal/outfile"
+	"github.com/whhhh1500/goimgtools/internal/pixels"
 	"github.com/whhhh1500/goimgtools/internal/tiffstream/lzw"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
@@ -89,7 +90,7 @@ type tileSlot struct {
 	level  *tileLevel
 	block  []byte // the samples
 	rgba   []byte // a colour tile as the JPEG encoder takes it
-	zw     *zlib.Writer
+	zw     *gflate.Zlib
 	lw     *lzw.Writer
 	tables []byte // of the JPEG
 	// The tile compressed and the parts of it still to be written, when it
@@ -240,9 +241,7 @@ func encodeTiled(w io.Writer, src pipeline.Source, o *Options) error {
 				case 4:
 					copy(row, px)
 				case 3:
-					for x := 0; x < dx; x++ {
-						row[3*x], row[3*x+1], row[3*x+2] = px[4*x], px[4*x+1], px[4*x+2]
-					}
+					pixels.ToRGB(row, px)
 				default: // a grey model whose strips are not grey: its red
 					for x := range row {
 						row[x] = px[4*x]
@@ -484,7 +483,7 @@ func (t *tiler) newSlot(env *pipeline.Env) *tileSlot {
 	return s
 }
 
-// What a zlib.Writer and an lzw.Writer take up, about, and what a spill
+// What a gflate.Zlib and an lzw.Writer take up, about, and what a spill
 // reserves when it goes to its file.
 const (
 	zlibBytes  = 1100 << 10
@@ -684,7 +683,7 @@ func (s *tileSlot) compress(w io.Writer) error {
 		wc = s.lw
 	} else {
 		if s.zw == nil {
-			s.zw = zlib.NewWriter(w)
+			s.zw = gflate.NewZlib(w)
 		} else {
 			s.zw.Reset(w)
 		}

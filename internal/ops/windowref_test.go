@@ -2,12 +2,9 @@ package ops
 
 import (
 	"bytes"
-	"math"
 	"math/rand/v2"
 	"slices"
 	"testing"
-
-	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
 func noiseRows(rng *rand.Rand, rows, w int) [][]uint8 {
@@ -26,7 +23,7 @@ func noiseRows(rng *rand.Rand, rows, w int) [][]uint8 {
 // the window too.
 func TestConvolvePacked(t *testing.T) {
 	rng := rand.New(rand.NewPCG(101, 102))
-	for _, c := range []struct{ w, width, height, most int }{{200, 3, 3, 9}, {37, 5, 3, 60}, {2, 7, 7, 80}, {1, 3, 1, 1300}, {64, 1, 1, 4112}, {50, 1, 5, 800}, {90, 9, 9, 50}} {
+	for _, c := range []struct{ w, width, height, most int }{{200, 3, 3, 9}, {37, 5, 3, 60}, {2, 7, 7, 80}, {1, 3, 1, 1300}, {64, 1, 1, 4112}, {50, 1, 5, 800}, {90, 9, 9, 50}, {4, 3, 3, 9}, {5, 5, 1, 40}, {9, 9, 9, 50}, {71, 3, 5, 200}} {
 		for round := range 40 {
 			k, fk := make([]int64, c.width*c.height), make([]float64, c.width*c.height)
 			for i := range k {
@@ -48,6 +45,12 @@ func TestConvolvePacked(t *testing.T) {
 			convolveRow(win, want, c.w, rx, ry, c.width, make([]int, c.width), true, k, fk, scale, offset)
 			if !bytes.Equal(got, want) {
 				t.Fatalf("%+v, round %d: other pixels", c, round)
+			}
+			if useWindowSIMD && c.w >= tapsAlong {
+				clear(got)
+				if tapsMaker(c.w, rx, ry, c.width, k, scale, offset)()(win, got); !bytes.Equal(got, want) {
+					t.Fatalf("%+v, round %d: other pixels with SIMD", c, round)
+				}
 			}
 		}
 	}
@@ -82,42 +85,33 @@ func TestMedianRow(t *testing.T) {
 	}
 }
 
-// TestBicubicWindows: the windows read from one tile, or put together from
-// two or four, give what the pixels read one by one give.
-func TestBicubicWindows(t *testing.T) {
-	rng := rand.New(rand.NewPCG(105, 106))
-	r := &rotated{sw: 3*tileSide - 5, sh: 2*tileSide + 7, tilesX: 3, tilesY: 3, pil: &pillowMap{bands: 4}}
-	sc, err := pipeline.NewScratch(pipeline.NewEnv(0, t.TempDir()), 9*tileBytes)
-	if err != nil {
-		t.Fatal(err)
+// TestRankRow: with SIMD the values of each rank are those of medianRow, in
+// rows of every width from the narrowest it takes, of noise and of nearly
+// even tones.
+func TestRankRow(t *testing.T) {
+	if !useWindowSIMD {
+		t.Skip("no SIMD")
 	}
-	defer sc.Close()
-	b := make([]uint8, 9*tileBytes)
-	for i := range b {
-		b[i] = uint8(rng.Uint32())
-	}
-	if _, err := sc.WriteAt(b, 0); err != nil {
-		t.Fatal(err)
-	}
-	r.sc = sc
-	c := newTileCache(9, 2) // so few that the tiles of a window displace one another
-	at := func(x, y int) ([4]uint8, error) {
-		x, y = max(0, min(x, r.sw-1)), max(0, min(y, r.sh-1))
-		return [4]uint8(b[((y/tileSide)*3+x/tileSide)*tileBytes+((y%tileSide)*tileSide+x%tileSide)*4:]), nil
-	}
-	for n := range 60000 {
-		x, y := rng.Float64()*float64(r.sw), rng.Float64()*float64(r.sh)
-		if n%4 == 0 {
-			x, y = math.Floor(x)+0.5, math.Floor(y*2)/2
-		}
-		r.pil.bands = 3 + n%2
-		got, ok, err := r.pillowBicubic(x, y, at, c)
-		if err != nil {
-			t.Fatal(err)
-		}
-		want, wok, _ := r.pillowBicubic(x, y, at, nil)
-		if got != want || ok != wok {
-			t.Fatalf("(%v, %v): %v %v, want %v %v", x, y, got, ok, want, wok)
+	rng := rand.New(rand.NewPCG(107, 108))
+	for r := range rankMost/2 + 1 {
+		size := 2*r + 1
+		for w := 1; w < 70; w++ {
+			win := noiseRows(rng, size, w)
+			if w%2 == 0 {
+				for _, row := range win {
+					for i := range row {
+						row[i] = 120 + row[i]%9
+					}
+				}
+			}
+			for _, rank := range []int{0, size * size / 2, size*size - 1, rng.IntN(size * size)} {
+				got, want := make([]uint8, 4*w), make([]uint8, 4*w)
+				rankMaker(w, r, rank, 4)()(win, got)
+				medianRow(win, want, w, r, rank, 4)
+				if !bytes.Equal(got, want) {
+					t.Fatalf("window %d, rank %d, %d wide: other values", size, rank, w)
+				}
+			}
 		}
 	}
 }

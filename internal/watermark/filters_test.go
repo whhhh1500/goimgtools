@@ -6,26 +6,12 @@ import (
 	"testing"
 )
 
-// TestFiltersRows: boxWrapRows and maxWrap3Rows, which keep a few rows of
-// their first pass, give what boxWrap and maxWrap3 give, to the bit, on
-// every size from a single row up (the wrap-round at both ends) and for
-// several radii; boxClampInto what boxClamp gives.
+// TestFiltersRows: boxClampInto gives what boxClamp does, on every size from
+// a single row up and for several radii.
 func TestFiltersRows(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	for _, sz := range [][2]int{{1, 1}, {3, 1}, {1, 5}, {2, 2}, {7, 3}, {5, 8}, {64, 32}, {33, 17}} {
 		w, h := sz[0], sz[1]
-		v := make([]float32, w*h)
-		for i := range v {
-			v[i] = float32(rng.Float64()*1000 - 100)
-		}
-		for _, r := range []int{1, 2, 7} {
-			if got, want := boxWrapRows(make([]float32, len(v)), v, w, h, r), boxWrap(v, w, h, r); !slices.Equal(got, want) {
-				t.Errorf("%dx%d, radius %d: boxWrapRows differs from boxWrap", w, h, r)
-			}
-		}
-		if got, want := maxWrap3Rows(make([]float32, len(v)), v, w, h), maxWrap3(v, w, h); !slices.Equal(got, want) {
-			t.Errorf("%dx%d: maxWrap3Rows differs from maxWrap3", w, h)
-		}
 		f := make([]float64, w*h)
 		for i := range f {
 			f[i] = rng.Float64()*1000 - 100

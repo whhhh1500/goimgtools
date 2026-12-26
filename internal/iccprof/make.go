@@ -37,7 +37,7 @@ func Between(a, b *Profile) (*Transform, error) {
 			}
 		}
 	}
-	t.enc = new([3][gammaSteps + 1]uint8)
+	t.enc = new([3]encoding)
 	for c := 0; c < 3; c++ {
 		inverseCurve(&b.trc[c], &t.enc[c])
 	}
@@ -46,7 +46,7 @@ func Between(a, b *Profile) (*Transform, error) {
 
 // inverseCurve fills out with the 8-bit value whose light, through c, is
 // i/gammaSteps: the curve sampled, then searched.
-func inverseCurve(c *curve, out *[gammaSteps + 1]uint8) {
+func inverseCurve(c *curve, out *encoding) {
 	const n = 4096
 	var fwd [n + 1]float64
 	for k := range fwd {

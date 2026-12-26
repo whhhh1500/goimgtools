@@ -165,13 +165,23 @@ func fileInput(path string) (*input, error) {
 		return nil, err
 	}
 	in := &input{closer: f, size: st.Size()}
-	in.br, in.ra = bufio.NewReaderSize(tracked{f, in}, 64<<10), trackedAt{f, in}
+	in.br, in.ra = bufio.NewReaderSize(tracked{f, in}, bufferFor(st.Size())), trackedAt{f, in}
 	return in, nil
 }
 
 func bytesInput(data []byte) *input {
 	r := bytes.NewReader(data)
-	return &input{br: bufio.NewReaderSize(r, 64<<10), ra: r, size: int64(len(data))}
+	return &input{br: bufio.NewReaderSize(r, bufferFor(int64(len(data)))), ra: r, size: int64(len(data))}
+}
+
+// bufferFor is the size of the buffer an input of size bytes is read
+// through: 64KB, or less for a file that does not fill them. (A size of 0
+// says nothing: a device.)
+func bufferFor(size int64) int {
+	if size <= 0 {
+		return 64 << 10
+	}
+	return int(min(max(size+1, 4<<10), 64<<10))
 }
 
 func readerInput(r io.Reader) *input {

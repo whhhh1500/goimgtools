@@ -140,20 +140,32 @@ func detect(lum []float64, w, h int, k Key, par Parallel, own bool, spare []floa
 	// and reads them.
 	quickly := func(cands []found, from int) ([]byte, bool) {
 		out := make([]placed, len(cands))
+		// The tilings from the spectra first, for all of them (a few
+		// milliseconds), and then the spectra go: placing and reading take
+		// memory of their own.
+		tilings := make([]mat2, len(cands))
+		par(len(cands), func(rank int) {
+			f := cands[rank]
+			B := f.in.polish(f.c)
+			if b2, ok := f.in.lsq(B); ok {
+				B = b2
+			}
+			tilings[rank] = B
+		})
+		for _, f := range cands {
+			f.in.mag, f.in.magBox = nil, nil
+		}
+		debug.FreeOSMemory() // see above, after the residual
 		var first atomic.Int64
 		first.Store(int64(len(cands)))
 		par(len(cands), func(rank int) {
 			if int64(rank) > first.Load() {
 				return
 			}
-			f := cands[rank]
+			B := tilings[rank]
 			dd := d.worker()
 			defer d.done(dd)
 			dd.quick = rank >= from
-			B := f.in.polish(f.c)
-			if b2, ok := f.in.lsq(B); ok {
-				B = b2
-			}
 			det := float64(B[0][0]*B[1][1]) - float64(B[0][1]*B[1][0])
 			if !(math.Abs(det) > 1e-12) {
 				return
@@ -321,7 +333,7 @@ type detector struct {
 	w, h   int
 	r      []float64 // the picture, whitened and evened out
 	hp, wp int       // the size of its spectrum (powers of two)
-	mag    []float32 // its spectrum's magnitude over its median
+	mag    []float32 // its spectrum's magnitude over its median (a half map, as the next two: see halfRow)
 	magMax []float32 // the largest of mag over 3 x 3 bins
 	magBox []float32 // the mean of mag over 3 x 3 bins
 	syncFT [2][]complex64
@@ -330,7 +342,7 @@ type detector struct {
 	quick bool
 	// Scratch of fold and corr, which are called a few thousand times.
 	foldAcc  []float64
-	foldCnt  []float64
+	foldSum  [][2]float64
 	corrBuf  []complex64
 	corrOut  [2][]float64
 	corrNext int
@@ -339,23 +351,24 @@ type detector struct {
 	// The columns of fft2 (see fft2With).
 	fftCol []complex64
 	// Scratch of decode: foldWeighed's sums and the trellis.
-	wSum, wCnt []float64
-	trel       *trellis
-	class      []uint8  // see classOf
-	par        Parallel // nil: one thing at a time
+	wSum  [][2]float64
+	trel  *trellis
+	class []uint8  // see classOf
+	par   Parallel // nil: one thing at a time
 	// The scratch the workers of one reading take turns with (see worker).
 	pool *scratchPool
 }
 
 // scratch is a worker's scratch: the detector's fields of that name.
 type scratch struct {
-	foldAcc, foldCnt []float64
-	corrBuf          []complex64
-	corrOut          [2][]float64
-	corrNext         int
-	fftCol           []complex64
-	wSum, wCnt       []float64
-	trel             *trellis
+	foldAcc  []float64
+	foldSum  [][2]float64
+	corrBuf  []complex64
+	corrOut  [2][]float64
+	corrNext int
+	fftCol   []complex64
+	wSum     [][2]float64
+	trel     *trellis
 }
 
 // scratchPool holds the scratch no worker is using (nil: none is kept).
@@ -407,8 +420,8 @@ func (d *detector) worker() *detector {
 	}
 	c := *d
 	s := d.pool.get()
-	c.foldAcc, c.foldCnt, c.corrBuf, c.corrOut, c.corrNext = s.foldAcc, s.foldCnt, s.corrBuf, s.corrOut, s.corrNext
-	c.fftCol, c.wSum, c.wCnt, c.trel = s.fftCol, s.wSum, s.wCnt, s.trel
+	c.foldAcc, c.foldSum, c.corrBuf, c.corrOut, c.corrNext = s.foldAcc, s.foldSum, s.corrBuf, s.corrOut, s.corrNext
+	c.fftCol, c.wSum, c.trel = s.fftCol, s.wSum, s.trel
 	return &c
 }
 
@@ -417,7 +430,7 @@ func (d *detector) done(w *detector) {
 	if w == d {
 		return
 	}
-	d.pool.put(scratch{w.foldAcc, w.foldCnt, w.corrBuf, w.corrOut, w.corrNext, w.fftCol, w.wSum, w.wCnt, w.trel})
+	d.pool.put(scratch{w.foldAcc, w.foldSum, w.corrBuf, w.corrOut, w.corrNext, w.fftCol, w.wSum, w.trel})
 }
 
 // evenRadius is the radius of the window evenOut evens the picture out
@@ -447,18 +460,18 @@ const (
 // (magBox, see searched) share the transform's memory with the spectrum.
 func (d *detector) prepareOf(r []float64, stride int) {
 	mag, rest := d.spectrum(r, stride)
-	if m := float32(median(mag)); m > 0 {
+	if m := float32(medianHalf(mag, d.wp, d.hp, rest)); m > 0 {
 		for i := range mag {
 			mag[i] /= m
 		}
 	}
 	d.mag = mag
-	d.magMax = maxWrap3Rows(rest, mag, d.wp, d.hp)
+	d.magMax = maxHalf(rest, mag, d.wp, d.hp)
 }
 
 // searched is for when the search is done: magMax gives way to magBox.
 func (d *detector) searched() {
-	d.magBox = boxWrapRows(d.magMax, d.mag, d.wp, d.hp, 1)
+	d.magBox = boxHalf(d.magMax, d.mag, d.wp, d.hp, 1)
 	d.magMax = nil
 }
 
@@ -569,79 +582,23 @@ func (d *detector) localWhiten(y []float64, floor float64) []float64 {
 // when that is not nil.
 func (d *detector) localWhitenInto(y []float64, floor float64, into []float64) []float64 {
 	w, h := d.w, d.h
-	const bs, hop, n = localBlock, localBlock / 2, localBlock * localBlock
-	var win [bs]float64
-	for i := range win {
-		win[i] = math.Sin(float64(math.Pi*(float64(i)+0.5)) / bs)
-	}
-	plan := newFFTPlan(bs)
+	const hop, n = localBlock / 2, localBlock * localBlock
 	rows, cols := (h+hop-1)/hop+1, (w+hop-1)/hop+1
-	type scratch struct {
-		a        []complex64
-		col      []complex64
-		blk      [2][n]float32
-		sm       [2][n]float32
-		mag, tmp [n]float32
-	}
-	newScratch := func() *scratch {
-		return &scratch{a: make([]complex64, n), col: make([]complex64, bs)}
-	}
-	// load transforms blocks c and c+1 of the row of blocks from by (none
-	// past the last), their means out, windowed, and leaves in s.sm their
-	// smoothed magnitudes: the two spectra, each twice its size, are X[f] =
-	// Z[f] + conj(Z[-f]) and Y[f] = -i (Z[f] - conj(Z[-f])).
-	load := func(s *scratch, by, c int) {
-		for p := range 2 {
-			if c+p == cols {
-				clear(s.blk[p][:])
-				continue
-			}
-			bx := (c+p)*hop - hop
-			var mean float64
-			for j := range bs {
-				src := y[mirror(by+j, h)*w:][:w]
-				for i := range bs {
-					v := src[mirror(bx+i, w)]
-					s.blk[p][j*bs+i] = float32(v)
-					mean += v
-				}
-			}
-			mean = float64(mean / n)
-			for j := range bs {
-				for i := range bs {
-					v := float64(s.blk[p][j*bs+i]) - mean
-					s.blk[p][j*bs+i] = float32(float64(float64(v*win[j]) * win[i]))
-				}
-			}
-		}
-		for i := range s.a {
-			s.a[i] = complex(s.blk[0][i], s.blk[1][i])
-		}
-		fft32(s.a, s.col, plan, false)
-		for p := range 2 {
-			for f := range s.a {
-				g := (bs-f/bs)%bs*bs + (bs-f%bs)%bs
-				zr, zi, gr, gi := real(s.a[f]), imag(s.a[f]), real(s.a[g]), imag(s.a[g])
-				re, im := zr+gr, zi-gi
-				if p == 1 {
-					re, im = zi+gi, gr-zr
-				}
-				s.mag[f] = float32(math.Sqrt(float64(float32(re*re) + float32(im*im))))
-			}
-			box3Wrap(&s.sm[p], &s.mag, &s.tmp)
-		}
+	f := &blocks{y: y, w: w, h: h, cols: cols, plan: planOf(localBlock)}
+	for i := range f.win {
+		f.win[i] = math.Sin(float64(math.Pi*(float64(i)+0.5)) / localBlock)
 	}
 	// The mean of the smoothed magnitudes, over the even rows of blocks
 	// (Welch's method), summed row by row and then in order.
-	var base [n]float32
+	var base block
 	if floor > 0 {
 		half := (rows + 1) / 2
 		sums := make([][n]float64, half)
 		counts := make([]int, half)
 		d.parallel(half, func(k int) {
-			s := newScratch()
+			s := newWhitener()
 			for c := 0; c < cols; c += 2 {
-				load(s, 2*k*hop-hop, c)
+				s.load(f, 2*k*hop-hop, c)
 				for p := range min(2, cols-c) {
 					for f, v := range s.sm[p] {
 						sums[k][f] += float64(v)
@@ -672,45 +629,14 @@ func (d *detector) localWhitenInto(y []float64, floor float64, into []float64) [
 	for parity := range 2 {
 		d.parallel((rows-parity+1)/2, func(k int) {
 			by := (2*k+parity)*hop - hop
-			s := newScratch()
-			a := s.a
+			s := newWhitener()
 			for c := 0; c < cols; c += 2 {
-				load(s, by, c)
-				// Each divided by its own (the division keeps each one's
-				// symmetry, so they come back apart), as X + i Y.
-				for f := range a {
-					g := (bs-f/bs)%bs*bs + (bs-f%bs)%bs
-					zr, zi, gr, gi := real(a[f]), imag(a[f]), real(a[g]), imag(a[g])
-					sx, sy := s.sm[0][f]+base[f]+1e-9, s.sm[1][f]+base[f]+1e-9
-					xr, xi, yr, yi := (zr+gr)/sx, (zi-gi)/sx, (zi+gi)/sy, (gr-zr)/sy
-					s.blk[0][f], s.blk[1][f] = xr-yi, xi+yr
-				}
-				for f := range a {
-					a[f] = complex(s.blk[0][f], s.blk[1][f])
-				}
-				a[0] = 0
-				fft32(a, s.col, plan, true)
-				for p := range 2 {
-					if c+p == cols {
-						continue
-					}
-					bx := (c+p)*hop - hop
-					for j := range bs {
-						yy := by + j
-						if yy < 0 || yy >= h {
-							continue
-						}
-						row := out[yy*w:][:w]
-						for i := range bs {
-							if xx := bx + i; xx >= 0 && xx < w {
-								v := real(a[j*bs+i])
-								if p == 1 {
-									v = imag(a[j*bs+i])
-								}
-								row[xx] += float64(float64(float64(v)*win[j]) * win[i])
-							}
-						}
-					}
+				s.load(f, by, c)
+				s.even(&base)
+				s.a[0] = 0
+				fft32(s.a, s.col, f.plan, true)
+				for p := range min(2, cols-c) {
+					s.lay(f, out, by, (c+p)*hop-hop, p)
 				}
 			}
 		})
@@ -718,13 +644,154 @@ func (d *detector) localWhitenInto(y []float64, floor float64, into []float64) [
 	return out
 }
 
+// block is a localBlock x localBlock array.
+type block [localBlock * localBlock]float32
+
+// blocks is what localWhiten takes its blocks from: y, h rows of w, in cols
+// blocks across, and the window.
+type blocks struct {
+	y          []float64
+	w, h, cols int
+	win        [localBlock]float64
+	plan       *fftPlan
+}
+
+// whitener is a goroutine's storage for localWhiten.
+type whitener struct {
+	a, b, col []complex64
+	blk, sm   [2]block
+	mag       [2]block
+	tmp       block
+}
+
+func newWhitener() *whitener {
+	const n = localBlock * localBlock
+	all := make([]complex64, 2*n+fftCols*localBlock)
+	return &whitener{a: all[:n:n], b: all[n : 2*n : 2*n], col: all[2*n:]}
+}
+
+// load transforms blocks c and c+1 of the row of blocks from by (none
+// past the last), their means out, windowed, and leaves in s.sm their
+// smoothed magnitudes: the two spectra, each twice its size, are X[f] =
+// Z[f] + conj(Z[-f]) and Y[f] = -i (Z[f] - conj(Z[-f])).
+func (s *whitener) load(f *blocks, by, c int) {
+	const bs, hop, n = localBlock, localBlock / 2, localBlock * localBlock
+	var mean [2]float64
+	if x := c*hop - hop; useSIMD && c+1 < f.cols && x >= 0 && x+hop+bs <= f.w && by >= 0 && by+bs <= f.h {
+		takeSIMD(&s.blk, &f.y[by*f.w+x], 8*f.w, &mean)
+	} else {
+		for p := range 2 {
+			if c+p == f.cols {
+				clear(s.blk[p][:])
+				continue
+			}
+			bx := (c+p)*hop - hop
+			for j := range bs {
+				src := f.y[mirror(by+j, f.h)*f.w:][:f.w]
+				for i := range bs {
+					v := src[mirror(bx+i, f.w)]
+					s.blk[p][j*bs+i] = float32(v)
+					mean[p] += v
+				}
+			}
+		}
+	}
+	mean[0], mean[1] = float64(mean[0]/n), float64(mean[1]/n)
+	if useSIMD {
+		shapeSIMD(&s.a[0], &s.blk, &mean, &f.win)
+	} else {
+		for j := range bs {
+			for i := range bs {
+				k := j*bs + i
+				u, v := float64(s.blk[0][k])-mean[0], float64(s.blk[1][k])-mean[1]
+				s.a[k] = complex(float32(float64(float64(u*f.win[j])*f.win[i])), float32(float64(float64(v*f.win[j])*f.win[i])))
+			}
+		}
+	}
+	fft32(s.a, s.col, f.plan, false)
+	if useSIMD {
+		sizesSIMD(&s.mag, &s.a[0])
+	} else {
+		for f, z := range s.a {
+			g := (bs-f/bs)%bs*bs + (bs-f%bs)%bs
+			zr, zi, gr, gi := real(z), imag(z), real(s.a[g]), imag(s.a[g])
+			re, im := zr+gr, zi-gi
+			s.mag[0][f] = float32(math.Sqrt(float64(float32(re*re) + float32(im*im))))
+			re, im = zi+gi, gr-zr
+			s.mag[1][f] = float32(math.Sqrt(float64(float32(re*re) + float32(im*im))))
+		}
+	}
+	for p := range 2 {
+		box3Wrap(&s.sm[p], &s.mag[p], &s.tmp)
+	}
+}
+
+// even divides each block's spectrum by its own magnitudes, smoothed, plus
+// base (the division keeps each one's symmetry, so they come back apart),
+// as X + i Y.
+func (s *whitener) even(base *block) {
+	const bs = localBlock
+	if useSIMD {
+		evenSIMD(&s.b[0], &s.a[0], &s.sm, base)
+	} else {
+		for f, z := range s.a {
+			g := (bs-f/bs)%bs*bs + (bs-f%bs)%bs
+			zr, zi, gr, gi := real(z), imag(z), real(s.a[g]), imag(s.a[g])
+			sx, sy := s.sm[0][f]+base[f]+1e-9, s.sm[1][f]+base[f]+1e-9
+			xr, xi, yr, yi := (zr+gr)/sx, (zi-gi)/sx, (zi+gi)/sy, (gr-zr)/sy
+			s.b[f] = complex(xr-yi, xi+yr)
+		}
+	}
+	s.a, s.b = s.b, s.a
+}
+
+// lay adds block p of the two, windowed again, to out at row by and column
+// bx, what there is of it.
+func (s *whitener) lay(f *blocks, out []float64, by, bx, p int) {
+	const bs = localBlock
+	w, h, a := f.w, f.h, s.a
+	if useSIMD && bx >= 0 && bx+bs <= w && by >= 0 && by+bs <= h {
+		if o := &out[by*w+bx]; p == 0 {
+			layRealSIMD(o, 8*w, &a[0], &f.win)
+		} else {
+			layImagSIMD(o, 8*w, &a[0], &f.win)
+		}
+		return
+	}
+	for j := range bs {
+		yy := by + j
+		if yy < 0 || yy >= h {
+			continue
+		}
+		row := out[yy*w:][:w]
+		for i := max(0, -bx); i < min(bs, w-bx); i++ {
+			v := real(a[j*bs+i])
+			if p == 1 {
+				v = imag(a[j*bs+i])
+			}
+			row[bx+i] += float64(float64(float64(v)*f.win[j]) * f.win[i])
+		}
+	}
+}
+
 // fft32 is the 2-D DFT of a localBlock x localBlock array, in place, by
-// plan (of localBlock), the columns through col; inverse without the 1/n.
+// plan (of localBlock), by way of col (fftCols * localBlock); inverse
+// without the 1/n.
 func fft32(a, col []complex64, plan *fftPlan, inverse bool) {
 	const bs = localBlock
+	if useSIMD {
+		for i := 0; i < bs; i += fftCols {
+			plan.rowsAt(a, col, i, bs, inverse)
+		}
+		for i := 0; i < bs; i += fftCols {
+			plan.colsAt(a, col, i, bs, bs, inverse)
+		}
+		return
+	}
 	for y := range bs {
 		plan.transform(a[y*bs:], inverse)
 	}
+	col = col[:bs]
 	for x := range bs {
 		for y := range bs {
 			col[y] = a[y*bs+x]
@@ -738,8 +805,12 @@ func fft32(a, col []complex64, plan *fftPlan, inverse bool) {
 
 // box3Wrap is the mean of v over 3 x 3 around each place of a localBlock x
 // localBlock array, wrapping round, by way of tmp.
-func box3Wrap(dst, v, tmp *[localBlock * localBlock]float32) {
+func box3Wrap(dst, v, tmp *block) {
 	const bs = localBlock
+	if useSIMD {
+		box3SIMD(dst, v, tmp, 9)
+		return
+	}
 	for y := range bs {
 		r := v[y*bs:][:bs]
 		t := tmp[y*bs:][:bs]
@@ -773,7 +844,7 @@ func mirror(i, n int) int {
 
 // spectrum returns the magnitude of y's spectrum (hp x wp, y windowed and
 // padded to powers of two) over its mean around each frequency, 15 x 15
-// (whitened), in the first half of the transform's memory, and the other
+// (whitened), as a half map, in the first half of the transform's memory, and the other
 // half, as many float32s, for the caller (rather than garbage for the
 // collector to catch up with). y is d.h rows of d.w values, stride apart.
 func (d *detector) spectrum(y []float64, stride int) (mag, rest []float32) {
@@ -788,22 +859,21 @@ func (d *detector) spectrum(y []float64, stride int) (mag, rest []float32) {
 	mean /= float64(w * h)
 	ty, tx := tukey(h), tukey(w)
 	// A window's own memory when it is given one (see perspective).
+	n := d.hp * halfRow(d.wp)
 	a := d.specBuf
-	if cap(a) >= d.hp*d.wp {
-		a = a[:d.hp*d.wp]
+	if cap(a) >= n {
+		a = a[:n]
 		clear(a)
 	} else {
-		a = make([]complex64, d.hp*d.wp)
+		a = make([]complex64, n)
 	}
-	for j := range h {
-		for i := range w {
-			a[j*d.wp+i] = complex(float32(float64((y[j*stride+i]-mean)*ty[j])*tx[i]), 0)
+	fftHalf(a, h, d.hp, d.wp, func(dst []complex64, j int) {
+		for i, v := range y[j*stride:][:w] {
+			dst[i] = complex(float32(float64((v-mean)*ty[j])*tx[i]), 0)
 		}
-	}
-	fft2Par(a, d.hp, d.wp, false, d.par)
+	}, d.par)
 	// The magnitudes over the transform, as float32s: the one at i goes
 	// where a[i/2] was, which has been read by then.
-	n := len(a)
 	f := unsafe.Slice((*float32)(unsafe.Pointer(unsafe.SliceData(a))), 2*n)
 	white, rest := f[:n:n], f[n:]
 	for i := range n {
@@ -811,7 +881,7 @@ func (d *detector) spectrum(y []float64, stride int) (mag, rest []float32) {
 		re, im := real(v), imag(v)
 		white[i] = float32(math.Sqrt(float64(float32(re*re) + float32(im*im))))
 	}
-	sm := boxWrapRows(rest, white, d.wp, d.hp, whitenRadius)
+	sm := boxHalf(rest, white, d.wp, d.hp, whitenRadius)
 	for i := range white {
 		white[i] /= sm[i] + 1e-9
 	}
@@ -882,18 +952,24 @@ func (d *detector) search() []candidate {
 	}
 	const na = 450
 	var out []candidate
+	ref := d.newRefs()
 	// Every score is written for each way round: one table for both.
 	sc := make([]float64, len(periods)*na)
 	for _, flip := range [2]float64{1, -1} {
 		for ai := range na {
 			s, c := math.Sincos(float64(ai) * math.Pi / na)
+			for i, f := range d.p.ref {
+				ky, kx := flip*float64(f[0]), float64(f[1])
+				ref.ky[i] = float64(c*ky) + float64(s*kx)
+				ref.kx[i] = float64(c*kx) - float64(s*ky)
+			}
 			for pi, p := range periods {
+				for i, k := range ref.ky {
+					ref.fy[i], ref.fx[i] = k/p, ref.kx[i]/p
+				}
 				var v float64
-				for _, f := range d.p.ref {
-					ky, kx := flip*float64(f[0]), float64(f[1])
-					fy := (float64(c*ky) + float64(s*kx)) / p
-					fx := (float64(c*kx) - float64(s*ky)) / p
-					v += min(sample(d.magMax, d.wp, d.hp, fy, fx), searchClip)
+				for _, u := range ref.sample(d.magMax, d.wp, d.hp) {
+					v += min(u, searchClip)
 				}
 				sc[pi*na+ai] = v
 			}
@@ -946,11 +1022,39 @@ func (B mat2) apply(ky, kx float64) (float64, float64) {
 	return float64(B[0][0]*ky) + float64(B[0][1]*kx), float64(B[1][0]*ky) + float64(B[1][1]*kx)
 }
 
-func (d *detector) score(m []float32, B mat2) float64 {
+// refs is storage for the reference's frequencies: turned (ky, kx), in the
+// picture (fy, fx), and the spectrum there.
+type refs struct {
+	ky, kx, fy, fx, at []float64
+}
+
+func (d *detector) newRefs() *refs {
+	n := len(d.p.ref)
+	all := make([]float64, 5*n)
+	return &refs{all[:n:n], all[n : 2*n : 2*n], all[2*n : 3*n : 3*n], all[3*n : 4*n : 4*n], all[4*n:]}
+}
+
+// sample is the h x w map m is the half map of at each fy, fx.
+func (r *refs) sample(m []float32, w, h int) []float64 {
+	i := 0
+	if n := len(r.at) &^ 3; useSIMD && n > 0 {
+		_ = m[halfRow(w)*h-1]
+		sampleSIMD(&r.at[0], &m[0], w, h, halfRow(w), &r.fy[0], &r.fx[0], n)
+		i = n
+	}
+	for ; i < len(r.at); i++ {
+		r.at[i] = sample(m, w, h, r.fy[i], r.fx[i])
+	}
+	return r.at
+}
+
+func (d *detector) score(m []float32, B mat2, r *refs) float64 {
+	for i, f := range d.p.ref {
+		r.fy[i], r.fx[i] = B.apply(float64(f[0]), float64(f[1]))
+	}
 	var v float64
-	for _, f := range d.p.ref {
-		fy, fx := B.apply(float64(f[0]), float64(f[1]))
-		v += sample(m, d.wp, d.hp, fy, fx)
+	for _, u := range r.sample(m, d.wp, d.hp) {
+		v += u
 	}
 	return v
 }
@@ -960,7 +1064,8 @@ func (d *detector) score(m []float32, B mat2) float64 {
 func (d *detector) polish(c candidate) mat2 {
 	s, co := math.Sincos(c.angle)
 	B := mat2{{co * c.flip / c.period, s / c.period}, {-s * c.flip / c.period, co / c.period}}
-	cur := d.score(d.magBox, B)
+	r := d.newRefs()
+	cur := d.score(d.magBox, B, r)
 	scale := max(math.Abs(B[0][0]), math.Abs(B[0][1]), math.Abs(B[1][0]), math.Abs(B[1][1]))
 	for _, step := range [...]float64{0.004, 0.0015, 0.0005, 0.00015} {
 		for improved := true; improved; {
@@ -970,7 +1075,7 @@ func (d *detector) polish(c candidate) mat2 {
 					for _, sgn := range [2]float64{1, -1} {
 						T := B
 						T[i][j] += float64(sgn * step * scale)
-						if v := d.score(d.magBox, T); v > cur {
+						if v := d.score(d.magBox, T, r); v > cur {
 							B, cur, improved = T, v, true
 						}
 					}
@@ -986,7 +1091,7 @@ func (d *detector) polish(c candidate) mat2 {
 // twice the background are left out.
 func (d *detector) lsq(B mat2) (mat2, bool) {
 	hp, wp := d.hp, d.wp
-	at := func(y, x int) float64 { return float64(d.mag[mod(y, hp)*wp+mod(x, wp)]) }
+	at := func(y, x int) float64 { return float64(halfAt(d.mag, wp, hp, y, x)) }
 	for range 3 {
 		var kk [2][2]float64 // sum w k k^T
 		var kf [2][2]float64 // sum w k f^T
@@ -1048,31 +1153,27 @@ func parabola(c, l, r float64) float64 {
 	return 0.5 * (l - r) / den
 }
 
-// sample is m (rows of w) at a frequency, bilinear, wrapping.
+// sample is the map m is the half map of (h x w, powers of two) at a
+// frequency, bilinear, wrapping.
 func sample(m []float32, w, h int, fy, fx float64) float64 {
 	y, x := float64(fy*float64(h)), float64(fx*float64(w))
 	y0, x0 := math.Floor(y), math.Floor(x)
 	dy, dx := y-y0, x-x0
-	iy, ix := mod(int(y0), h), mod(int(x0), w)
-	iy1, ix1 := iy+1, ix+1
-	if iy1 == h {
-		iy1 = 0
+	iy, ix, step := int(y0)&(h-1), int(x0)&(w-1), 1
+	if ix >= w/2 {
+		// The mirror place, where the next ones are the ones before.
+		iy, ix, step = -iy&(h-1), w-ix, -1
 	}
-	if ix1 == w {
-		ix1 = 0
-	}
-	a := float64(float64(m[iy*w+ix])*(1-dx)) + float64(float64(m[iy*w+ix1])*dx)
-	b := float64(float64(m[iy1*w+ix])*(1-dx)) + float64(float64(m[iy1*w+ix1])*dx)
+	iy1, ix1, q := (iy+step)&(h-1), ix+step, halfRow(w)
+	a := float64(float64(m[iy*q+ix])*(1-dx)) + float64(float64(m[iy*q+ix1])*dx)
+	b := float64(float64(m[iy1*q+ix])*(1-dx)) + float64(float64(m[iy1*q+ix1])*dx)
 	return float64(a*(1-dy)) + float64(b*dy)
 }
 
 // median is that of up to 200000 values of v, evenly spread.
-func median[T float32 | float64](v []T) float64 {
+func median(v []float32) float64 {
 	step := max(1, len(v)/200000)
-	s := make([]T, 0, len(v)/step+1)
-	for i := 0; i < len(v); i += step {
-		s = append(s, v[i])
-	}
-	slices.Sort(s)
-	return float64(s[len(s)/2])
+	var m [1]float32
+	ranked(m[:], v, step, []int{(len(v) + step - 1) / step / 2})
+	return float64(m[0])
 }

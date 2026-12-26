@@ -161,9 +161,9 @@ type squeezer struct {
 
 	// For the cost model of a run: each length's extra bits and the cost of
 	// its symbol.
-	lenBits  [maxMatch + 1]int
-	lenBitsF [maxMatch + 1]float64
-	lenCost  [maxMatch + 1]float64
+	lenBits [maxMatch + 1]int
+	lenCost [maxMatch + 1]float64
+	tables  relaxTables
 
 	// The positions at which the runs of the block's parse take their
 	// shortcut through a long run of the same byte: they depend on the data
@@ -188,8 +188,8 @@ func (q *squeezer) bestLengths(s *blockState, data []byte, inStart, inEnd int, s
 		cm = stats.cost
 		for k := minMatch; k <= maxMatch; k++ {
 			q.lenBits[k], q.lenCost[k] = lengthExtraBits(k), stats.llSymbols[lengthSymbol(k)]
-			q.lenBitsF[k] = float64(q.lenBits[k])
 		}
+		q.tables.set(stats)
 	}
 	windowStart := 0
 	if inStart > windowSize {
@@ -272,26 +272,7 @@ func (q *squeezer) bestLengths(s *blockState, data []byte, inStart, inEnd int, s
 			continue
 		}
 		if seg != nil {
-			// The lengths as the cache keeps them: for each, the distance
-			// of the lengths up to it.
-			k := 3
-			for e := 0; e < len(seg) && k <= kEnd; e += 3 {
-				hi := min(int(seg[e])+3, kEnd)
-				d := int(seg[e+1]) | int(seg[e+2])<<8
-				dBits, dCost := float64(distExtraBits(d)), stats.dSymbols[distSymbol(d)]
-				for ; k <= hi; k++ {
-					ck := float64(math.Float32frombits(costs[j+k]))
-					if ck <= minCostJ {
-						continue
-					}
-					// As stats.cost adds them (the bits are whole numbers:
-					// their sum is the same either way), then the cost so far.
-					if c := q.lenBitsF[k] + dBits + q.lenCost[k] + dCost + costJ; c < ck {
-						costs[j+k] = math.Float32bits(float32(c))
-						lengths[j+k] = uint16(k)
-					}
-				}
-			}
+			q.tables.relax(seg, costs[j:], lengths[j:], kEnd, minCostJ, costJ)
 			continue
 		}
 		lastD, dBits, dCost := -1, 0, 0.0

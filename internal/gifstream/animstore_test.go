@@ -37,7 +37,7 @@ func TestAnimationStoredOnce(t *testing.T) {
 	} {
 		// No directory for temporary files: a second copy of the frames,
 		// which would not fit in memory beside the first, is an error.
-		env := pipeline.NewEnv(64<<20, filepath.Join(t.TempDir(), "none"))
+		env := pipeline.NewEnv(256<<20, filepath.Join(t.TempDir(), "none"))
 		k := 0
 		next := func() (pipeline.Source, int, error) {
 			if k == n {

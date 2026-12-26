@@ -559,7 +559,13 @@ func (f *filterStage) reserve(n int64, what string) error {
 func (f *filterStage) newStore(n, rowBytes int) (rowStore, error) {
 	size := int64(n) * int64(rowBytes)
 	var s rowStore
-	if f.env.Budget.TryReserve(size) {
+	mem := f.env.Budget.TryReserve(size)
+	if !mem && f.env.Helpers() > 0 {
+		// On disk the rows would be made one at a time, and take longer:
+		// not what helpers are for.
+		mem = f.env.Budget.TryReserveWork(size)
+	}
+	if mem {
 		m := &memStore{env: f.env, reserved: size, rows: make([][]uint8, n)}
 		for i := range m.rows {
 			m.rows[i] = make([]uint8, rowBytes)
@@ -970,8 +976,23 @@ func (c *conv3) nextRow() ([]uint8, error) {
 }
 
 func (c *conv3) sharpenRow(out, up, mid, down []uint8) {
+	if n := 4 * (c.w - 2); useWindowSIMD && n >= 16 {
+		run := func(o, n int) { mildSIMD(&out[o], &up[o], &mid[o], &down[o], n, c.nc == 4) }
+		run(4, n&^15)
+		if n&15 != 0 {
+			run(4+n-16, 16)
+		}
+		c.sharpenPixels(out, up, mid, down, 0, 1)
+		c.sharpenPixels(out, up, mid, down, c.w-1, c.w)
+		return
+	}
+	c.sharpenPixels(out, up, mid, down, 0, c.w)
+}
+
+// sharpenPixels is sharpenRow for pixels x0 to x1.
+func (c *conv3) sharpenPixels(out, up, mid, down []uint8, x0, x1 int) {
 	last := c.w - 1
-	for x := 0; x < c.w; x++ {
+	for x := x0; x < x1; x++ {
 		l, r := 4*max(x-1, 0), 4*min(x+1, last)
 		m := 4 * x
 		for ch := 0; ch < c.nc; ch++ {

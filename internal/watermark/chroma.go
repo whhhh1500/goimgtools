@@ -33,7 +33,8 @@ func CleanChroma(l []float64, cb, cr []float32, w, h int) bool {
 	// The strips' storage, made once: rows of a strip and its margins.
 	size := min(h, cleanRows+2*m) * w
 	buf := func() []float64 { return make([]float64, size) }
-	tmp, means, prod := buf(), buf(), buf()
+	tmp, means := buf(), buf()
+	prod := means // the high passes are done with it when the fits begin
 	load := func(o []float64, v []float32, a, b int) []float64 {
 		o = o[:(b-a)*w]
 		for i := range o {

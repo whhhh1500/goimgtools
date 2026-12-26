@@ -7,6 +7,7 @@ import (
 	"image/draw"
 	"io"
 
+	"github.com/whhhh1500/goimgtools/internal/pixels"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
@@ -172,10 +173,7 @@ func reverse(dst, src []uint8, n, bpp int) {
 			dst[i] = src[n-1-i]
 		}
 	case 4:
-		for i := 0; i < n; i++ {
-			d, s := dst[4*i:4*i+4:4*i+4], src[4*(n-1-i):4*(n-1-i)+4:4*(n-1-i)+4]
-			d[0], d[1], d[2], d[3] = s[0], s[1], s[2], s[3]
-		}
+		pixels.Reverse(dst[:4*n], src[:4*n])
 	default:
 		for i := 0; i < n; i++ {
 			copy(dst[i*bpp:(i+1)*bpp], src[(n-1-i)*bpp:(n-i)*bpp])
@@ -194,7 +192,25 @@ func transpose(dst, src []uint8, stride, sw, i0, k, n, bpp int, mirrorX, mirrorY
 	const tile = 16
 	for x0 := 0; x0 < sw; x0 += tile {
 		x1 := min(x0+tile, sw)
-		for i := i0; i < i0+k; i++ {
+		i := i0
+		if bpp == 4 && x1-x0 == tile {
+			// Eight rows at once, where the processor can.
+			const m = pixels.TransposeRows
+			for ; i+m <= i0+k; i += m {
+				s0, sstride := (i-i0)*stride+4*x0, stride
+				j, dy, dstride := i, x0, 4*n
+				if mirrorX {
+					s0, sstride, j = s0+(m-1)*stride, -stride, n-i-m
+				}
+				if mirrorY {
+					dy, dstride = sw-1-x0, -dstride
+				}
+				if pixels.Transpose(dst, src, 4*(dy*n+j), s0, dstride, sstride, tile) != tile {
+					break
+				}
+			}
+		}
+		for ; i < i0+k; i++ {
 			j := i
 			if mirrorX {
 				j = n - 1 - i

@@ -41,7 +41,18 @@ type Options struct {
 	alpha       bool
 	keepPalette bool
 	kept        *zKept
+	// Reuse, when set, is what writing one picture leaves for the next, at
+	// the same level.
+	Reuse *Reuse
 }
+
+// Reuse is what several pictures written one after the other, all at the
+// same Level (7 to 9: nothing is kept at the others), take turns with rather
+// than each make anew: compressors of megabytes, which the pictures of an
+// icon, most of them small, would leave to the garbage collector one by one.
+// The zero value is ready; it holds nothing the memory limit counts between
+// two pictures.
+type Reuse struct{ kept zKept }
 
 // Encode writes src to w as a PNG. writer.go is the standard library's
 // encoder with its row loop reading strips, so for Gray, Gray16, RGBA,
@@ -82,6 +93,10 @@ func Encode(w io.Writer, src pipeline.Source, o *Options) error {
 	e := &encoder{w: w, bounds: b, level: level, env: env}
 	if o != nil {
 		e.kept = o.kept
+		if o.Reuse != nil {
+			e.kept = &o.Reuse.kept
+			e.kept.blk, e.kept.near = zBlockBytes, true
+		}
 	}
 	var (
 		pal      color.Palette

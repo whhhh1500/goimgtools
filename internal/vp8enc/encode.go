@@ -16,9 +16,8 @@
 // first, holds the token probabilities and the size of the mode partition,
 // and those are only known once every macroblock has been coded. So what is
 // decided for each macroblock (prediction modes and quantized coefficients)
-// goes to a spool, itself arithmetic coded and therefore about the size of
-// the final file, and a second pass reads the spool back and codes it again
-// with the probabilities that fit the image. The alpha plane is spooled
+// goes to a spool, packed to not much more than the size of the final file,
+// and a second pass reads the spool back and codes it with the probabilities that fit the image. The alpha plane is spooled
 // too, run-length packed. Spools live in memory while small and move to a
 // pipeline.Spill, and with it to a temporary file when the budget says so.
 //

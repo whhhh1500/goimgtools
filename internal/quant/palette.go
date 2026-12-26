@@ -153,8 +153,13 @@ func refine(pts []bin, cent [][4]float64, par func(n int, fn func(i int)), worke
 				ic[i][c] = int32(cent[i][c] + 0.5)
 			}
 		}
+		var short [][4]int16
+		if useSIMD {
+			short = shortPalette(ic)
+		}
 		run := func(r int) {
 			w, sum := w[r], sum[r]
+			var d [256]int32
 			clear(w)
 			clear(sum)
 			last := 0
@@ -164,7 +169,12 @@ func refine(pts []bin, cent [][4]float64, par func(n int, fn func(i int)), worke
 				q := &ic[last]
 				best := sq(v0-q[0]) + sq(v1-q[1]) + sq(v2-q[2]) + sq(v3-q[3])
 				bi := last
-				for j := range ic {
+				all := ic
+				if short != nil {
+					bi = nearestSIMD(&short[0], &[4]int16{int16(v0), int16(v1), int16(v2), int16(v3)}, len(short), &d)
+					all = nil
+				}
+				for j := range all {
 					q := &ic[j]
 					d := sq(v0-q[0]) + sq(v1-q[1])
 					if d > best {

@@ -11,9 +11,9 @@ import (
 // memMax the data moves to a temporary file (a pipeline.Spill sent to disk
 // at once).
 //
-// A Spill left to itself would keep the data in memory while less than an
-// eighth of the budget is in use (pipeline.StagingShare), megabytes of it
-// for a large image. Everything the encoder stores is written once and
+// A Spill left to itself would keep the data in memory while less than its
+// share of the budget is in use (pipeline.StagingShare), megabytes of it for
+// a large image. Everything the encoder stores is written once and
 // read back in order, which costs nothing measurable on disk, while what is
 // in memory when the garbage collector runs lets the heap grow to twice as
 // much before it runs again: the alpha plane was in memory just when the
@@ -64,7 +64,9 @@ func (s *store) grow(n int) bool {
 		return true
 	}
 	c := min(max(4<<10, 2*cap(s.mem), n), s.memMax)
-	if !s.env.Budget.TryReserve(int64(c) - s.reserved) {
+	// These slices may go beyond pipeline.StagingShare, to an eighth of the
+	// limit: they are smaller than the buffers a file of their own takes.
+	if !s.env.Budget.TryReserveWork(int64(c) - s.reserved) {
 		return false
 	}
 	s.reserved = int64(c)

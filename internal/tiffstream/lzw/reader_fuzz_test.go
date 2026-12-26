@@ -29,7 +29,7 @@ func FuzzSameAsXImage(f *testing.F) {
 				}
 			}
 		}
-		got, gerr := read(NewReader(bytes.NewReader(data), MSB, 8))
+		got, gerr := read(NewReader(bytes.NewReader(data)))
 		want, werr := read(xlzw.NewReader(bytes.NewReader(data), xlzw.MSB, 8))
 		if !bytes.Equal(got, want) || (gerr == nil) != (werr == nil) || (gerr != nil && gerr.Error() != werr.Error()) {
 			t.Fatalf("%d bytes (%v), x/image %d bytes (%v)", len(got), gerr, len(want), werr)

@@ -21,7 +21,7 @@ const lfLevels = 64
 
 // mbFilterBytes is the memory of measuring macroblocks, per row coded at
 // once.
-const mbFilterBytes = 3*384 + 3*200*4 + 3*100*4 + 256*4 + 384 + 4*lfLevels*8
+const mbFilterBytes = 3*384 + 3*200*4 + 3*100*4 + 256*4 + 100*8 + 384 + 4*lfLevels*8
 
 // filterStats are SSIM totals per segment and loop filter level.
 type filterStats [numSegments][lfLevels]float64
@@ -61,6 +61,7 @@ type mbFilter struct {
 	xy, yy   [100]uint32
 	y        [100]uint32
 	prod     [256]uint32
+	ratio    [100]float64
 	// For the AVX2 sums of a chroma plane: it and its source, set in a
 	// 16x16 frame of zeros at row and column 3, and the sums of that.
 	padA, padB   [256]uint8
@@ -91,7 +92,8 @@ func (m *mbFilter) sums(p int, a, b []uint8, y, yy, xy *[100]uint32) {
 // plane.
 type planeSums struct {
 	x, xx [100]uint32
-	// Of each window: the square of x, and n*xx less it.
+	// Of each window: the square of x, and n*xx less it. (ssimRatiosSIMD goes
+	// by where these are.)
 	sq  [100]uint32
 	dev [100]int64
 }
@@ -203,6 +205,13 @@ func (m *mbFilter) ssim(src, rec *[384]uint8) float64 {
 		}
 		k := (pl.hi - pl.lo) * (pl.hi - pl.lo)
 		w := &windowWeights[p]
+		if useRatioSIMD {
+			ssimRatiosSIMD(&m.ratio, k, s, &m.y, &m.yy, &m.xy, w)
+			for _, v := range m.ratio[:k] {
+				total += v
+			}
+			continue
+		}
 		for i := 0; i < k; i++ {
 			// libwebp's SSIMCalculation, what depends on the source alone
 			// worked out before; the products stay below 2^63.

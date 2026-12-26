@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"runtime/debug"
+	"sync/atomic"
 )
 
 // asyncBuffers is how many strips an Async stage holds: one being read by
@@ -37,6 +38,10 @@ type async struct {
 	cur      *asyncBuf
 	err      error
 	reserved int64 // owned by the goroutine while it runs
+	// With shared helpers (Env.ShareHelpers):
+	helpers *helperSet
+	hungry  atomic.Bool // the consumer waits for a strip
+	halted  atomic.Bool // closed
 }
 
 // Async runs src in its own goroutine, so the stages before it and the
@@ -55,6 +60,9 @@ func Async(src Source) Source {
 		free:   make(chan *asyncBuf, asyncBuffers),
 		stop:   make(chan struct{}),
 		exited: make(chan struct{}),
+	}
+	if h := a.env.helpers; h != nil && h.shared {
+		a.helpers = h
 	}
 	for i := 0; i < asyncBuffers; i++ {
 		a.free <- &asyncBuf{}
@@ -90,17 +98,48 @@ func (a *async) run() {
 			a.send(asyncItem{err: p})
 		}
 	}()
+	// With shared helpers (Env.ShareHelpers) the goroutine works on one of
+	// them from work to done, or on the core of the consumer waiting for it.
+	own := false
+	work := func() (ok bool) {
+		if a.helpers == nil || own {
+			return true
+		}
+		own, ok = a.helpers.acquire(&a.hungry, &a.halted)
+		return ok
+	}
+	done := func() {
+		if own {
+			own = false
+			a.helpers.give()
+		}
+	}
+	defer done()
 	for {
+		if !work() {
+			return
+		}
 		m, err := a.src.Next()
 		if err != nil {
+			done()
 			a.send(asyncItem{err: err})
 			return
 		}
 		var buf *asyncBuf
 		select {
 		case buf = <-a.free:
-		case <-a.stop:
-			return
+		default:
+			done() // it may be long until there is one
+		}
+		if buf == nil {
+			select {
+			case buf = <-a.free:
+			case <-a.stop:
+				return
+			}
+			if !work() {
+				return
+			}
 		}
 		r := m.Bounds()
 		typ := fmt.Sprintf("%T", m)
@@ -120,6 +159,8 @@ func (a *async) run() {
 		}
 		view := Relabel(buf.band, r)
 		CopyRows(view, m, r.Min.Y, r.Max.Y)
+		done()
+		a.hungry.Store(false)
 		if !a.send(asyncItem{buf: buf, view: view}) {
 			return
 		}
@@ -138,7 +179,17 @@ func (a *async) Next() (image.Image, error) {
 		a.free <- a.cur // never blocks: there are asyncBuffers slots
 		a.cur = nil
 	}
-	it := <-a.out
+	var it asyncItem
+	select {
+	case it = <-a.out:
+	default:
+		if a.helpers != nil {
+			a.hungry.Store(true)
+			a.helpers.signal()
+		}
+		it = <-a.out
+		a.hungry.Store(false)
+	}
 	if it.err != nil {
 		a.err = it.err
 		return nil, it.err
@@ -150,6 +201,10 @@ func (a *async) Next() (image.Image, error) {
 func (a *async) Close() error {
 	if !a.closed {
 		a.closed = true
+		a.halted.Store(true)
+		if a.helpers != nil {
+			a.helpers.signal()
+		}
 		close(a.stop)
 		if a.started {
 			<-a.exited

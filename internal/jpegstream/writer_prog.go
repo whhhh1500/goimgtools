@@ -197,28 +197,8 @@ func (s *progScan) dcRefine(w []byte) {
 // search codes every candidate scan of every block this way, and most
 // coefficients of a band are zero.
 func (s *progScan) acFirst(t int, w []byte, last int) {
-	if s.gather {
-		s.countFirst(t, w, last)
-	} else {
-		s.writeFirst(t, w, last)
-	}
-}
-
-func (s *progScan) writeFirst(t int, w []byte, last int) {
-	end := min(s.se, last)
 	al := uint(s.al)
-	var m uint64
-	if acMaskSIMD {
-		if end >= s.ss {
-			m = acMaskAsm(&w[0], al) & (^uint64(0) >> uint(63-end)) &^ (1<<uint(s.ss) - 1)
-		}
-	} else {
-		for k := s.ss; k <= end; k++ {
-			v := coefAt(w, k)
-			a := uint32((v^v>>31)-v>>31) >> al
-			m |= uint64((a|-a)>>31) << uint(k)
-		}
-	}
+	m := acMarks(w, s.ss, min(s.se, last), al)
 	k := s.ss // the position after the last coefficient coded
 	for m != 0 {
 		j := mbits.TrailingZeros64(m)
@@ -572,24 +552,6 @@ func (e *encoder) writeProgressive(src pipeline.Source, first image.Image, size 
 	return e.err
 }
 
-// marks marks the coefficients of w that are not zero without their low al
-// bits, from ss to end.
-func (s *progScan) marks(w []byte, end int, al uint) uint64 {
-	if end < s.ss {
-		return 0
-	}
-	if acMaskSIMD {
-		return acMaskAsm(&w[0], al) & (^uint64(0) >> uint(63-end)) &^ (1<<uint(s.ss) - 1)
-	}
-	var m uint64
-	for k := s.ss; k <= end; k++ {
-		v := coefAt(w, k)
-		a := uint32((v^v>>31)-v>>31) >> al
-		m |= uint64((a|-a)>>31) << uint(k)
-	}
-	return m
-}
-
 // countEOB counts what emitEOBRun would write.
 func (s *progScan) countEOB(f *[257]int64) {
 	if s.eobRun != 0 {
@@ -600,43 +562,11 @@ func (s *progScan) countEOB(f *[257]int64) {
 	}
 }
 
-// countFirst counts the symbols and bits writeFirst would write: a file's
-// scans are counted some twenty times over for each time they are written.
-func (s *progScan) countFirst(t int, w []byte, last int) {
-	al := uint(s.al)
-	m := s.marks(w, min(s.se, last), al)
-	k := s.ss
-	if m != 0 {
-		f := &s.freq[t]
-		s.countEOB(f)
-		var extra int
-		for ; m != 0; m &= m - 1 {
-			j := mbits.TrailingZeros64(m)
-			v := coefAt(w, j)
-			n := mbits.Len32(uint32((v^v>>31)-v>>31) >> (al & 31))
-			r := j - k
-			if r > 15 {
-				f[0xf0] += int64(r >> 4)
-				r &= 15
-			}
-			f[uint8(r<<4|n)]++
-			extra += n
-			k = j + 1
-		}
-		s.extra += int64(extra)
-	}
-	if k <= s.se {
-		if s.eobRun++; s.eobRun == 0x7fff {
-			s.countEOB(&s.freq[t])
-		}
-	}
-}
-
 // countRefine counts the symbols and bits acRefine would write.
 func (s *progScan) countRefine(t int, w []byte, last int) {
 	al, end := uint(s.al), min(s.se, last)
-	nz := s.marks(w, end, al)
-	one := nz &^ s.marks(w, end, al+1)
+	nz := acMarks(w, s.ss, end, al)
+	one := nz &^ acMarks(w, s.ss, end, al+1)
 	f := &s.freq[t]
 	// The correction bits not written yet are nbr; the pending EOB run has
 	// s.be of its own.

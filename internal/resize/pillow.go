@@ -444,6 +444,10 @@ func (p *pillowResize) across(j int) error {
 			continue
 		}
 		hz := &p.hz
+		if useRowSIMD {
+			pillowAcrossSIMD(&dst[0], &src[0], &hz.first[0], &hz.count[0], &hz.k[0], hz.ksize, p.w)
+			continue
+		}
 		for x := range p.w {
 			x0, n := int(hz.first[x]), int(hz.count[x])
 			k := hz.k[x*hz.ksize : x*hz.ksize+n]
@@ -473,6 +477,9 @@ func (p *pillowResize) Next() (image.Image, error) {
 	y0, y1 := p.y, min(p.y+p.n, p.h)
 	n := y1 - y0
 	parts := max(1, min(p.env.Helpers()+1, n))
+	if p.gray && !p.f.Nearest {
+		parts = min(parts, len(p.orow)) // (each has a row to work in)
+	}
 	if p.f.Nearest {
 		if err := p.nearestRows(y0, y1); err != nil {
 			p.err = err
@@ -568,7 +575,17 @@ func (p *pillowResize) downRow(y, y0 int, d []uint8) {
 	vt := &p.vt
 	r0, cnt := int(vt.first[y])-p.yFirst, int(vt.count[y])
 	k := vt.k[y*vt.ksize : y*vt.ksize+cnt]
-	for x := 0; x < 4*p.w; x += 4 {
+	from := 0
+	if useRowSIMD && cnt > 0 && p.w >= 4 {
+		var few [64]*uint8
+		rows := few[:0]
+		for i := range cnt {
+			rows = append(rows, &p.rows[(r0+i)%len(p.rows)][0])
+		}
+		from = 4 * p.w &^ 15
+		pillowDownSIMD(&d[0], &rows[0], &k[0], cnt, from)
+	}
+	for x := from; x < 4*p.w; x += 4 {
 		s0, s1, s2, s3 := int32(1<<(pillowBits-1)), int32(1<<(pillowBits-1)), int32(1<<(pillowBits-1)), int32(1<<(pillowBits-1))
 		for i, w := range k {
 			c := p.rows[(r0+i)%len(p.rows)][x : x+4 : x+4]

@@ -2,6 +2,10 @@ package pipeline
 
 import (
 	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -55,8 +59,8 @@ func TestParallel(t *testing.T) {
 		if w := int(worst.Load()); w > callers+helpers {
 			t.Errorf("helpers %d: %d calls ran at once, at most %d may", helpers, w, callers+helpers)
 		}
-		if len(env.helpers) != helpers {
-			t.Errorf("helpers %d: %d given back", helpers, len(env.helpers))
+		if int(env.helpers.free.Load()) != helpers {
+			t.Errorf("helpers %d: %d given back", helpers, int(env.helpers.free.Load()))
 		}
 	}
 
@@ -80,8 +84,8 @@ func TestParallel(t *testing.T) {
 			})
 			t.Errorf("panic at %d not raised again", at)
 		}()
-		if len(env.helpers) != 3 {
-			t.Errorf("after the panic at %d: %d of 3 helpers given back", at, len(env.helpers))
+		if int(env.helpers.free.Load()) != 3 {
+			t.Errorf("after the panic at %d: %d of 3 helpers given back", at, int(env.helpers.free.Load()))
 		}
 	}
 
@@ -132,8 +136,8 @@ func TestGo(t *testing.T) {
 	if w := worst.Load(); w > 3 {
 		t.Errorf("%d at once, at most 3 may", w)
 	}
-	if len(env.helpers) != 2 {
-		t.Errorf("%d of 2 helpers given back", len(env.helpers))
+	if int(env.helpers.free.Load()) != 2 {
+		t.Errorf("%d of 2 helpers given back", int(env.helpers.free.Load()))
 	}
 	// A panic on a helper (both are free again) comes back from the wait.
 	wait := env.Go(func() { time.Sleep(time.Millisecond); panic("boom") })
@@ -148,8 +152,8 @@ func TestGo(t *testing.T) {
 		wait()
 		t.Error("panic not raised by wait")
 	}()
-	if len(env.helpers) != 2 {
-		t.Errorf("after the panic: %d of 2 helpers given back", len(env.helpers))
+	if int(env.helpers.free.Load()) != 2 {
+		t.Errorf("after the panic: %d of 2 helpers given back", int(env.helpers.free.Load()))
 	}
 }
 
@@ -172,8 +176,8 @@ func TestTryGo(t *testing.T) {
 	}
 	close(hold)
 	wait()
-	if len(env.helpers) != 1 {
-		t.Errorf("%d of 1 helper given back", len(env.helpers))
+	if int(env.helpers.free.Load()) != 1 {
+		t.Errorf("%d of 1 helper given back", int(env.helpers.free.Load()))
 	}
 	wait, ok = env.TryGo(func() { panic("boom") })
 	if !ok {
@@ -190,8 +194,8 @@ func TestTryGo(t *testing.T) {
 		wait()
 		t.Error("panic not raised by wait")
 	}()
-	if len(env.helpers) != 1 {
-		t.Errorf("after the panic: %d of 1 helper given back", len(env.helpers))
+	if int(env.helpers.free.Load()) != 1 {
+		t.Errorf("after the panic: %d of 1 helper given back", int(env.helpers.free.Load()))
 	}
 }
 
@@ -220,7 +224,189 @@ func TestParallelTakesFreedHelpers(t *testing.T) {
 	if w := worst.Load(); w < 2 || w > 3 {
 		t.Errorf("%d calls at once, want 2 or 3", w)
 	}
-	if len(env.helpers) != 2 {
-		t.Errorf("%d of 2 helpers given back", len(env.helpers))
+	if int(env.helpers.free.Load()) != 2 {
+		t.Errorf("%d of 2 helpers given back", int(env.helpers.free.Load()))
+	}
+}
+
+// TestAddHelpers: helpers added while others are at work are shared like
+// them, and all are given back.
+func TestAddHelpers(t *testing.T) {
+	env := NewEnv(0, "")
+	env.AddHelpers(0)
+	if env.Helpers() != 0 {
+		t.Fatalf("%d helpers", env.Helpers())
+	}
+	env.AddHelpers(1)
+	hold := make(chan struct{})
+	wait, ok := env.TryGo(func() { <-hold })
+	if !ok || env.Helpers() != 1 {
+		t.Fatalf("ok %v, %d helpers", ok, env.Helpers())
+	}
+	if _, ok := env.TryGo(func() {}); ok {
+		t.Fatal("ran on a helper that was busy")
+	}
+	env.AddHelpers(2)
+	// The caller and the two added: all three calls at the same time.
+	var met sync.WaitGroup
+	met.Add(3)
+	env.Parallel(3, func(int) { met.Done(); met.Wait() })
+	close(hold)
+	wait()
+	if all, free := env.Helpers(), env.helpers.free.Load(); all != 3 || free != 3 {
+		t.Errorf("%d helpers, %d of them free; want 3", all, free)
+	}
+	if none := new(Env); none.Helpers() != 0 {
+		t.Error("an Env of nothing has helpers")
+	} else if none.AddHelpers(2); none.Helpers() != 2 {
+		t.Errorf("%d helpers, want 2", none.Helpers())
+	}
+}
+
+// rowsOf makes h strips of one row, each filled with its number; at row
+// fails it gives err, or panics without one.
+type rowsOf struct {
+	env      *Env
+	h, y     int
+	fails    int
+	err      error
+	parallel bool
+}
+
+func (s *rowsOf) Bounds() image.Rectangle { return image.Rect(0, 0, 8, s.h) }
+func (s *rowsOf) ColorModel() color.Model { return color.GrayModel }
+func (s *rowsOf) Env() *Env               { return s.env }
+func (s *rowsOf) Close() error            { return nil }
+
+func (s *rowsOf) Next() (image.Image, error) {
+	if s.y == s.h {
+		return nil, io.EOF
+	}
+	if s.fails > 0 && s.y == s.fails {
+		if s.err != nil {
+			return nil, s.err
+		}
+		panic("rowsOf")
+	}
+	g := image.NewGray(image.Rect(0, s.y, 8, s.y+1))
+	fill := func(i int) { g.Pix[i] = uint8(s.y) }
+	if s.parallel {
+		s.env.Parallel(8, fill)
+	} else {
+		for i := range 8 {
+			fill(i)
+		}
+	}
+	s.y++
+	return g, nil
+}
+
+// inTime fails the test when fn does not return: a deadlock.
+func inTime(t *testing.T, what string, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { defer close(done); fn() }()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("%s: stuck", what)
+	}
+}
+
+// TestShareHelpers: Async stages, one after the other, that work on the
+// helpers their consumer shares its work with, all of them busy or waiting,
+// give every strip and give back every helper, also after an error or a
+// panic and when they are closed before the end.
+func TestShareHelpers(t *testing.T) {
+	boom := errors.New("boom")
+	for _, helpers := range []int{1, 2, 3, 7} {
+		for _, c := range []struct {
+			name  string
+			fails int
+			err   error
+			stop  int
+		}{{"all", 0, nil, 0}, {"error", 150, boom, 0}, {"panic", 150, nil, 0}, {"closed", 0, nil, 40}, {"closed at once", 0, nil, 1}} {
+			for range 20 {
+				inTime(t, fmt.Sprintf("%s with %d helpers", c.name, helpers), func() {
+					env := NewEnv(0, "")
+					env.ShareHelpers(helpers)
+					src := Async(Async(&rowsOf{env: env, h: 200, fails: c.fails, err: c.err, parallel: true}))
+					rows := 0
+					var err error
+					for c.stop == 0 || rows < c.stop {
+						var m image.Image
+						if m, err = src.Next(); err != nil {
+							break
+						}
+						var wrong atomic.Int32
+						wait := env.Go(func() { wrong.Add(0) })
+						env.Parallel(8, func(i int) {
+							if m.(*image.Gray).Pix[i] != uint8(rows) {
+								wrong.Add(1)
+							}
+						})
+						wait()
+						if wrong.Load() != 0 {
+							t.Errorf("row %d is another", rows)
+						}
+						rows++
+					}
+					src.Close()
+					var p *PanicError
+					switch c.name {
+					case "all":
+						if rows != 200 || err != io.EOF {
+							t.Errorf("%d rows, %v", rows, err)
+						}
+					case "error":
+						if rows != 150 || !errors.Is(err, boom) {
+							t.Errorf("%d rows, %v", rows, err)
+						}
+					case "panic":
+						if rows != 150 || !errors.As(err, &p) {
+							t.Errorf("%d rows, %v", rows, err)
+						}
+					}
+					if free, used := env.helpers.free.Load(), env.Budget.Used(); int(free) != helpers || used != 0 {
+						t.Errorf("%s: %d of %d helpers given back, %d bytes left reserved", c.name, free, helpers, used)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestShareHelpersBusy: with every helper taken for long, a stage still
+// gets its strips, made on the core of the consumer that waits, and a stage
+// that waits for a helper can be closed.
+func TestShareHelpersBusy(t *testing.T) {
+	env := NewEnv(0, "")
+	env.ShareHelpers(2)
+	hold := make(chan struct{})
+	var waits []func()
+	for range 2 {
+		wait, ok := env.TryGo(func() { <-hold })
+		if !ok {
+			t.Fatal("no helper")
+		}
+		waits = append(waits, wait)
+	}
+	inTime(t, "all helpers busy", func() {
+		src := Async(Async(&rowsOf{env: env, h: 50}))
+		for y := range 30 {
+			if m, err := src.Next(); err != nil || m.Bounds().Min.Y != y {
+				t.Errorf("row %d: %v", y, err)
+				return
+			}
+		}
+		time.Sleep(5 * time.Millisecond) // for the stages to wait
+		src.Close()
+	})
+	close(hold)
+	for _, wait := range waits {
+		wait()
+	}
+	if free := env.helpers.free.Load(); free != 2 {
+		t.Errorf("%d of 2 helpers given back", free)
 	}
 }

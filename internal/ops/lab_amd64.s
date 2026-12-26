@@ -1,0 +1,632 @@
+// The conversions to L*a*b* and back (color.go, labs.go) and the grey of
+// linear light (levels.go) with AVX2: every step in the order and the
+// precision of the Go code, none fused, the tables read by gathering, so
+// that every level is the same.
+
+//go:build amd64 && !purego
+
+#include "go_asm.h"
+#include "textflag.h"
+
+#define K(i) ·labK+(4*i)(SB)
+#define KD(i) ·labsK+(8*i)(SB)
+
+// SUM3 puts r*K(a) + g*K(b) + b*K(c) in D, with r, g, b in Y5, Y6, Y7.
+#define SUM3(a, b, c, D) \
+	VBROADCASTSS K(a), Y8 \
+	VMULPS Y8, Y5, D \
+	VBROADCASTSS K(b), Y8 \
+	VMULPS Y8, Y6, Y8 \
+	VADDPS Y8, D, D \
+	VBROADCASTSS K(c), Y8 \
+	VMULPS Y8, Y7, Y8 \
+	VADDPS Y8, D, D
+
+// CBRT is labTable.f of V, which is from 0 to 1, or a last bit above (white).
+#define CBRT(V) \
+	VMULPS Y13, V, V \
+	VCVTTPS2DQ V, Y8 \
+	VCVTDQ2PS Y8, Y9 \
+	VSUBPS Y9, V, V \
+	VPCMPEQD Y10, Y10, Y10 \
+	VGATHERDPS Y10, labTable_cbrt(R8)(Y8*4), Y11 \
+	VPCMPEQD Y10, Y10, Y10 \
+	VGATHERDPS Y10, labTable_cbrt+4(R8)(Y8*4), Y12 \
+	VSUBPS Y11, Y12, Y12 \
+	VMULPS V, Y12, Y12 \
+	VADDPS Y12, Y11, V
+
+// CUBE is fInv of V.
+#define CUBE(V) \
+	VMULPS V, V, Y8 \
+	VMULPS V, Y8, Y8 \
+	VBROADCASTSS K(11), Y9 \
+	VMULPS Y9, V, Y9 \
+	VBROADCASTSS K(12), Y10 \
+	VSUBPS Y10, Y9, Y9 \
+	VBROADCASTSS K(15), Y10 \
+	VDIVPS Y10, Y9, Y9 \
+	VBROADCASTSS K(16), Y10 \
+	VCMPPS $14, Y10, V, Y10 \
+	VBLENDVPS Y10, Y8, Y9, V
+
+// LIGHT puts x*K(a) + y*K(b) + z*K(c) in D, with x, y, z in Y1, Y2, Y3.
+#define LIGHT(a, b, c, D) \
+	VBROADCASTSS K(a), Y8 \
+	VMULPS Y8, Y1, D \
+	VBROADCASTSS K(b), Y8 \
+	VMULPS Y8, Y2, Y8 \
+	VADDPS Y8, D, D \
+	VBROADCASTSS K(c), Y8 \
+	VMULPS Y8, Y3, Y8 \
+	VADDPS Y8, D, D
+
+// LEVEL is labTable.level of V.
+#define LEVEL(V) \
+	VMAXPS Y14, V, V \
+	VBROADCASTSS K(26), Y8 \
+	VMINPS Y8, V, V \
+	VBROADCASTSS K(27), Y8 \
+	VMULPS Y8, V, V \
+	VBROADCASTSS K(28), Y8 \
+	VADDPS Y8, V, V \
+	VCVTTPS2DQ V, Y8 \
+	VPCMPEQD Y10, Y10, Y10 \
+	VPGATHERDD Y10, labTable_gamma(R8)(Y8*1), V \
+	VPAND Y15, V, V
+
+// func labTurnSIMD(px *byte, n int, t *labTable, m *[4]float32, skip uint32)
+TEXT ·labTurnSIMD(SB), NOSPLIT, $0-36
+	MOVQ px+0(FP), DI
+	MOVQ n+8(FP), CX
+	MOVQ t+16(FP), R8
+	MOVQ m+24(FP), R9
+	XORQ BX, BX
+	VPXOR Y14, Y14, Y14
+	VPCMPEQD Y15, Y15, Y15
+	VPSRLD $24, Y15, Y15
+	VBROADCASTSS K(29), Y13
+ltloop:
+	VMOVDQU (DI)(BX*4), Y0
+	VPAND Y15, Y0, Y1
+	VPSRLD $8, Y0, Y2
+	VPAND Y15, Y2, Y2
+	VPSRLD $16, Y0, Y3
+	VPAND Y15, Y3, Y3
+	VPCMPEQD Y4, Y4, Y4
+	VGATHERDPS Y4, labTable_linear(R8)(Y1*4), Y5
+	VPCMPEQD Y4, Y4, Y4
+	VGATHERDPS Y4, labTable_linear(R8)(Y2*4), Y6
+	VPCMPEQD Y4, Y4, Y4
+	VGATHERDPS Y4, labTable_linear(R8)(Y3*4), Y7
+	SUM3(0, 1, 2, Y1)
+	SUM3(3, 4, 5, Y2)
+	SUM3(6, 7, 8, Y3)
+	VBROADCASTSS K(9), Y8
+	VDIVPS Y8, Y1, Y1
+	VBROADCASTSS K(10), Y8
+	VDIVPS Y8, Y3, Y3
+	CBRT(Y1)
+	CBRT(Y2)
+	CBRT(Y3)
+	VBROADCASTSS K(11), Y8
+	VMULPS Y8, Y2, Y4
+	VBROADCASTSS K(12), Y8
+	VSUBPS Y8, Y4, Y4 // L
+	VSUBPS Y2, Y1, Y5
+	VBROADCASTSS K(13), Y8
+	VMULPS Y8, Y5, Y5 // a
+	VSUBPS Y3, Y2, Y6
+	VBROADCASTSS K(14), Y8
+	VMULPS Y8, Y6, Y6 // b
+	VBROADCASTSS 0(R9), Y8
+	VMULPS Y8, Y4, Y4
+	VBROADCASTSS 4(R9), Y8
+	VADDPS Y8, Y4, Y4
+	VBROADCASTSS 8(R9), Y8
+	VBROADCASTSS 12(R9), Y9
+	VMULPS Y8, Y5, Y7
+	VMULPS Y9, Y6, Y10
+	VSUBPS Y10, Y7, Y7 // a turned
+	VMULPS Y9, Y5, Y10
+	VMULPS Y8, Y6, Y6
+	VADDPS Y6, Y10, Y6 // b turned
+	VBROADCASTSS K(12), Y8
+	VADDPS Y8, Y4, Y2
+	VBROADCASTSS K(11), Y8
+	VDIVPS Y8, Y2, Y2 // fy
+	VBROADCASTSS K(13), Y8
+	VDIVPS Y8, Y7, Y7
+	VADDPS Y7, Y2, Y1
+	VBROADCASTSS K(14), Y8
+	VDIVPS Y8, Y6, Y6
+	VSUBPS Y6, Y2, Y3
+	CUBE(Y1)
+	CUBE(Y2)
+	CUBE(Y3)
+	VBROADCASTSS K(9), Y8
+	VMULPS Y8, Y1, Y1
+	VBROADCASTSS K(10), Y8
+	VMULPS Y8, Y3, Y3
+	LIGHT(17, 18, 19, Y4)
+	LIGHT(20, 21, 22, Y5)
+	LIGHT(23, 24, 25, Y6)
+	LEVEL(Y4)
+	LEVEL(Y5)
+	LEVEL(Y6)
+	VPSLLD $8, Y5, Y5
+	VPSLLD $16, Y6, Y6
+	VPOR Y5, Y4, Y4
+	VPOR Y6, Y4, Y4
+	VPSRLD $24, Y0, Y5
+	VPCMPEQD Y14, Y5, Y6 // alpha 0
+	MOVL skip+32(FP), AX
+	VMOVD AX, X7
+	VPBROADCASTD X7, Y7
+	VPAND Y7, Y6, Y6
+	VPSLLD $24, Y5, Y5
+	VPOR Y5, Y4, Y4
+	VPBLENDVB Y6, Y0, Y4, Y4
+	VMOVDQU Y4, (DI)(BX*4)
+	ADDQ $8, BX
+	CMPQ BX, CX
+	JLT ltloop
+	VZEROUPPER
+	RET
+
+// func greySIMD(dst, px *byte, n int, t *labTable)
+TEXT ·greySIMD(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ px+8(FP), SI
+	MOVQ n+16(FP), CX
+	MOVQ t+24(FP), R8
+	VPCMPEQD Y15, Y15, Y15
+	VPSRLD $24, Y15, Y15
+	VBROADCASTSS K(26), Y14
+	VCVTDQ2PS Y15, Y13 // 255
+	MOVL $254, AX
+	VMOVD AX, X12
+	VPBROADCASTD X12, Y12
+gyloop:
+	VMOVDQU (SI), Y0
+	VPAND Y15, Y0, Y1
+	VPSRLD $8, Y0, Y2
+	VPAND Y15, Y2, Y2
+	VPSRLD $16, Y0, Y3
+	VPAND Y15, Y3, Y3
+	VPCMPEQD Y4, Y4, Y4
+	VGATHERDPS Y4, labTable_wr(R8)(Y1*4), Y5
+	VPCMPEQD Y4, Y4, Y4
+	VGATHERDPS Y4, labTable_wg(R8)(Y2*4), Y6
+	VPCMPEQD Y4, Y4, Y4
+	VGATHERDPS Y4, labTable_wb(R8)(Y3*4), Y7
+	VADDPS Y6, Y5, Y5
+	VADDPS Y7, Y5, Y5
+	VMINPS Y14, Y5, Y5
+	VMULPS Y13, Y5, Y5
+	VCVTTPS2DQ Y5, Y1
+	VPMINSD Y12, Y1, Y1
+	VCVTDQ2PS Y1, Y2
+	VSUBPS Y2, Y5, Y5
+	VPCMPEQD Y4, Y4, Y4
+	VPGATHERDD Y4, labTable_bw(R8)(Y1*4), Y6
+	VPCMPEQD Y4, Y4, Y4
+	VPGATHERDD Y4, labTable_bw+4(R8)(Y1*4), Y7
+	VPSUBD Y6, Y7, Y7
+	VCVTDQ2PS Y7, Y7
+	VMULPS Y5, Y7, Y7
+	VCVTDQ2PS Y6, Y6
+	VADDPS Y7, Y6, Y6
+	VCVTPS2DQ Y6, Y6 // to the nearest, half to even
+	VPACKSSDW Y6, Y6, Y6
+	VPERMQ $0xd8, Y6, Y6
+	VPACKUSWB X6, X6, X6
+	VMOVQ X6, (DI)
+	ADDQ $32, SI
+	ADDQ $8, DI
+	SUBQ $8, CX
+	JNZ gyloop
+	VZEROUPPER
+	RET
+
+// SUMX puts R*K(a) + G*K(b) + B*K(c) in D, with R, G, B in X5, X6, X7.
+#define SUMX(a, b, c, D) \
+	VBROADCASTSS K(a), X8 \
+	VMULPS X8, X5, D \
+	VBROADCASTSS K(b), X8 \
+	VMULPS X8, X6, X8 \
+	VADDPS X8, D, D \
+	VBROADCASTSS K(c), X8 \
+	VMULPS X8, X7, X8 \
+	VADDPS X8, D, D
+
+// ROOT is labsTable.cb of the four singles in X, w the constant of the
+// white; Y is the register of X.
+#define ROOT(X, Y, w) \
+	VMULPS X13, X, X \
+	VCVTPS2PD X, Y \
+	VBROADCASTSD KD(w), Y8 \
+	VDIVPD Y8, Y, Y \
+	VCVTPD2PSY Y, X \
+	VCVTTPS2DQ X, X8 \
+	VPMAXSD X14, X8, X8 \
+	VPMINSD X15, X8, X8 \
+	VCVTDQ2PS X8, X9 \
+	VSUBPS X9, X, X \
+	VPCMPEQD X10, X10, X10 \
+	VGATHERDPS X10, (R9)(X8*4), X11 \
+	VPCMPEQD X10, X10, X10 \
+	VGATHERDPS X10, 4(R9)(X8*4), X12 \
+	VSUBPS X11, X12, X12 \
+	VMULPS X, X12, X12 \
+	VADDPS X12, X11, X
+
+// func toLabSSIMD(l *int16, ab *int16, px *byte, n int, t *labsTable, cbrt *float32)
+TEXT ·toLabSSIMD(SB), NOSPLIT, $0-48
+	MOVQ l+0(FP), DI
+	MOVQ ab+8(FP), DX
+	MOVQ px+16(FP), SI
+	MOVQ n+24(FP), CX
+	MOVQ t+32(FP), R8
+	MOVQ cbrt+40(FP), R9
+	VBROADCASTSS K(39), X13
+	VPXOR X14, X14, X14
+	MOVL $99998, AX
+	VMOVD AX, X15
+	VPBROADCASTD X15, X15
+tlloop:
+	VMOVDQU (SI), X0
+	VPSLLD $24, X0, X1
+	VPSRLD $24, X1, X1
+	VPSLLD $16, X0, X2
+	VPSRLD $24, X2, X2
+	VPSLLD $8, X0, X3
+	VPSRLD $24, X3, X3
+	VPCMPEQD X4, X4, X4
+	VGATHERDPS X4, labsTable_v100(R8)(X1*4), X5
+	VPCMPEQD X4, X4, X4
+	VGATHERDPS X4, labsTable_v100(R8)(X2*4), X6
+	VPCMPEQD X4, X4, X4
+	VGATHERDPS X4, labsTable_v100(R8)(X3*4), X7
+	SUMX(30, 33, 36, X1)
+	SUMX(31, 34, 37, X2)
+	SUMX(32, 35, 38, X3)
+	ROOT(X1, Y1, 0)
+	ROOT(X2, Y2, 1)
+	ROOT(X3, Y3, 2)
+	VBROADCASTSS K(11), X8
+	VMULPS X8, X2, X4
+	VBROADCASTSS K(12), X8
+	VSUBPS X8, X4, X4
+	VCVTPS2PD X4, Y4
+	VBROADCASTSD KD(3), Y8
+	VMULPD Y8, Y4, Y4
+	VBROADCASTSD KD(4), Y8
+	VMINPD Y8, Y4, Y4
+	VXORPD Y8, Y8, Y8
+	VMAXPD Y8, Y4, Y4
+	VCVTTPD2DQY Y4, X4
+	VPACKSSDW X4, X4, X4
+	VMOVQ X4, (DI)
+	VBROADCASTSS K(40), X9 // 256
+	VSUBPS X2, X1, X5
+	VBROADCASTSS K(13), X8
+	VMULPS X8, X5, X5
+	VMULPS X9, X5, X5
+	VCVTTPS2DQ X5, X5
+	VSUBPS X3, X2, X6
+	VBROADCASTSS K(14), X8
+	VMULPS X8, X6, X6
+	VMULPS X9, X6, X6
+	VCVTTPS2DQ X6, X6
+	VPACKSSDW X6, X5, X5 // a* of the four, then b*
+	VPSRLDQ $8, X5, X6
+	VPUNPCKLWD X6, X5, X5
+	VMOVDQU X5, (DX)
+	ADDQ $16, SI
+	ADDQ $8, DI
+	ADDQ $16, DX
+	SUBQ $4, CX
+	JNZ tlloop
+	VZEROUPPER
+	RET
+
+// CUBED is fromLabS' cube of the four doubles in Y with the white KD(w),
+// a hundredth of it in singles in X, the register of Y.
+#define CUBED(X, Y, w) \
+	VBROADCASTSD KD(w), Y8 \
+	VBROADCASTSD KD(10), Y9 \
+	VSUBPD Y9, Y, Y9 \
+	VMULPD Y9, Y8, Y9 \
+	VBROADCASTSD KD(11), Y10 \
+	VDIVPD Y10, Y9, Y9 \
+	VMULPD Y, Y8, Y8 \
+	VMULPD Y, Y8, Y8 \
+	VMULPD Y, Y8, Y8 \
+	VBROADCASTSD KD(12), Y10 \
+	VCMPPD $1, Y10, Y, Y10 \
+	VBLENDVPD Y10, Y9, Y8, Y \
+	VCVTPD2PSY Y, X \
+	VCVTPS2PD X, Y \
+	VDIVPD Y15, Y, Y \
+	VCVTPD2PSY Y, X
+
+// LIGHTX puts X*K(a) + Y*K(b) + Z*K(c) in D, with X, Y, Z in X1, X2, X3.
+#define LIGHTX(a, b, c, D) \
+	VBROADCASTSS K(a), X8 \
+	VMULPS X8, X1, D \
+	VBROADCASTSS K(b), X8 \
+	VMULPS X8, X2, X8 \
+	VADDPS X8, D, D \
+	VBROADCASTSS K(c), X8 \
+	VMULPS X8, X3, X8 \
+	VADDPS X8, D, D
+
+// LEVELX is labsTable.level of the four singles in V.
+#define LEVELX(V) \
+	VMULPS X14, V, V \
+	VXORPS X8, X8, X8 \
+	VMAXPS X8, V, V \
+	VMINPS X14, V, V \
+	VCVTTPS2DQ V, X8 \
+	VCVTDQ2PS X8, X9 \
+	VSUBPS X9, V, V \
+	VPCMPEQD X10, X10, X10 \
+	VPGATHERDD X10, labsTable_y2v(R8)(X8*4), X11 \
+	VPCMPEQD X10, X10, X10 \
+	VPGATHERDD X10, labsTable_y2v+4(R8)(X8*4), X12 \
+	VPSUBD X11, X12, X12 \
+	VCVTDQ2PS X12, X12 \
+	VMULPS V, X12, X12 \
+	VCVTDQ2PS X11, X11 \
+	VADDPS X12, X11, V \
+	VCVTPS2DQ V, V
+
+// func fromLabSSIMD(dst *byte, l *int16, ab *int16, alpha *byte, n int, t *labsTable)
+TEXT ·fromLabSSIMD(SB), NOSPLIT, $0-48
+	MOVQ dst+0(FP), DI
+	MOVQ l+8(FP), SI
+	MOVQ ab+16(FP), DX
+	MOVQ alpha+24(FP), R9
+	MOVQ n+32(FP), CX
+	MOVQ t+40(FP), R8
+	VBROADCASTSD KD(1), Y15 // 100
+	VBROADCASTSS K(41), X14 // 255
+flloop:
+	VPMOVSXWD (SI), X0
+	VCVTDQ2PD X0, Y0
+	VBROADCASTSD KD(3), Y8
+	VDIVPD Y8, Y0, Y0
+	VCVTPD2PSY Y0, X0
+	VCVTPS2PD X0, Y0 // L*
+	VMOVDQU (DX), X4
+	VPSLLD $16, X4, X5
+	VPSRAD $16, X5, X5
+	VPSRAD $16, X4, X6
+	VCVTDQ2PD X5, Y5
+	VCVTDQ2PD X6, Y6
+	VBROADCASTSD KD(5), Y8
+	VDIVPD Y8, Y5, Y5 // over 256*500
+	VBROADCASTSD KD(6), Y8
+	VDIVPD Y8, Y6, Y6 // over 256*200
+	// The dark: Y in singles, then the root from it.
+	VMULPD Y15, Y0, Y1
+	VBROADCASTSD KD(7), Y8
+	VDIVPD Y8, Y1, Y1
+	VCVTPD2PSY Y1, X1
+	VCVTPS2PD X1, Y1
+	VDIVPD Y15, Y1, Y2
+	VBROADCASTSD KD(11), Y8
+	VMULPD Y8, Y2, Y2
+	VBROADCASTSD KD(8), Y8
+	VADDPD Y8, Y2, Y2
+	// The rest.
+	VBROADCASTSD KD(13), Y8
+	VADDPD Y8, Y0, Y3
+	VBROADCASTSD KD(14), Y8
+	VDIVPD Y8, Y3, Y3
+	VMULPD Y3, Y15, Y4
+	VMULPD Y3, Y4, Y4
+	VMULPD Y3, Y4, Y4
+	VCVTPD2PSY Y4, X4
+	VCVTPS2PD X4, Y4
+	VBROADCASTSD KD(9), Y8
+	VCMPPD $1, Y8, Y0, Y8
+	VBLENDVPD Y8, Y2, Y3, Y7 // the root of Y
+	VBLENDVPD Y8, Y1, Y4, Y2
+	VDIVPD Y15, Y2, Y2
+	VCVTPD2PSY Y2, X2
+	VADDPD Y7, Y5, Y1
+	VSUBPD Y6, Y7, Y3
+	CUBED(X1, Y1, 0)
+	CUBED(X3, Y3, 2)
+	LIGHTX(42, 43, 44, X4)
+	LIGHTX(45, 46, 47, X5)
+	LIGHTX(48, 49, 50, X6)
+	LEVELX(X4)
+	LEVELX(X5)
+	LEVELX(X6)
+	VPSLLD $8, X5, X5
+	VPSLLD $16, X6, X6
+	VPOR X5, X4, X4
+	VPOR X6, X4, X4
+	VPMOVZXBD (R9), X7
+	VPSLLD $24, X7, X7
+	VPOR X7, X4, X4
+	VMOVDQU X4, (DI)
+	ADDQ $8, SI
+	ADDQ $16, DX
+	ADDQ $4, R9
+	ADDQ $16, DI
+	SUBQ $4, CX
+	JNZ flloop
+	VZEROUPPER
+	RET
+
+// func blurSIMD(dst *int16, taps **int16, k *int32, nt, n int, scale float64, half int32)
+//
+// Sixteen values at a time: the products summed in 32 bits and divided in
+// double precision, which cuts to the whole quotient exactly. The weights k
+// are 0 or more: a negative one, multiplied in halves, is not exact.
+TEXT ·blurSIMD(SB), NOSPLIT, $0-52
+	MOVQ dst+0(FP), DI
+	MOVQ taps+8(FP), R8
+	MOVQ k+16(FP), R9
+	MOVQ nt+24(FP), R10
+	MOVQ n+32(FP), CX
+	VBROADCASTSD scale+40(FP), Y14
+	MOVL half+48(FP), AX
+	VMOVD AX, X13
+	VPBROADCASTD X13, Y13
+	XORQ BX, BX
+blloop:
+	VMOVDQA Y13, Y0
+	VMOVDQA Y13, Y1
+	XORQ DX, DX
+bltap:
+	MOVQ (R8)(DX*8), AX
+	VPBROADCASTD (R9)(DX*4), Y4
+	VPMOVSXWD (AX)(BX*2), Y2
+	VPMOVSXWD 16(AX)(BX*2), Y3
+	VPMADDWD Y4, Y2, Y2
+	VPMADDWD Y4, Y3, Y3
+	VPADDD Y2, Y0, Y0
+	VPADDD Y3, Y1, Y1
+	INCQ DX
+	CMPQ DX, R10
+	JNE bltap
+#define QUOT(Y, X) \
+	VCVTDQ2PD X, Y2 \
+	VEXTRACTI128 $1, Y, X3 \
+	VCVTDQ2PD X3, Y3 \
+	VDIVPD Y14, Y2, Y2 \
+	VDIVPD Y14, Y3, Y3 \
+	VCVTTPD2DQY Y2, X2 \
+	VCVTTPD2DQY Y3, X3 \
+	VINSERTI128 $1, X3, Y2, Y
+	QUOT(Y0, X0)
+	QUOT(Y1, X1)
+	VPACKSSDW Y1, Y0, Y0
+	VPERMQ $0xd8, Y0, Y0
+	VMOVDQU Y0, (DI)(BX*2)
+	ADDQ $16, BX
+	SUBQ $16, CX
+	JNZ blloop
+	VZEROUPPER
+	RET
+
+// func curveSIMD(dst, l, blur *int16, n int, lut *int32)
+TEXT ·curveSIMD(SB), NOSPLIT, $0-40
+	MOVQ dst+0(FP), DI
+	MOVQ l+8(FP), SI
+	MOVQ blur+16(FP), DX
+	MOVQ n+24(FP), CX
+	MOVQ lut+32(FP), R8
+	ADDQ $131072, R8 // no difference
+	VPXOR Y7, Y7, Y7
+cvloop:
+	VPMOVSXWD (SI), Y0
+	VPMOVSXWD (DX), Y1
+	VPSUBD Y1, Y0, Y1
+	VPCMPEQD Y3, Y3, Y3
+	VPGATHERDD Y3, (R8)(Y1*4), Y2
+	VPADDD Y2, Y0, Y0
+	VPACKSSDW Y0, Y0, Y0
+	VPERMQ $0xd8, Y0, Y0
+	VPMAXSW X7, X0, X0
+	VMOVDQU X0, (DI)
+	ADDQ $16, SI
+	ADDQ $16, DX
+	ADDQ $16, DI
+	SUBQ $8, CX
+	JNZ cvloop
+	VZEROUPPER
+	RET
+
+// func recombSIMD(px *byte, n int, m *[4][4]float64)
+//
+// Two pixels at a time, the four channels of each a register of doubles.
+TEXT ·recombSIMD(SB), NOSPLIT, $0-24
+	MOVQ px+0(FP), DI
+	MOVQ n+8(FP), CX
+	MOVQ m+16(FP), R8
+	VMOVUPD (R8), Y12
+	VMOVUPD 32(R8), Y13
+	VMOVUPD 64(R8), Y14
+	VMOVUPD 96(R8), Y15
+	MOVL $255, AX
+	VCVTSI2SSL AX, X11, X11
+	VBROADCASTSS X11, X11
+	VXORPS X10, X10, X10
+rcloop:
+	VPMOVZXBD (DI), Y0
+	VEXTRACTI128 $1, Y0, X1
+	VCVTDQ2PD X0, Y0
+	VCVTDQ2PD X1, Y1
+#define MIX(V, X, A, B) \
+	VPERMPD $0x00, V, A \
+	VMULPD Y12, A, A \
+	VPERMPD $0x55, V, B \
+	VMULPD Y13, B, B \
+	VADDPD B, A, A \
+	VPERMPD $0xaa, V, B \
+	VMULPD Y14, B, B \
+	VADDPD B, A, A \
+	VPERMPD $0xff, V, B \
+	VMULPD Y15, B, B \
+	VADDPD B, A, A \
+	VCVTPD2PSY A, X \
+	VMAXPS X10, X, X \
+	VMINPS X11, X, X \
+	VCVTTPS2DQ X, X
+	MIX(Y0, X0, Y2, Y3)
+	MIX(Y1, X1, Y2, Y3)
+	VPACKSSDW X1, X0, X0
+	VPACKUSWB X0, X0, X0
+	VMOVQ X0, (DI)
+	ADDQ $8, DI
+	SUBQ $2, CX
+	JNZ rcloop
+	VZEROUPPER
+	RET
+
+// func lightnessSIMD(dst, px *byte, n int, t *labTable)
+TEXT ·lightnessSIMD(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ px+8(FP), SI
+	MOVQ n+16(FP), CX
+	MOVQ t+24(FP), R8
+	VPCMPEQD Y15, Y15, Y15
+	VPSRLD $24, Y15, Y15
+	VBROADCASTSS K(29), Y13
+	VPXOR Y14, Y14, Y14
+liloop:
+	VMOVDQU (SI), Y0
+	VPAND Y15, Y0, Y1
+	VPSRLD $8, Y0, Y2
+	VPAND Y15, Y2, Y2
+	VPSRLD $16, Y0, Y3
+	VPAND Y15, Y3, Y3
+	VPCMPEQD Y4, Y4, Y4
+	VGATHERDPS Y4, labTable_linear(R8)(Y1*4), Y5
+	VPCMPEQD Y4, Y4, Y4
+	VGATHERDPS Y4, labTable_linear(R8)(Y2*4), Y6
+	VPCMPEQD Y4, Y4, Y4
+	VGATHERDPS Y4, labTable_linear(R8)(Y3*4), Y7
+	SUM3(3, 4, 5, Y2)
+	CBRT(Y2)
+	VBROADCASTSS K(11), Y8
+	VMULPS Y8, Y2, Y4
+	VBROADCASTSS K(12), Y8
+	VSUBPS Y8, Y4, Y4
+	VCVTTPS2DQ Y4, Y4
+	VPACKSSDW Y4, Y4, Y4
+	VPERMQ $0xd8, Y4, Y4
+	VPACKUSWB X4, X4, X4
+	VMOVQ X4, (DI)
+	ADDQ $32, SI
+	ADDQ $8, DI
+	SUBQ $8, CX
+	JNZ liloop
+	VZEROUPPER
+	RET

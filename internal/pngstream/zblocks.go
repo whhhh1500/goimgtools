@@ -3,11 +3,10 @@ package pngstream
 import (
 	"compress/flate"
 	"encoding/binary"
-	"hash"
-	"hash/adler32"
 	"io"
 	"sync/atomic"
 
+	"github.com/whhhh1500/goimgtools/internal/adler"
 	"github.com/whhhh1500/goimgtools/internal/deflate"
 	"github.com/whhhh1500/goimgtools/internal/gflate"
 	"github.com/whhhh1500/goimgtools/internal/zopfli"
@@ -47,7 +46,7 @@ type zBlocks struct {
 	w     io.Writer
 	env   *pipeline.Env
 	level int
-	sum   hash.Hash32
+	sum   adler.Digest
 	tail  []byte // the last 32KB of the data so far
 	n     int64  // data so far
 	err   error
@@ -105,7 +104,8 @@ type zBlocks struct {
 // As it is made for the largest stream, it takes more than a small one
 // needs: with less than keptLeast of the budget free it is not used.
 type zKept struct {
-	blk    int // the size of the blocks' buffers: enough for every stream
+	near   bool // for levels 8 and 9 too: every stream has the same one
+	blk    int  // the size of the blocks' buffers: enough for every stream
 	comps  []blockCompressor
 	blocks []*zBlock
 	tail   []byte
@@ -115,7 +115,15 @@ type zKept struct {
 const keptLeast = 6 << 20
 
 // drop lets go of what is kept.
-func (k *zKept) drop() { *k = zKept{blk: k.blk} }
+func (k *zKept) drop() { *k = zKept{blk: k.blk, near: k.near} }
+
+// comp takes a compressor out.
+func (k *zKept) comp() blockCompressor {
+	n := len(k.comps) - 1
+	c := k.comps[n]
+	k.comps = k.comps[:n]
+	return c
+}
 
 // take moves what the stream, which has ended well and uses none of it any
 // more, has made to k.
@@ -192,6 +200,11 @@ type tenCompressor struct {
 func tenBytes(n int) int64 {
 	return zopfli.Bytes(n) + nearLevels[9].Bytes() + int64(n+zOutSlack)
 }
+
+// Level10Bytes is about what level 10 cannot do without for an image of a
+// megabyte of data or more: 58MB up to 2000 pixels wide, 60MB at 6000, of the
+// default limit of 64MB.
+const Level10Bytes = 60 << 20
 
 // tenRuns is the runs of Zopfli's optimal parse for an image of total
 // bytes of data: zopfliOptions', or for less than a block more, as many as
@@ -383,10 +396,23 @@ func newZBlocks(w io.Writer, level int, env *pipeline.Env, total int64, kept *zK
 	if level == zopfliLevel {
 		size = zopfliBlock
 	}
-	z := &zBlocks{w: w, env: env, level: level, sum: adler32.New(), ways: env.Helpers() + 1, multi: gflateSame && total > zBlockBytes,
+	z := &zBlocks{w: w, env: env, level: level, sum: adler.New(), ways: env.Helpers() + 1, multi: gflateSame && total > zBlockBytes,
 		size: size, blk: int(max(1, min(total, int64(size))))}
 	if p, ok := nearLevels[level]; ok {
-		z.newComp, z.compBytes = func() blockCompressor { return deflate.New(p) }, p.Bytes()
+		z.newComp, z.compBytes = func() blockCompressor {
+			if z.kept != nil && len(kept.comps) > 0 {
+				return kept.comp()
+			}
+			return deflate.New(p)
+		}, p.Bytes()
+		if kept != nil && kept.near {
+			if env.Budget.Limit()-env.Budget.Used() >= keptLeast+p.Bytes() {
+				z.kept, z.blk, z.tail = kept, kept.blk, kept.tail
+				kept.tail = nil
+			} else {
+				kept.drop()
+			}
+		}
 	} else if lazyLevel(level) {
 		if kept != nil && env.Budget.Limit()-env.Budget.Used() >= keptLeast {
 			z.kept, z.blk, z.tail = kept, kept.blk, kept.tail
@@ -398,9 +424,7 @@ func newZBlocks(w io.Writer, level int, env *pipeline.Env, total int64, kept *zK
 		p.MaxInput = z.blk
 		z.newComp, z.compBytes = func() blockCompressor {
 			if z.kept != nil && len(kept.comps) > 0 {
-				c := kept.comps[len(kept.comps)-1]
-				kept.comps = kept.comps[:len(kept.comps)-1]
-				return c
+				return kept.comp()
 			}
 			return deflate.New(p)
 		}, p.Bytes()

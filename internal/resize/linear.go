@@ -69,7 +69,12 @@ func level16(v float64) uint16 { return uint16(min(max(v+0.5, 0), 0xffff)) }
 // (16-bit levels, 0 to 0xffff), are divided by alpha, made linear and
 // multiplied by alpha again.
 func (t *linTable) row(row [][4]float64) {
-	for i := range row {
+	for i := 0; i < len(row); i++ {
+		if useRowSIMD {
+			if i += linearSIMD(&row[i], len(row)-i, &t.decode[0]); i == len(row) {
+				return
+			}
+		}
 		p := &row[i]
 		switch a := p[3]; {
 		case a >= 0xffff:

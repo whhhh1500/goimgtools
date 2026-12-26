@@ -32,21 +32,35 @@ func TestBudget(t *testing.T) {
 	if err := b.Reserve(500, "b"); !errors.Is(err, pipeline.ErrMemoryLimit) {
 		t.Fatalf("over the limit: err = %v, want ErrMemoryLimit", err)
 	}
-	// TryReserve only succeeds while what is reserved stays within an
-	// eighth of the limit.
+	// TryReserve only succeeds while what is reserved stays within
+	// 1/StagingShare of the limit, here 31.
 	if b.TryReserve(1) {
 		t.Fatal("TryReserve succeeded with 600 of 1000 in use")
 	}
 	b.Release(600)
-	if b.TryReserve(126) {
-		t.Fatal("TryReserve took more than an eighth of the limit")
+	if b.TryReserve(32) {
+		t.Fatal("TryReserve took more than its share of the limit")
 	}
-	if !b.TryReserve(100) || b.TryReserve(26) || !b.TryReserve(25) {
-		t.Fatal("TryReserve does not allow exactly an eighth of the limit")
+	if !b.TryReserve(20) || b.TryReserve(12) || !b.TryReserve(11) {
+		t.Fatal("TryReserve does not allow exactly its share of the limit")
+	}
+	// TryReserveWork: up to an eighth, 125, of all that is reserved.
+	if b.TryReserveWork(95) || b.TryReserveWork(-1) || !b.TryReserveWork(94) {
+		t.Fatal("TryReserveWork does not allow exactly an eighth of the limit")
 	}
 	b.Release(125)
-	if b.Used() != 0 || b.Peak() != 600 {
-		t.Fatalf("used %d peak %d, want 0 and 600", b.Used(), b.Peak())
+	// LeaveFree: what can be done without leaves that much; Reserve does not.
+	b.LeaveFree(980)
+	if b.TryReserve(21) || b.TryReserveWork(21) || b.Spare() != 20 || !b.TryReserve(12) || !b.TryReserveWork(8) || b.Spare() != 0 {
+		t.Fatal("TryReserve and TryReserveWork do not leave what LeaveFree asked for")
+	}
+	if err := b.Reserve(980, "c"); err != nil {
+		t.Fatal(err)
+	}
+	b.Release(1000)
+	b.LeaveFree(0)
+	if b.Used() != 0 || b.Peak() != 1000 {
+		t.Fatalf("used %d peak %d, want 0 and 1000", b.Used(), b.Peak())
 	}
 	if pipeline.NewBudget(0).Limit() != pipeline.DefaultMemoryLimit {
 		t.Fatal("zero limit is not the default")
@@ -55,7 +69,7 @@ func TestBudget(t *testing.T) {
 
 func TestSpill(t *testing.T) {
 	r := rand.New(rand.NewSource(3))
-	for _, limit := range []int64{0, 3 << 20} { // all in memory; forced to disk part way
+	for _, limit := range []int64{256 << 20, 3 << 20} { // all in memory; forced to disk part way
 		dir := t.TempDir()
 		env := pipeline.NewEnv(limit, dir)
 		s := pipeline.NewSpill(env)
@@ -79,10 +93,10 @@ func TestSpill(t *testing.T) {
 		if s.Size() != int64(len(want)) {
 			t.Fatalf("size %d, want %d", s.Size(), len(want))
 		}
-		if onDisk := s.OnDisk(); onDisk != (limit != 0) {
+		if onDisk := s.OnDisk(); onDisk != (limit < 64<<20) {
 			t.Fatalf("limit %d: onDisk = %v", limit, onDisk)
 		}
-		if limit != 0 && env.Budget.Peak() > limit {
+		if env.Budget.Peak() > limit {
 			t.Fatalf("peak %d above the limit %d", env.Budget.Peak(), limit)
 		}
 		for i := 0; i < 200; i++ {
@@ -130,7 +144,7 @@ func TestSpill(t *testing.T) {
 
 func TestScratch(t *testing.T) {
 	r := rand.New(rand.NewSource(4))
-	for _, limit := range []int64{0, 1 << 20} {
+	for _, limit := range []int64{128 << 20, 1 << 20} {
 		dir := t.TempDir()
 		env := pipeline.NewEnv(limit, dir)
 		const size = 3 << 20
@@ -138,7 +152,7 @@ func TestScratch(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if s.OnDisk() != (limit != 0) {
+		if s.OnDisk() != (limit < 64<<20) {
 			t.Fatalf("limit %d: onDisk = %v", limit, s.OnDisk())
 		}
 		want := make([]byte, size) // starts all zero
@@ -298,14 +312,14 @@ func TestSpillExpect(t *testing.T) {
 		t.Fatalf("peak %d: memory was filled before going to disk", env.Budget.Peak())
 	}
 	s.Close()
-	// Within the eighth of the limit that may be staged in memory (a spill
+	// Within the share of the limit that may be staged in memory (a spill
 	// takes memory a megabyte at a time).
-	roomy := pipeline.NewEnv(16<<20, dir)
+	roomy := pipeline.NewEnv(32<<20, dir)
 	small := pipeline.NewSpill(roomy)
 	small.Expect(1 << 20)
 	if small.OnDisk() {
 		small.Close()
-		t.Fatal("a 1MB spill under a 16MB limit went to disk")
+		t.Fatal("a 1MB spill under a 32MB limit went to disk")
 	}
 	small.Close()
 	if n := tempFiles(t, dir); n != 0 || env.Budget.Used() != 0 {

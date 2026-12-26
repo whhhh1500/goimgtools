@@ -20,12 +20,12 @@ type idctJob struct {
 const idctJobBytes = 4*blockSize + 16
 
 // startIDCT has the inverse DCTs of a sequential scan done on helpers, when
-// there are two helpers or more (with one, the decoding gains nothing: the
-// rows of blocks go through memory instead of the cache) and the budget has
-// room for two MCU rows of blocks.
+// there are four helpers or more (with fewer, which the stages after this
+// one also want, nothing is gained: the rows of blocks go through memory
+// instead of the cache) and the budget has room for two MCU rows of blocks.
 func (s *stream) startIDCT() {
 	d := s.d
-	if d.idct != nil || s.env == nil || s.env.Helpers() < 2 {
+	if d.idct != nil || s.env == nil || s.env.Helpers() < 4 {
 		return
 	}
 	n := 0
@@ -33,7 +33,7 @@ func (s *stream) startIDCT() {
 		n += d.mxx * d.comp[i].h * d.comp[i].v
 	}
 	need := 2 * int64(n) * idctJobBytes
-	if !s.env.Budget.TryReserve(need) {
+	if !s.env.Budget.TryReserveWork(need) {
 		return
 	}
 	s.reserved += need

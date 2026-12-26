@@ -336,7 +336,7 @@ func (o *optimal) literalCosts(t *tokenizer, n int) {
 }
 
 // model sets the literal and hit costs from the statistics, with the
-// colour cache cc: a hit costs its index's share of the green symbols, a
+// largest colour cache, cc: a hit costs its index's share of the green symbols, a
 // literal what its channels cost among the literals the cache missed.
 func (o *optimal) model(st *stats, cc *cacheCand) {
 	g := float64(st.nLit + st.nCopy)
@@ -345,6 +345,7 @@ func (o *optimal) model(st *stats, cc *cacheCand) {
 		hits += float64(h)
 	}
 	miss := float64(st.nLit) - hits
+	hitCh := st.hits(len(st.cands) - 1)
 	conv := func(h uint32, total float64) uint32 {
 		if total <= 0 {
 			return 16 * 8
@@ -358,7 +359,7 @@ func (o *optimal) model(st *stats, cc *cacheCand) {
 			total = g
 		}
 		for v := range o.litc[ch] {
-			o.litc[ch][v] = conv(st.lit[ch][v]-cc.hitCh[ch][v], total)
+			o.litc[ch][v] = conv(st.lit[ch][v]-hitCh[ch][v], total)
 		}
 	}
 	o.hitc = o.hitc[:len(cc.hit)]

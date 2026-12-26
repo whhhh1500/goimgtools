@@ -8,7 +8,6 @@ package pdfwrite
 
 import (
 	"bufio"
-	"compress/zlib"
 	"errors"
 	"fmt"
 	"image"
@@ -16,8 +15,10 @@ import (
 	"io"
 	"strconv"
 
+	"github.com/whhhh1500/goimgtools/internal/gflate"
 	"github.com/whhhh1500/goimgtools/internal/jpegstream"
 	"github.com/whhhh1500/goimgtools/internal/ops"
+	"github.com/whhhh1500/goimgtools/internal/pixels"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
@@ -154,12 +155,12 @@ func (d *Document) AddPage(src pipeline.Source, o *Options) error {
 	start := c.n
 	// The soft mask is made as the colours are read, kept aside.
 	var sp *pipeline.Spill
-	var maskZ *zlib.Writer
+	var maskZ *gflate.Zlib
 	var maskRows *rowFilter
 	if alpha {
 		sp = pipeline.NewSpill(env)
 		defer sp.Close()
-		maskZ = zlib.NewWriter(sp)
+		maskZ = gflate.NewZlib(sp)
 		maskRows = newRowFilter(b.Dx(), 1)
 	}
 	var err error
@@ -241,7 +242,7 @@ func (d *Document) head(w, h int, grey, alpha bool, icc []byte, density float64)
 	if len(icc) > 0 {
 		d.obj(profile)
 		var zb bufferWriter
-		zw := zlib.NewWriter(&zb)
+		zw := gflate.NewZlib(&zb)
 		zw.Write(icc)
 		zw.Close()
 		c.printf("<< /N %d /Alternate %s /Filter /FlateDecode /Length %d >>\nstream\n", channels, space, len(zb.b))
@@ -479,8 +480,9 @@ func rowsOf(src pipeline.Source, grey bool, fn func(colour, alpha []byte) error)
 			switch p := m.(type) {
 			case *image.NRGBA:
 				px := p.Pix[p.PixOffset(r.Min.X, yy):]
-				for x := 0; x < w; x++ {
-					row[3*x], row[3*x+1], row[3*x+2], arow[x] = px[4*x], px[4*x+1], px[4*x+2], px[4*x+3]
+				pixels.ToRGB(row, px[:4*w])
+				for x := range arow {
+					arow[x] = px[4*x+3]
 				}
 			case *image.Gray:
 				copy(row, p.Pix[p.PixOffset(r.Min.X, yy):][:w])
@@ -506,12 +508,12 @@ func rowsOf(src pipeline.Source, grey bool, fn func(colour, alpha []byte) error)
 	return nil
 }
 
-func encodeFlate(c *counter, src pipeline.Source, grey bool, maskZ *zlib.Writer, maskRows *rowFilter) error {
+func encodeFlate(c *counter, src pipeline.Source, grey bool, maskZ *gflate.Zlib, maskRows *rowFilter) error {
 	ch := 3
 	if grey {
 		ch = 1
 	}
-	zw := zlib.NewWriter(c)
+	zw := gflate.NewZlib(c)
 	rf := newRowFilter(src.Bounds().Dx(), ch)
 	err := rowsOf(src, grey, func(colour, alpha []byte) error {
 		if _, err := zw.Write(rf.filter(colour)); err != nil {
@@ -534,7 +536,7 @@ func encodeFlate(c *counter, src pipeline.Source, grey bool, maskZ *zlib.Writer,
 // alpha kept aside.
 type alphaTap struct {
 	pipeline.Source
-	maskZ    *zlib.Writer
+	maskZ    *gflate.Zlib
 	maskRows *rowFilter
 	arow     []byte
 	err      error
@@ -562,7 +564,7 @@ func (a *alphaTap) Next() (image.Image, error) {
 	return m, nil
 }
 
-func encodeJPEG(c *counter, src pipeline.Source, o *Options, grey bool, maskZ *zlib.Writer, maskRows *rowFilter) error {
+func encodeJPEG(c *counter, src pipeline.Source, o *Options, grey bool, maskZ *gflate.Zlib, maskRows *rowFilter) error {
 	var s pipeline.Source = noClose{src}
 	if grey && src.ColorModel() == color.Gray16Model {
 		// 8-bit grey strips, for a JPEG of one component.

@@ -3,6 +3,7 @@ package deflate
 import (
 	"encoding/binary"
 	"math/bits"
+	"unsafe"
 )
 
 // btMatchfinder finds matches with binary trees, as libdeflate's
@@ -133,7 +134,60 @@ func (mf *btMatchfinder) advance(in []byte, base, cur, maxLen, niceLen, maxDepth
 	}
 	bestLt, bestGt, l := 0, 0, 0
 	bestLen := 3
-	for depth := maxDepth; ; {
+	depth := maxDepth
+	if len(in)-p >= maxLen+8 {
+		// Eight bytes can be read wherever a match may end. Those after the
+		// first l tell at once how much further the two agree and which is
+		// the smaller, where the loop below asks first whether the next byte
+		// is the same, which the processor cannot guess.
+		first := unsafe.Pointer(&in[0])
+		at := func(i int) uint64 {
+			return binary.LittleEndian.Uint64((*[8]byte)(unsafe.Add(first, i))[:])
+		}
+		for {
+			m := base + node
+			theirs, ours := at(m+l), at(p+l)
+			if theirs == ours {
+				l = extend(in, p, m, min(l+8, maxLen), maxLen)
+				theirs, ours = at(m+l), at(p+l)
+			} else {
+				l = min(l+bits.TrailingZeros64(theirs^ours)>>3, maxLen)
+			}
+			if l > bestLen {
+				if record {
+					bestLen = l
+					out = append(out, lzMatch{uint16(l), uint16(cur - node)})
+				}
+				if l >= niceLen {
+					// The node is taken out of the tree: its children
+					// are the current position's.
+					n := 2 * (node & (windowSize - 1))
+					mf.child[lt], mf.child[gt] = mf.child[n], mf.child[n+1]
+					return out
+				}
+			}
+			n := 2 * (node & (windowSize - 1))
+			if bits.ReverseBytes64(theirs) < bits.ReverseBytes64(ours) {
+				mf.child[lt&(2*windowSize-1)] = int16(node)
+				lt = n + 1
+				node = int(mf.child[lt])
+				bestLt = l
+				l = min(l, bestGt)
+			} else {
+				mf.child[gt&(2*windowSize-1)] = int16(node)
+				gt = n
+				node = int(mf.child[gt])
+				bestGt = l
+				l = min(l, bestLt)
+			}
+			depth--
+			if node <= cutoff || depth == 0 {
+				mf.child[lt], mf.child[gt] = mfInitVal, mfInitVal
+				return out
+			}
+		}
+	}
+	for {
 		m := base + node
 		if in[m+l] == in[p+l] {
 			l = extend(in, p, m, l+1, maxLen)

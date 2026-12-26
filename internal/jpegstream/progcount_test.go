@@ -5,16 +5,29 @@ import (
 	"testing"
 )
 
-// TestCountedScans: a scan counted (countFirst, countRefine) gives the
-// symbols, bits and pending run that writing it gives, for blocks sparse
-// and dense, long runs of ended blocks and full buffers of correction bits.
+// TestCountedScans: scans counted (bandCounter, countRefine) give the
+// symbols and bits that writing them gives, for blocks sparse and dense,
+// long runs of ended blocks and full buffers of correction bits.
 func TestCountedScans(t *testing.T) {
 	rng := rand.New(rand.NewPCG(91, 92))
-	for _, band := range [][2]int{{1, 63}, {1, 8}, {9, 63}, {3, 63}, {1, 2}} {
+	for _, cuts := range [][]int{{8}, {2, 5, 8, 12, 18}, {1, 62}} {
 		for al := range 4 {
 			for _, refine := range []bool{false, true} {
-				got := &progScan{gather: true, ss: band[0], se: band[1], al: al}
-				want := &progScan{gather: true, ss: band[0], se: band[1], al: al}
+				if refine && len(cuts) > 1 {
+					continue
+				}
+				got := &progScan{gather: true, ss: 1, se: 63, al: al}
+				want := []*progScan{{gather: true, ss: 1, se: 63, al: al, comps: []int{1}}}
+				bands := newBandCounter(nil, 1, al, cuts...)
+				gots := []*progScan{bands.all}
+				if !refine {
+					for i, s := range cuts {
+						want = append(want,
+							&progScan{gather: true, ss: 1, se: s, al: al, comps: []int{1}},
+							&progScan{gather: true, ss: s + 1, se: 63, al: al, comps: []int{1}})
+						gots = append(gots, bands.lo[i], bands.hi[i])
+					}
+				}
 				w := make([]byte, blockBytes)
 				for n := range 70000 {
 					clear(w)
@@ -40,19 +53,31 @@ func TestCountedScans(t *testing.T) {
 							last = k
 						}
 					}
-					if refine {
-						got.countRefine(1, w, last)
-						want.writeRefine(1, w, last)
-					} else {
-						got.countFirst(1, w, last)
-						want.writeFirst(1, w, last)
+					if !refine {
+						bands.block(w, last)
+						for _, s := range want {
+							s.acFirst(1, w, last)
+						}
+						continue
 					}
-					if got.eobRun != want.eobRun || got.be != want.be || got.extra != want.extra {
-						t.Fatalf("band %v, al %d, refine %v, block %d: run %d, %d correction bits, %d bits; want %d, %d, %d", band, al, refine, n, got.eobRun, got.be, got.extra, want.eobRun, want.be, want.extra)
+					got.countRefine(1, w, last)
+					want[0].writeRefine(1, w, last)
+					if got.eobRun != want[0].eobRun || got.be != want[0].be || got.extra != want[0].extra {
+						t.Fatalf("al %d, refinement, block %d: run %d, %d correction bits, %d bits; want %d, %d, %d", al, n, got.eobRun, got.be, got.extra, want[0].eobRun, want[0].be, want[0].extra)
 					}
 				}
-				if got.freq != want.freq {
-					t.Fatalf("band %v, al %d, refine %v: other symbols", band, al, refine)
+				if refine {
+					if got.freq != want[0].freq {
+						t.Fatalf("al %d, refinement: other symbols", al)
+					}
+					continue
+				}
+				bands.finish()
+				for i, s := range want {
+					s.finish()
+					if gots[i].freq != s.freq || gots[i].extra != s.extra || s.ss != gots[i].ss || s.se != gots[i].se {
+						t.Fatalf("cuts %v, al %d, band %d-%d: other symbols or bits (%d, want %d)", cuts, al, s.ss, s.se, gots[i].extra, s.extra)
+					}
 				}
 			}
 		}

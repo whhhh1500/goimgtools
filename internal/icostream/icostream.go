@@ -277,7 +277,7 @@ func decodeDIB(r io.ReaderAt, size int64, env *pipeline.Env) (*image.NRGBA, erro
 // Image is one image of an icon to write: its size and its PNG file.
 type Image struct {
 	W, H int
-	PNG  []byte
+	PNG  *io.SectionReader
 }
 
 // Encode writes an icon file of the images, smallest first, each at most
@@ -298,9 +298,9 @@ func Encode(w io.Writer, imgs []Image) error {
 		e[0], e[1] = byte(im.W), byte(im.H) // 256 is written as 0
 		binary.LittleEndian.PutUint16(e[4:], 1)
 		binary.LittleEndian.PutUint16(e[6:], 32)
-		binary.LittleEndian.PutUint32(e[8:], uint32(len(im.PNG)))
+		binary.LittleEndian.PutUint32(e[8:], uint32(im.PNG.Size()))
 		binary.LittleEndian.PutUint32(e[12:], uint32(off))
-		off += int64(len(im.PNG))
+		off += im.PNG.Size()
 		if off > 1<<32-1 {
 			return errors.New("goimgtools: ico: file too large")
 		}
@@ -309,7 +309,7 @@ func Encode(w io.Writer, imgs []Image) error {
 		return err
 	}
 	for _, im := range imgs {
-		if _, err := w.Write(im.PNG); err != nil {
+		if _, err := io.Copy(w, im.PNG); err != nil {
 			return err
 		}
 	}

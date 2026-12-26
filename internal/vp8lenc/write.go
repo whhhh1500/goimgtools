@@ -237,11 +237,11 @@ func (e *encoder) groupBy(p *plan, w *walker, hbits uint, want int, done map[[2]
 		cacheBits = st.cands[p.cache].bits
 	}
 	need := grouperMem(f.sw, f.h, hbits, cacheBits, want)
-	for hbits < 7 && need > e.avail()/2 {
+	for hbits < 7 && need > e.room()/2 {
 		hbits++
 		need = grouperMem(f.sw, f.h, hbits, cacheBits, want)
 	}
-	if need > e.avail()/2 {
+	if need > e.room()/2 {
 		return nil // not worth failing for
 	}
 	if k := [2]int{want, int(hbits)}; done[k] {

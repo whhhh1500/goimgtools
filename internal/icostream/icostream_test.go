@@ -179,7 +179,7 @@ func TestRoundTrip(t *testing.T) {
 		if err := pngstream.Encode(&buf, testutil.Chopped(m, 7), nil); err != nil {
 			t.Fatal(err)
 		}
-		imgs = append(imgs, Image{W: s, H: s, PNG: buf.Bytes()})
+		imgs = append(imgs, Image{W: s, H: s, PNG: io.NewSectionReader(bytes.NewReader(buf.Bytes()), 0, int64(buf.Len()))})
 		if s == 256 {
 			biggest = m.(*image.NRGBA)
 		}
@@ -238,7 +238,7 @@ func TestDamaged(t *testing.T) {
 	if _, err := Open(bytes.NewReader(odd), int64(len(odd)), pipeline.NewEnv(0, t.TempDir())); err == nil {
 		t.Error("16-bit bitmap: no error")
 	}
-	for _, imgs := range [][]Image{nil, {{W: 257, H: 10, PNG: []byte("x")}}, {{W: 0, H: 10}}} {
+	for _, imgs := range [][]Image{nil, {{W: 257, H: 10, PNG: io.NewSectionReader(bytes.NewReader([]byte("x")), 0, 1)}}, {{W: 0, H: 10}}} {
 		if err := Encode(io.Discard, imgs); err == nil {
 			t.Errorf("%v: no error", imgs)
 		}
@@ -268,7 +268,7 @@ func FuzzOpen(f *testing.F) {
 	var buf bytes.Buffer
 	pngstream.Encode(&buf, testutil.Chopped(testutil.Images(5, 4)["nrgba"], 2), nil)
 	var ico bytes.Buffer
-	Encode(&ico, []Image{{W: 5, H: 4, PNG: buf.Bytes()}})
+	Encode(&ico, []Image{{W: 5, H: 4, PNG: io.NewSectionReader(bytes.NewReader(buf.Bytes()), 0, int64(buf.Len()))}})
 	f.Add(ico.Bytes())
 	f.Fuzz(func(t *testing.T, data []byte) {
 		env := pipeline.NewEnv(4<<20, t.TempDir())

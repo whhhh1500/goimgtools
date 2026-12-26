@@ -3,6 +3,7 @@ package watermark
 import (
 	"errors"
 	"math"
+	"unsafe"
 )
 
 // Kind is what the mark is made to survive.
@@ -142,6 +143,11 @@ func (m *Marker) Radius() int { return m.r }
 type rowScratch struct {
 	sum, sum2, lo, hi []float64
 	kept              *keptRows
+	// The field at every column for two rows of chips, chips (see across).
+	fields [2][]float64
+	chips  [2]int
+	run    markRun
+	rowPtr []*float64
 }
 
 // keptRows is what the column sums of a window are made from, held for
@@ -240,6 +246,43 @@ func (m *Marker) columns(s *rowScratch, win [][]uint8) {
 	}
 }
 
+// lumaRow is the luma of each pixel of px, and its darkest and brightest
+// channel.
+func lumaRow(l []float64, mn, mx, px []uint8) {
+	w := len(l)
+	mn, mx, px = mn[:w], mx[:w], px[:4*w]
+	x := 0
+	if n := w &^ 7; useSIMD && n > 0 {
+		lumaSIMD(&l[0], &mn[0], &mx[0], &px[0], n)
+		x = n
+	}
+	for ; x < w; x++ {
+		q := px[4*x : 4*x+3 : 4*x+3]
+		cr, cg, cb := float64(q[0]), float64(q[1]), float64(q[2])
+		l[x] = float64(0.299*cr) + float64(0.587*cg) + float64(0.114*cb)
+		mn[x], mx[x] = min(q[0], q[1], q[2]), max(q[0], q[1], q[2])
+	}
+}
+
+// addBytes adds b to acc, or takes it away.
+func addBytes(acc []uint32, b []uint8, less bool) {
+	b = b[:len(acc)]
+	x := 0
+	if n := len(acc) &^ 7; useSIMD && n > 0 {
+		addBytesSIMD(&acc[0], &b[0], n, less)
+		x = n
+	}
+	if less {
+		for ; x < len(acc); x++ {
+			acc[x] -= uint32(b[x])
+		}
+		return
+	}
+	for ; x < len(acc); x++ {
+		acc[x] += uint32(b[x])
+	}
+}
+
 // columnsKept is columns for the window of row y, from what is kept of its
 // rows (see keptRows): the same sums to the bit.
 func (m *Marker) columnsKept(s *rowScratch, y int, win [][]uint8) {
@@ -258,11 +301,8 @@ func (m *Marker) columnsKept(s *rowScratch, y int, win [][]uint8) {
 				carry = false
 				break
 			}
-			mn, mx := k.mn[p], k.mx[p]
-			for x := range w {
-				k.clo[x] -= uint32(mn[x])
-				k.chi[x] -= uint32(mx[x])
-			}
+			addBytes(k.clo, k.mn[p], true)
+			addBytes(k.chi, k.mx[p], true)
 		}
 	}
 	for i, row := range win {
@@ -270,40 +310,36 @@ func (m *Marker) columnsKept(s *rowScratch, y int, win [][]uint8) {
 		p := sy % n
 		if k.tag[p] != sy {
 			k.tag[p] = sy
-			l, mn, mx := k.l[p], k.mn[p], k.mx[p]
-			for x := range w {
-				q := row[4*x : 4*x+3 : 4*x+3]
-				cr, cg, cb := float64(q[0]), float64(q[1]), float64(q[2])
-				l[x] = float64(0.299*cr) + float64(0.587*cg) + float64(0.114*cb)
-				mn[x], mx[x] = min(q[0], q[1], q[2]), max(q[0], q[1], q[2])
-			}
+			lumaRow(k.l[p], k.mn[p], k.mx[p], row)
 		}
 		k.rows[i], k.place[i] = k.l[p], p
 	}
 	if carry {
 		for sy := k.at + r + 1; sy <= y+r; sy++ {
 			p := at(sy) % n
-			mn, mx := k.mn[p], k.mx[p]
-			for x := range w {
-				k.clo[x] += uint32(mn[x])
-				k.chi[x] += uint32(mx[x])
-			}
+			addBytes(k.clo, k.mn[p], false)
+			addBytes(k.chi, k.mx[p], false)
 		}
 	} else {
 		clear(k.clo)
 		clear(k.chi)
 		for _, p := range k.place {
-			mn, mx := k.mn[p], k.mx[p]
-			for x := range w {
-				k.clo[x] += uint32(mn[x])
-				k.chi[x] += uint32(mx[x])
-			}
+			addBytes(k.clo, k.mn[p], false)
+			addBytes(k.chi, k.mx[p], false)
 		}
 	}
 	k.at = y
 	// Luma and its square, a row of the window after another as columns
 	// sums them, four columns at a time.
 	x := 0
+	if n := w &^ 7; useSIMD && n > 0 {
+		s.rowPtr = s.rowPtr[:0]
+		for _, l := range k.rows {
+			s.rowPtr = append(s.rowPtr, unsafe.SliceData(l))
+		}
+		squaresSIMD(&s.sum[0], &s.sum2[0], &s.rowPtr[0], len(s.rowPtr), n)
+		x = n
+	}
 	for ; x+4 <= w; x += 4 {
 		var a0, a1, a2, a3, b0, b1, b2, b3 float64
 		for _, l := range k.rows {
@@ -333,6 +369,43 @@ func (m *Marker) columnsKept(s *rowScratch, y int, win [][]uint8) {
 	}
 }
 
+// markLen is how many pixels are marked at a time.
+const markLen = 128
+
+// markRun is what a run of pixels is marked by: the window's sums around
+// each, the pixels in the window, the amplitudes, and the row's place
+// between two rows of chips (gy = 1 - fy).
+type markRun struct {
+	sum, sum2, lo, hi [markLen]float64
+	n, busy, flat     float64
+	fy, gy            float64
+}
+
+// across is the field of the rows of chips c and c+1 at every column,
+// bilinear between the chips' centres (s's until the next row of chips).
+func (m *Marker) across(s *rowScratch, c int) (fa, fb []float64) {
+	if s.fields[0] == nil {
+		s.fields[0], s.fields[1] = make([]float64, m.w), make([]float64, m.w)
+		s.chips = [2]int{-1, -1}
+	}
+	if s.chips[1] == c {
+		s.chips[0], s.chips[1] = s.chips[1], s.chips[0]
+		s.fields[0], s.fields[1] = s.fields[1], s.fields[0]
+	}
+	for i, c := range [2]int{c, mod(c+1, N)} {
+		if s.chips[i] == c {
+			continue
+		}
+		s.chips[i] = c
+		t, f := (*[N]float64)(m.tile[c*N:]), s.fields[i]
+		for x, fx := range m.cfx {
+			x0 := uint(m.cx0[x]) % N
+			f[x] = float64(t[x0]*(1-fx)) + float64(t[(x0+1)%N]*fx)
+		}
+	}
+	return s.fields[0], s.fields[1]
+}
+
 func (m *Marker) row(s *rowScratch, y int, win [][]uint8, dst []uint8) {
 	w, r := m.w, m.r
 	if s.kept != nil && len(win) == 2*r+1 {
@@ -343,50 +416,79 @@ func (m *Marker) row(s *rowScratch, y int, win [][]uint8, dst []uint8) {
 	// The field's row: the chips above and below the row's centre.
 	c := (float64(y)+0.5)/m.chip - 0.5
 	f := math.Floor(c)
-	fy := c - f
-	y0 := mod(int(f), N)
-	t0, t1 := m.tile[y0*N:y0*N+N], m.tile[mod(y0+1, N)*N:][:N]
-	n := float64(len(win) * (2*r + 1))
+	fa, fb := m.across(s, mod(int(f), N))
+	a := &s.run
+	a.n, a.busy, a.flat = float64(len(win)*(2*r+1)), m.busy, m.flat
+	a.fy = c - f
+	a.gy = 1 - a.fy
 	// Across: a running sum over the window's columns, edges repeated.
 	var sum, sum2, lo, hi float64
 	for i := -r; i <= r; i++ {
 		x := max(0, min(i, w-1))
 		sum, sum2, lo, hi = sum+s.sum[x], sum2+s.sum2[x], lo+s.lo[x], hi+s.hi[x]
 	}
-	for x := range w {
-		mean := sum / n
-		v := max(0, sum2/n-float64(mean*mean))
+	src := win[len(win)/2]
+	for x0 := 0; x0 < w; x0 += markLen {
+		n := min(markLen, w-x0)
+		from := 0
+		if x0-r >= 0 && x0+n+r < w {
+			// Away from the edges.
+			i, o := x0+r+1, x0-r
+			sI, sO := s.sum[i:i+n:i+n], s.sum[o:o+n:o+n]
+			qI, qO := s.sum2[i:i+n:i+n], s.sum2[o:o+n:o+n]
+			lI, lO := s.lo[i:i+n:i+n], s.lo[o:o+n:o+n]
+			hI, hO := s.hi[i:i+n:i+n], s.hi[o:o+n:o+n]
+			for k := range n {
+				a.sum[k], a.sum2[k], a.lo[k], a.hi[k] = sum, sum2, lo, hi
+				sum += sI[k] - sO[k]
+				sum2 += qI[k] - qO[k]
+				lo += lI[k] - lO[k]
+				hi += hI[k] - hO[k]
+			}
+			from = n
+		}
+		for k := from; k < n; k++ {
+			a.sum[k], a.sum2[k], a.lo[k], a.hi[k] = sum, sum2, lo, hi
+			// Slide the window one column right.
+			x := x0 + k
+			xo, xi := max(0, x-r), min(w-1, x+r+1)
+			sum += s.sum[xi] - s.sum[xo]
+			sum2 += s.sum2[xi] - s.sum2[xo]
+			lo += s.lo[xi] - s.lo[xo]
+			hi += s.hi[xi] - s.hi[xo]
+		}
+		a.mark(dst[4*x0:4*(x0+n)], src[4*x0:4*(x0+n)], fa[x0:x0+n], fb[x0:x0+n])
+	}
+}
+
+// mark marks the run's pixels src into dst; fa and fb are the field of the
+// rows of chips above and below.
+func (a *markRun) mark(dst, src []uint8, fa, fb []float64) {
+	from := 0
+	if n := len(fa) &^ 3; useSIMD && n > 0 {
+		markSIMD(&dst[0], &src[0], a, &fa[0], &fb[0], n)
+		from = n
+	}
+	n := a.n
+	for x := from; x < len(fa); x++ {
+		mean := a.sum[x] / n
+		v := max(0, a.sum2[x]/n-float64(mean*mean))
 		nvf := 1 / (1 + float64(nvfTheta*v))
-		amp := float64(m.busy*(1-nvf)) + float64(m.flat*nvf)
+		amp := float64(a.busy*(1-nvf)) + float64(a.flat*nvf)
 		// Near white or black the mark cannot go both ways: the place is
 		// moved away from the end by what it needs, at most amp; where the
 		// picture has texture (a sky's clouds), by about half of that (see
 		// shiftTexture).
-		mlo, mhi := lo/n, hi/n
+		mlo, mhi := a.lo[x]/n, a.hi[x]/n
 		share := 0.5 + 0.5/(1+float64(v/shiftTexture))
 		shift := float64(share * (max(0, amp-mlo) - max(0, amp-(255-mhi))))
 		room := min(mlo+shift, 255-(mhi+shift))
 		amp = min(amp, max(room, 0)+0.3)
-		// The field: bilinear between the chips' centres.
-		x0 := m.cx0[x]
-		x1 := x0 + 1
-		if x1 == N {
-			x1 = 0
-		}
-		fx := m.cfx[x]
-		a := float64(t0[x0]*(1-fx)) + float64(t0[x1]*fx)
-		b := float64(t1[x0]*(1-fx)) + float64(t1[x1]*fx)
-		d := shift + float64(amp*(float64(a*(1-fy))+float64(b*fy)))
-		src, out := win[len(win)/2][4*x:4*x+4:4*x+4], dst[4*x:4*x+4:4*x+4]
+		d := shift + float64(amp*(float64(fa[x]*a.gy)+float64(fb[x]*a.fy)))
+		p, out := src[4*x:4*x+4:4*x+4], dst[4*x:4*x+4:4*x+4]
 		for ch := range 3 {
-			out[ch] = uint8(max(0, min(255, math.Round(float64(src[ch])+d))))
+			out[ch] = uint8(max(0, min(255, math.Round(float64(p[ch])+d))))
 		}
-		out[3] = src[3]
-		// Slide the window one column right.
-		xo, xi := max(0, x-r), min(w-1, x+r+1)
-		sum += s.sum[xi] - s.sum[xo]
-		sum2 += s.sum2[xi] - s.sum2[xo]
-		lo += s.lo[xi] - s.lo[xo]
-		hi += s.hi[xi] - s.hi[xo]
+		out[3] = p[3]
 	}
 }

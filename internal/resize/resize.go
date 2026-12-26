@@ -19,6 +19,7 @@
 package resize
 
 import (
+	"encoding/binary"
 	"errors"
 	"image"
 	"image/color"
@@ -192,6 +193,10 @@ func readRow(m image.Image, y int, out [][4]float64) {
 	case *image.NRGBA:
 		base := (y-s.Rect.Min.Y)*s.Stride + (x0-s.Rect.Min.X)*4
 		pix := s.Pix[base : base+sw*4]
+		if n := sw &^ 3; useRowSIMD && n > 0 {
+			nrgbaRowSIMD(&out[0], &pix[0], n)
+			out, pix = out[n:], pix[4*n:]
+		}
 		for x := range out {
 			p := pix[x*4 : x*4+4 : x*4+4]
 			pau := uint32(p[3]) * 0x101
@@ -286,6 +291,25 @@ func readRow(m image.Image, y int, out [][4]float64) {
 			out[x] = lut[p]
 		}
 		return
+	case *image.RGBA64:
+		pix := s.Pix[(y-s.Rect.Min.Y)*s.Stride+8*(x0-s.Rect.Min.X):][:8*sw]
+		for x := range out {
+			v := binary.BigEndian.Uint64(pix[8*x:])
+			out[x] = [4]float64{float64(uint32(v >> 48)), float64(uint32(v >> 32 & 0xffff)), float64(uint32(v >> 16 & 0xffff)), float64(uint32(v & 0xffff))}
+		}
+		return
+	case *image.NRGBA64:
+		pix := s.Pix[(y-s.Rect.Min.Y)*s.Stride+8*(x0-s.Rect.Min.X):][:8*sw]
+		for x := range out {
+			v := binary.BigEndian.Uint64(pix[8*x:])
+			a := uint32(v & 0xffff)
+			r, g, b := uint32(v>>48), uint32(v>>32&0xffff), uint32(v>>16&0xffff)
+			if a != 0xffff {
+				r, g, b = r*a/0xffff, g*a/0xffff, b*a/0xffff
+			}
+			out[x] = [4]float64{float64(r), float64(g), float64(b), float64(a)}
+		}
+		return
 	case image.RGBA64Image:
 		for x := range out {
 			pu := s.RGBA64At(x0+x, y)
@@ -308,6 +332,13 @@ func readRowGray(m image.Image, y int, out []float64) {
 		base := (y-s.Rect.Min.Y)*s.Stride + x0 - s.Rect.Min.X
 		for x, p := range s.Pix[base : base+sw] {
 			out[x] = float64(uint32(p) * 0x101)
+		}
+		return
+	}
+	if s, ok := m.(*image.Gray16); ok {
+		pix := s.Pix[(y-s.Rect.Min.Y)*s.Stride+2*(x0-s.Rect.Min.X):][:2*sw]
+		for x := range out {
+			out[x] = float64(binary.BigEndian.Uint16(pix[2*x:]))
 		}
 		return
 	}
@@ -359,7 +390,8 @@ type scaler struct {
 	reserved int64
 	// gather: when the image grows down, the scaled source rows are kept
 	// (ring, gring: source row y in slot y % len) and each destination row
-	// is summed from them when its last one is in (into acc or gacc), with
+	// is summed from them when its last one is in (into acc or gacc, which
+	// have room for sumRun pixels for each part, at being the rows), with
 	// the same terms in the same order: far fewer rows than the destination
 	// rows open at once would be (a 16-pixel icon made 3000 high holds
 	// 1500 of them). used tells the source rows any destination row takes.
@@ -368,6 +400,7 @@ type scaler struct {
 	gring      [][]float64
 	acc        [][4]float64
 	gacc       []float64
+	at         []*[4]float64
 	used       []bool
 	constAlpha bool
 	started    bool
@@ -381,6 +414,9 @@ type scaler struct {
 	parts  []part
 	takers []taker
 }
+
+// sumRun is how many pixels gatherRow sums at a time.
+const sumRun = 64
 
 // part is a share of the destination columns, [x0, x1), which take the
 // source columns [s0, s1).
@@ -502,7 +538,7 @@ func newScaler(src pipeline.Source, dw, dh int, q *draw.Kernel, ew, eh float64, 
 	accBytes := int64(maxOpen) * int64(dw) * fpp
 	what := "resize accumulators"
 	if s.gather {
-		accBytes = int64(keep+1)*int64(dw)*fpp + int64(sb.Dy())
+		accBytes = (int64(keep)*int64(dw)+int64(s.env.Helpers()+1)*sumRun)*fpp + int64(sb.Dy())
 		what = "resize source rows"
 	}
 	if err := s.env.Budget.Reserve(accBytes, what); err != nil {
@@ -516,12 +552,12 @@ func newScaler(src pipeline.Source, dw, dh int, q *draw.Kernel, ew, eh float64, 
 			s.used[c.coord] = true
 		}
 		if s.gray {
-			s.gring, s.gacc = make([][]float64, keep), make([]float64, dw)
+			s.gring, s.gacc = make([][]float64, keep), make([]float64, (s.env.Helpers()+1)*sumRun)
 			for i := range s.gring {
 				s.gring[i] = make([]float64, dw)
 			}
 		} else {
-			s.ring, s.acc = make([][][4]float64, keep), make([][4]float64, dw)
+			s.ring, s.acc = make([][][4]float64, keep), make([][4]float64, (s.env.Helpers()+1)*sumRun)
 			for i := range s.ring {
 				s.ring[i] = make([][4]float64, dw)
 			}
@@ -807,14 +843,8 @@ func (s *scaler) feedParts(strip subImager, y int32) {
 			if s.lin != nil {
 				s.lin.grayRow(p.grow)
 			}
-			for x := p.x0; x < p.x1; x++ {
-				h := s.hz.sources[x]
-				var v float64
-				for _, c := range s.hz.contribs[h.i:h.j] {
-					v += float64(p.grow[int(c.coord)-p.s0] * c.weight)
-				}
-				gtmp[x] = v * h.invTotalWeightFFFF
-			}
+			part := distrib{s.hz.sources[p.x0:p.x1], s.hz.contribs}
+			part.acrossGray(gtmp[p.x0:p.x1], p.grow, p.s0)
 			for _, t := range s.takers {
 				acc, tmp := t.o.g[p.x0:p.x1], gtmp[p.x0:p.x1]
 				if useSIMD && len(tmp) > 0 {
@@ -875,6 +905,46 @@ func (s *scaler) feedParts(strip subImager, y int32) {
 	})
 }
 
+// acrossGray makes each of dst the weighted sum of the values of row it is
+// made of, row starting at the source's column s0. Four sums go on side by
+// side, each of its own terms in their order: one addition waits for the
+// one before it in its sum only.
+func (d *distrib) acrossGray(dst, row []float64, s0 int) {
+	src := d.sources[:len(dst)]
+	x := 0
+	for ; x+4 <= len(src); x += 4 {
+		h := src[x : x+4 : x+4]
+		c0, c1 := d.contribs[h[0].i:h[0].j], d.contribs[h[1].i:h[1].j]
+		c2, c3 := d.contribs[h[2].i:h[2].j], d.contribs[h[3].i:h[3].j]
+		n := min(len(c0), len(c1), len(c2), len(c3))
+		var p0, p1, p2, p3 float64
+		a0, a1, a2, a3 := c0[:n], c1[:n], c2[:n], c3[:n]
+		for k := range a0 {
+			p0 += float64(row[int(a0[k].coord)-s0] * a0[k].weight)
+			p1 += float64(row[int(a1[k].coord)-s0] * a1[k].weight)
+			p2 += float64(row[int(a2[k].coord)-s0] * a2[k].weight)
+			p3 += float64(row[int(a3[k].coord)-s0] * a3[k].weight)
+		}
+		out := dst[x : x+4 : x+4]
+		out[0] = sumGray(p0, row, c0[n:], s0) * h[0].invTotalWeightFFFF
+		out[1] = sumGray(p1, row, c1[n:], s0) * h[1].invTotalWeightFFFF
+		out[2] = sumGray(p2, row, c2[n:], s0) * h[2].invTotalWeightFFFF
+		out[3] = sumGray(p3, row, c3[n:], s0) * h[3].invTotalWeightFFFF
+	}
+	for ; x < len(src); x++ {
+		h := src[x]
+		dst[x] = sumGray(0, row, d.contribs[h.i:h.j], s0) * h.invTotalWeightFFFF
+	}
+}
+
+// sumGray adds the terms cs to p.
+func sumGray(p float64, row []float64, cs []contrib, s0 int) float64 {
+	for _, c := range cs {
+		p += float64(row[int(c.coord)-s0] * c.weight)
+	}
+	return p
+}
+
 // feedGray is the two passes of feed for one channel. Each sum is made
 // of the same terms in the same order as the red channel of feed, and the
 // alpha of the row is the sum feed makes for every pixel alike, so the
@@ -888,13 +958,7 @@ func (s *scaler) feedGray(strip image.Image, y int32) {
 	if s.gather {
 		tmp = s.gring[int(y)%len(s.gring)]
 	}
-	for x, h := range s.hz.sources {
-		var p float64
-		for _, c := range s.hz.contribs[h.i:h.j] {
-			p += float64(row[c.coord] * c.weight)
-		}
-		tmp[x] = p * h.invTotalWeightFFFF
-	}
+	s.hz.acrossGray(tmp, row, 0)
 	for i := range s.opens {
 		o := &s.opens[i]
 		if o.k >= s.vt.sources[s.dLo+i].j {
@@ -942,45 +1006,69 @@ func (s *scaler) gatherRow(dst []uint8) {
 			pa += float64(1 * c.weight)
 		}
 	}
-	sum := func(x0, x1 int) {
-		if s.gray {
-			acc := s.gacc[x0:x1]
-			clear(acc)
-			for _, c := range cs {
-				tmp := s.gring[int(c.coord)%len(s.gring)][x0:x1]
-				if useSIMD && len(tmp) > 0 {
-					vpassGraySIMD(&acc[0], &tmp[0], len(tmp), c.weight)
-					continue
-				}
-				for x, p := range tmp {
-					acc[x] += float64(p * c.weight)
-				}
-			}
-			return
-		}
-		acc := s.acc[x0:x1]
-		clear(acc)
+	s.at = s.at[:0]
+	if !s.gray {
 		for _, c := range cs {
-			tmp, w := s.ring[int(c.coord)%len(s.ring)][x0:x1], c.weight
-			if useSIMD && len(tmp) > 0 {
-				vpassSIMD(&acc[0], &tmp[0], len(tmp), w)
+			s.at = append(s.at, &s.ring[int(c.coord)%len(s.ring)][0])
+		}
+	}
+	px := len(dst) / s.dw // bytes of a pixel
+	// A run of pixels at a time, so that the sums stay in the cache.
+	sum := func(part, x0, x1 int) {
+		for ; x0 < x1; x0 += sumRun {
+			n := min(sumRun, x1-x0)
+			d := dst[px*x0 : px*(x0+n)]
+			if s.gray {
+				acc := s.gacc[part*sumRun:][:n]
+				clear(acc)
+				for _, c := range cs {
+					tmp := s.gring[int(c.coord)%len(s.gring)][x0 : x0+n]
+					if useSIMD {
+						vpassGraySIMD(&acc[0], &tmp[0], n, c.weight)
+						continue
+					}
+					for x, p := range tmp {
+						acc[x] += float64(p * c.weight)
+					}
+				}
+				s.put(d, nil, acc, pa)
 				continue
 			}
-			for x := range tmp {
-				p, a := &tmp[x], &acc[x]
-				a[0] += float64(p[0] * w)
-				a[1] += float64(p[1] * w)
-				a[2] += float64(p[2] * w)
-				a[3] += float64(p[3] * w)
+			acc := s.acc[part*sumRun:][:n]
+			done := 0
+			if useRowSIMD && len(cs) > 0 {
+				if done = n &^ 3; done > 0 {
+					sumsSIMD(&acc[0], &s.at[0], &cs[0], len(cs), x0, done)
+				}
 			}
+			if done == n {
+				s.put(d, acc, nil, pa)
+				continue
+			}
+			rest := acc[done:]
+			clear(rest)
+			for _, c := range cs {
+				tmp, w := s.ring[int(c.coord)%len(s.ring)][x0+done:x0+n], c.weight
+				if useSIMD {
+					vpassSIMD(&rest[0], &tmp[0], len(tmp), w)
+					continue
+				}
+				for x := range tmp {
+					p, a := &tmp[x], &rest[x]
+					a[0] += float64(p[0] * w)
+					a[1] += float64(p[1] * w)
+					a[2] += float64(p[2] * w)
+					a[3] += float64(p[3] * w)
+				}
+			}
+			s.put(d, acc, nil, pa)
 		}
 	}
 	if len(s.parts) > 0 {
-		s.env.Parallel(len(s.parts), func(k int) { sum(s.parts[k].x0, s.parts[k].x1) })
+		s.env.Parallel(len(s.parts), func(k int) { sum(k, s.parts[k].x0, s.parts[k].x1) })
 	} else {
-		sum(0, s.dw)
+		sum(0, 0, s.dw)
 	}
-	s.put(dst, s.acc, s.gacc, pa)
 	s.dLo++
 }
 
@@ -1006,7 +1094,13 @@ func (s *scaler) put(dst []uint8, acc [][4]float64, g []float64, pa float64) {
 		}
 		return
 	}
-	for x := range acc {
+	from := 0
+	if useRowSIMD && !s.deep && s.lin == nil {
+		if from = len(acc) &^ 3; from > 0 {
+			putSIMD(&dst[0], &acc[0], from, inv)
+		}
+	}
+	for x := from; x < len(acc); x++ {
 		p := &acc[x]
 		pr, pg, pb, pa := p[0], p[1], p[2], p[3]
 		if pr > pa {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"math/rand/v2"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -96,8 +97,8 @@ func TestLiteralRuns(t *testing.T) {
 // simulated on its own.
 func TestCacheCounts(t *testing.T) {
 	r := rand.New(rand.NewPCG(19, 20))
-	bits := []uint{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
-	for _, spread := range []int{2, 5, 256} {
+	for i, bits := range [][]uint{{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, {4, 7, 10}, {10}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}} {
+		spread := []int{2, 5, 3, 256}[i]
 		all := newStats(bits)
 		var one []*stats
 		for _, b := range bits {
@@ -123,7 +124,8 @@ func TestCacheCounts(t *testing.T) {
 			i++
 		}
 		for i, s := range one {
-			if !reflect.DeepEqual(all.cands[i], s.cands[0]) {
+			a, c := all.cands[i], s.cands[0]
+			if a.bits != c.bits || a.shift != c.shift || !slices.Equal(a.tab, c.tab) || !slices.Equal(a.hit, c.hit) || all.hits(i) != s.hits(0) {
 				t.Errorf("spread %d: the cache of %d bits differs", spread, bits[i])
 			}
 		}

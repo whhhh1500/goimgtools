@@ -113,6 +113,9 @@ const maxDistance = 1<<20 - 120
 // distCode converts a backward distance in pixels into the VP8L distance
 // code for an image of the given width.
 func distCode(dist, width int) uint32 {
+	if dist >= 8*width {
+		return uint32(dist) + 120 // further up than the codes of places go
+	}
 	yoff := dist / width
 	xoff := dist - yoff*width
 	if xoff <= 8 && yoff < 8 {

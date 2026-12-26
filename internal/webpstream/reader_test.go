@@ -648,8 +648,7 @@ func TestSpill(t *testing.T) {
 			}
 			dir := t.TempDir()
 			env := pipeline.NewEnv(64<<20, dir)
-			// TryReserve keeps 1/8 of the limit free; with more than 7/8 in
-			// use, only required buffers are granted.
+			// With this much in use only required buffers are granted.
 			const held = 57 << 20
 			if err := env.Budget.Reserve(held, "test"); err != nil {
 				t.Fatal(err)

@@ -28,6 +28,7 @@ import (
 
 	"github.com/whhhh1500/goimgtools/internal/density"
 	"github.com/whhhh1500/goimgtools/internal/inflate"
+	"github.com/whhhh1500/goimgtools/internal/pixels"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
@@ -637,23 +638,11 @@ func (s *stream) readRow(img image.Image, y int) error {
 		case ftNone:
 			// No-op.
 		case ftSub:
-			for i := bytesPerPixel; i < len(cdat); i++ {
-				cdat[i] += cdat[i-bytesPerPixel]
-			}
+			pixels.Undelta(cdat, bytesPerPixel)
 		case ftUp:
-			for i, p := range pdat {
-				cdat[i] += p
-			}
+			filterUp(cdat, pdat)
 		case ftAverage:
-			// The first column has no column to the left of it, so it is a
-			// special case. We know that the first column exists because we
-			// check above that width != 0, and so len(cdat) != 0.
-			for i := 0; i < bytesPerPixel; i++ {
-				cdat[i] += pdat[i] / 2
-			}
-			for i := bytesPerPixel; i < len(cdat); i++ {
-				cdat[i] += uint8((int(cdat[i-bytesPerPixel]) + int(pdat[i])) / 2)
-			}
+			filterAverage(cdat, pdat, bytesPerPixel)
 		case ftPaeth:
 			filterPaeth(cdat, pdat, bytesPerPixel)
 		default:
@@ -750,9 +739,10 @@ func (s *stream) readRow(img image.Image, y int) error {
 				pixOffset += gray.Stride
 			}
 		case cbGA8:
+			out := nrgba.Pix[nrgba.PixOffset(0, y):][:4*width]
 			for x := 0; x < width; x++ {
 				ycol := cdat[2*x+0]
-				nrgba.SetNRGBA(x, y, color.NRGBA{ycol, ycol, ycol, cdat[2*x+1]})
+				binary.LittleEndian.PutUint32(out[4*x:], uint32(ycol)*0x10101|uint32(cdat[2*x+1])<<24)
 			}
 		case cbTC8:
 			if d.useTransparent {
@@ -775,15 +765,7 @@ func (s *stream) readRow(img image.Image, y int) error {
 				}
 				pixOffset += nrgba.Stride
 			} else {
-				pix, i, j := rgba.Pix, pixOffset, 0
-				for x := 0; x < width; x++ {
-					pix[i+0] = cdat[j+0]
-					pix[i+1] = cdat[j+1]
-					pix[i+2] = cdat[j+2]
-					pix[i+3] = 0xff
-					i += 4
-					j += 3
-				}
+				pixels.FromRGB(rgba.Pix[pixOffset:][:4*width], cdat)
 				pixOffset += rgba.Stride
 			}
 		case cbP1:
@@ -847,16 +829,13 @@ func (s *stream) readRow(img image.Image, y int) error {
 					nrgba64.SetNRGBA64(x, y, color.NRGBA64{ycol, ycol, ycol, acol})
 				}
 			} else {
-				for x := 0; x < width; x++ {
-					ycol := uint16(cdat[2*x+0])<<8 | uint16(cdat[2*x+1])
-					gray16.SetGray16(x, y, color.Gray16{ycol})
-				}
+				copy(gray16.Pix[gray16.PixOffset(0, y):][:2*width], cdat)
 			}
 		case cbGA16:
+			out := nrgba64.Pix[nrgba64.PixOffset(0, y):][:8*width]
 			for x := 0; x < width; x++ {
-				ycol := uint16(cdat[4*x+0])<<8 | uint16(cdat[4*x+1])
-				acol := uint16(cdat[4*x+2])<<8 | uint16(cdat[4*x+3])
-				nrgba64.SetNRGBA64(x, y, color.NRGBA64{ycol, ycol, ycol, acol})
+				v := uint64(binary.BigEndian.Uint32(cdat[4*x:]))
+				binary.BigEndian.PutUint64(out[8*x:], v>>16*0x1000100010000|v&0xffff)
 			}
 		case cbTC16:
 			if d.useTransparent {
@@ -874,21 +853,14 @@ func (s *stream) readRow(img image.Image, y int) error {
 					nrgba64.SetNRGBA64(x, y, color.NRGBA64{rcol, gcol, bcol, acol})
 				}
 			} else {
+				out := rgba64.Pix[rgba64.PixOffset(0, y):][:8*width]
 				for x := 0; x < width; x++ {
-					rcol := uint16(cdat[6*x+0])<<8 | uint16(cdat[6*x+1])
-					gcol := uint16(cdat[6*x+2])<<8 | uint16(cdat[6*x+3])
-					bcol := uint16(cdat[6*x+4])<<8 | uint16(cdat[6*x+5])
-					rgba64.SetRGBA64(x, y, color.RGBA64{rcol, gcol, bcol, 0xffff})
+					v := uint64(binary.BigEndian.Uint32(cdat[6*x:]))<<32 | uint64(binary.BigEndian.Uint16(cdat[6*x+4:]))<<16
+					binary.BigEndian.PutUint64(out[8*x:], v|0xffff)
 				}
 			}
 		case cbTCA16:
-			for x := 0; x < width; x++ {
-				rcol := uint16(cdat[8*x+0])<<8 | uint16(cdat[8*x+1])
-				gcol := uint16(cdat[8*x+2])<<8 | uint16(cdat[8*x+3])
-				bcol := uint16(cdat[8*x+4])<<8 | uint16(cdat[8*x+5])
-				acol := uint16(cdat[8*x+6])<<8 | uint16(cdat[8*x+7])
-				nrgba64.SetNRGBA64(x, y, color.NRGBA64{rcol, gcol, bcol, acol})
-			}
+			copy(nrgba64.Pix[nrgba64.PixOffset(0, y):][:8*width], cdat)
 		}
 	}
 	// The current row for y is the previous row for y+1.

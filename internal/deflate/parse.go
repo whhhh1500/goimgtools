@@ -374,6 +374,8 @@ func (c *Compressor) findMinCostPath(n int, cacheEnd int) uint32 {
 			} else {
 				i, cp, best = c.simplePositions(i, cp, best, baseCost)
 			}
+		} else if dpAsm && useSIMD {
+			i, cp, best = matchPositionsAsm(&cache[0], &costToEnd[0], &items[0], &c.dp, i, cp, best, baseCost)
 		} else {
 			cp--
 			numMatches := int(cache[cp].length)

@@ -1,0 +1,286 @@
+//go:build !purego
+
+#include "textflag.h"
+
+DATA matK<>+0(SB)/8, $1.0
+DATA matK<>+8(SB)/8, $16384.0
+DATA matK<>+16(SB)/8, $0.5
+DATA matK<>+24(SB)/4, $0xff
+DATA matK<>+28(SB)/4, $0xff000000
+GLOBL matK<>(SB), RODATA|NOPTR, $32
+
+// func matrixSIMD(pix *byte, n int, lin *[3][256]float64, m *[3][3]float64, e0, e1, e2 *encoding)
+//
+// Four pixels at a time: their light looked up, times the matrix, the
+// values of that looked up. The sums and products are Convert's, in its
+// order.
+TEXT ·matrixSIMD(SB), NOSPLIT, $0-56
+	MOVQ pix+0(FP), DI
+	MOVQ n+8(FP), CX
+	MOVQ lin+16(FP), AX
+	MOVQ m+24(FP), BX
+	MOVQ e0+32(FP), R8
+	MOVQ e1+40(FP), R9
+	MOVQ e2+48(FP), R10
+	VXORPD Y15, Y15, Y15
+	VBROADCASTSD matK<>+0(SB), Y14
+	VBROADCASTSD matK<>+8(SB), Y13
+	VBROADCASTSD matK<>+16(SB), Y12
+	VPBROADCASTD matK<>+24(SB), X11
+quad:
+	VMOVDQU (DI), X0
+	VPAND X11, X0, X5
+	VPSRLD $8, X0, X6
+	VPAND X11, X6, X6
+	VPSRLD $16, X0, X7
+	VPAND X11, X7, X7
+	VPCMPEQD Y8, Y8, Y8
+	VXORPD Y2, Y2, Y2
+	VGATHERDPD Y8, (AX)(X5*8), Y2
+	VPCMPEQD Y8, Y8, Y8
+	VXORPD Y3, Y3, Y3
+	VGATHERDPD Y8, 2048(AX)(X6*8), Y3
+	VPCMPEQD Y8, Y8, Y8
+	VXORPD Y4, Y4, Y4
+	VGATHERDPD Y8, 4096(AX)(X7*8), Y4
+	VPBROADCASTD matK<>+28(SB), X1
+	VPAND X0, X1, X1
+	VPCMPEQD X15, X1, X5 // alpha 0
+	// Channel 0.
+	VBROADCASTSD 0(BX), Y6
+	VMULPD Y2, Y6, Y6
+	VBROADCASTSD 8(BX), Y7
+	VMULPD Y3, Y7, Y7
+	VADDPD Y7, Y6, Y6
+	VBROADCASTSD 16(BX), Y7
+	VMULPD Y4, Y7, Y7
+	VADDPD Y7, Y6, Y6
+	VCMPPD $0x1e, Y15, Y6, Y8 // above 0: not a NaN either
+	VCMPPD $0x1d, Y14, Y6, Y9 // 1 or more
+	VMINPD Y14, Y6, Y6
+	VMAXPD Y15, Y6, Y6
+	VMULPD Y13, Y6, Y6
+	VADDPD Y12, Y6, Y6
+	VCVTTPD2DQY Y6, X7
+	VEXTRACTF128 $1, Y8, X10
+	VSHUFPS $0x88, X10, X8, X8
+	VEXTRACTF128 $1, Y9, X10
+	VSHUFPS $0x88, X10, X9, X9
+	VPCMPEQD X10, X10, X10
+	VPXOR X6, X6, X6
+	VPGATHERDD X10, (R8)(X7*1), X6
+	VPOR X9, X6, X6
+	VPAND X8, X6, X6
+	VPAND X11, X6, X6
+	VPOR X6, X1, X1
+	// Channel 1.
+	VBROADCASTSD 24(BX), Y6
+	VMULPD Y2, Y6, Y6
+	VBROADCASTSD 32(BX), Y7
+	VMULPD Y3, Y7, Y7
+	VADDPD Y7, Y6, Y6
+	VBROADCASTSD 40(BX), Y7
+	VMULPD Y4, Y7, Y7
+	VADDPD Y7, Y6, Y6
+	VCMPPD $0x1e, Y15, Y6, Y8 // above 0: not a NaN either
+	VCMPPD $0x1d, Y14, Y6, Y9 // 1 or more
+	VMINPD Y14, Y6, Y6
+	VMAXPD Y15, Y6, Y6
+	VMULPD Y13, Y6, Y6
+	VADDPD Y12, Y6, Y6
+	VCVTTPD2DQY Y6, X7
+	VEXTRACTF128 $1, Y8, X10
+	VSHUFPS $0x88, X10, X8, X8
+	VEXTRACTF128 $1, Y9, X10
+	VSHUFPS $0x88, X10, X9, X9
+	VPCMPEQD X10, X10, X10
+	VPXOR X6, X6, X6
+	VPGATHERDD X10, (R9)(X7*1), X6
+	VPOR X9, X6, X6
+	VPAND X8, X6, X6
+	VPAND X11, X6, X6
+	VPSLLD $8, X6, X6
+	VPOR X6, X1, X1
+	// Channel 2.
+	VBROADCASTSD 48(BX), Y6
+	VMULPD Y2, Y6, Y6
+	VBROADCASTSD 56(BX), Y7
+	VMULPD Y3, Y7, Y7
+	VADDPD Y7, Y6, Y6
+	VBROADCASTSD 64(BX), Y7
+	VMULPD Y4, Y7, Y7
+	VADDPD Y7, Y6, Y6
+	VCMPPD $0x1e, Y15, Y6, Y8 // above 0: not a NaN either
+	VCMPPD $0x1d, Y14, Y6, Y9 // 1 or more
+	VMINPD Y14, Y6, Y6
+	VMAXPD Y15, Y6, Y6
+	VMULPD Y13, Y6, Y6
+	VADDPD Y12, Y6, Y6
+	VCVTTPD2DQY Y6, X7
+	VEXTRACTF128 $1, Y8, X10
+	VSHUFPS $0x88, X10, X8, X8
+	VEXTRACTF128 $1, Y9, X10
+	VSHUFPS $0x88, X10, X9, X9
+	VPCMPEQD X10, X10, X10
+	VPXOR X6, X6, X6
+	VPGATHERDD X10, (R10)(X7*1), X6
+	VPOR X9, X6, X6
+	VPAND X8, X6, X6
+	VPAND X11, X6, X6
+	VPSLLD $16, X6, X6
+	VPOR X6, X1, X1
+	VPBLENDVB X5, X0, X1, X1
+	VMOVDQU X1, (DI)
+	ADDQ $16, DI
+	SUBQ $4, CX
+	JNZ quad
+	VZEROUPPER
+	RET
+
+DATA gridK<>+0(SB)/8, $0.5
+DATA gridK<>+8(SB)/8, $1.0
+DATA gridK<>+16(SB)/8, $255.0
+GLOBL gridK<>(SB), RODATA|NOPTR, $24
+
+// TETRA leaves in Y0 the interpolation in the tetrahedron at DX: the value
+// there, and along each axis the difference its step makes times how far it
+// is, x's first.
+#define TETRA(OUT) \
+	VCVTPS2PD (DX), OUT; \
+	VCVTPS2PD (DX)(R13*1), Y4; \
+	VCVTPS2PD (DX)(R10*1), Y5; \
+	VSUBPD Y5, Y4, Y4; \
+	VMULPD Y1, Y4, Y4; \
+	VADDPD Y4, OUT, OUT; \
+	VCVTPS2PD (DX)(R14*1), Y4; \
+	VCVTPS2PD (DX)(R11*1), Y5; \
+	VSUBPD Y5, Y4, Y4; \
+	VMULPD Y2, Y4, Y4; \
+	VADDPD Y4, OUT, OUT; \
+	VCVTPS2PD (DX)(R15*1), Y4; \
+	VCVTPS2PD (DX)(R12*1), Y5; \
+	VSUBPD Y5, Y4, Y4; \
+	VMULPD Y3, Y4, Y4; \
+	VADDPD Y4, OUT, OUT
+
+// func gridSIMD(dst, src *byte, n int, axes *[4]gridAxis, val *float32)
+TEXT ·gridSIMD(SB), NOSPLIT, $8-40
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	MOVQ axes+24(FP), R8
+	MOVQ val+32(FP), R9
+	VBROADCASTSD gridK<>+0(SB), Y12
+	VBROADCASTSD gridK<>+8(SB), Y13
+	VBROADCASTSD gridK<>+16(SB), Y14
+	VXORPD Y15, Y15, Y15
+	JMP first
+pixel:
+	MOVL (SI), AX
+	CMPL AX, last-4(SP)
+	JEQ store // as the one before
+	JMP next
+first:
+	MOVL (SI), AX
+next:
+	MOVL AX, last-4(SP)
+	MOVBLZX AX, BX
+	SHLQ $4, BX
+	MOVL 8(R8)(BX*1), DX
+	ADDQ R9, DX
+	MOVL 12(R8)(BX*1), R10
+	VBROADCASTSD (R8)(BX*1), Y6 // the last axis: how far, and in R10 its step
+	VMOVQ R10, X7
+	MOVL AX, BX
+	SHRL $4, BX
+	ANDL $0xff0, BX
+	MOVQ 4096(R8)(BX*1), R10
+	VMOVQ R10, X1
+	VBROADCASTSD X1, Y1
+	MOVL 4104(R8)(BX*1), R13
+	ADDQ R13, DX
+	MOVL 4108(R8)(BX*1), R13
+	MOVL AX, BX
+	SHRL $12, BX
+	ANDL $0xff0, BX
+	MOVQ 8192(R8)(BX*1), R11
+	VMOVQ R11, X2
+	VBROADCASTSD X2, Y2
+	MOVL 8200(R8)(BX*1), R14
+	ADDQ R14, DX
+	MOVL 8204(R8)(BX*1), R14
+	SHRL $24, AX
+	SHLL $4, AX
+	MOVQ 12288(R8)(AX*1), R12
+	VMOVQ R12, X3
+	VBROADCASTSD X3, Y3
+	MOVL 12296(R8)(AX*1), R15
+	ADDQ R15, DX
+	MOVL 12300(R8)(AX*1), R15
+	// How far they are (R10, R11, R12) is 0 or more and so compares as
+	// integers: AX is all ones where y's is above x's, BX where z's is above
+	// x's, R12 where z's is above y's.
+	MOVQ R10, AX
+	SUBQ R11, AX
+	SARQ $63, AX
+	MOVQ R10, BX
+	SUBQ R12, BX
+	SARQ $63, BX
+	SUBQ R12, R11
+	SARQ $63, R11
+	MOVQ R11, R12
+	// The steps before x's: R10 = AX&y + BX&z; y's: R11 = ^AX&x + R12&z;
+	// z's: R12 = ^BX&x + ^R12&y.
+	PUSHQ CX
+	MOVQ R14, R10
+	ANDQ AX, R10
+	MOVQ R15, CX
+	ANDQ BX, CX
+	ADDQ CX, R10
+	NOTQ AX
+	ANDQ R13, AX
+	MOVQ R15, R11
+	ANDQ R12, R11
+	ADDQ AX, R11
+	NOTQ BX
+	ANDQ R13, BX
+	NOTQ R12
+	ANDQ R14, R12
+	ADDQ BX, R12
+	POPQ CX
+	// And those with each.
+	ADDQ R10, R13
+	ADDQ R11, R14
+	ADDQ R12, R15
+	TETRA(Y0)
+	VUCOMISD X15, X6
+	JEQ round
+	VMOVQ X7, AX
+	ADDQ AX, DX
+	TETRA(Y8)
+	VSUBPD Y0, Y8, Y8
+	VMULPD Y6, Y8, Y8
+	VADDPD Y8, Y0, Y0
+round:
+	// To the nearest, halves up.
+	VROUNDPD $3, Y0, Y4
+	VSUBPD Y4, Y0, Y5
+	VCMPPD $0x1d, Y12, Y5, Y5
+	VANDPD Y13, Y5, Y5
+	VADDPD Y5, Y4, Y0
+	VMINPD Y14, Y0, Y0
+	VMAXPD Y15, Y0, Y0
+	VCVTTPD2DQY Y0, X0
+	VPACKUSDW X0, X0, X0
+	VPACKUSWB X0, X0, X0
+	VMOVD X0, R10
+	ORL $0xff000000, R10
+	VMOVD R10, X9
+store:
+	VMOVD X9, (DI)
+	ADDQ $4, SI
+	ADDQ $4, DI
+	DECQ CX
+	JNZ pixel
+	VZEROUPPER
+	RET

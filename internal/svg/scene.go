@@ -65,7 +65,7 @@ type scene struct {
 
 // Bytes reserved for a point of an outline and for an item.
 const (
-	pointBytes = 40
+	pointBytes = 32
 	itemBytes  = 160
 )
 
@@ -130,6 +130,8 @@ type builder struct {
 	err         error
 	useing      map[*node]bool // the use elements being expanded, against cycles
 	outlines    map[*node]*outline
+	luts        map[string]*lutTable // the tables of gradients, by what makes them
+	fadedLuts   map[fadedLut]*lutTable
 	clipText    func(segs []seg, m matrix)        // set while the text of a clip path is laid out: takes its outlines
 	ctx         *paintContext                     // what context-fill and context-stroke take, while a marker or use is drawn
 	measureText func(k *node, cell [4][2]float64) // set while text is measured, not drawn: takes the corners of each character's cell, and its element
@@ -953,7 +955,7 @@ func (b *builder) shape(n *node, segs []seg, m matrix, st style, vp viewport, ow
 			it = stroke
 		}
 		if st.opacity < 1 {
-			it.paint = it.paint.faded(st.opacity)
+			it.paint = b.faded(it.paint, st.opacity)
 		}
 		c := chainClip(own, outer)
 		it.clip = c

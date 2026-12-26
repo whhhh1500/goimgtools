@@ -24,6 +24,86 @@ TEXT ·hpassSIMD(SB), NOSPLIT, $0-49
 	VBROADCASTSD scOne<>(SB), Y15
 	TESTQ CX, CX
 	JLE hdone
+	// Two pixels at a time, the sums side by side: an addition has to wait
+	// for the one before it in the same sum.
+	SUBQ $2, CX
+	JLT hlast
+hpair:
+	MOVLQSX 0(R8), R10
+	MOVLQSX 4(R8), R11
+	MOVLQSX 24(R8), R12
+	MOVLQSX 28(R8), R14
+	SUBQ R10, R11 // taps of the first
+	SUBQ R12, R14 // of the second
+	SHLQ $4, R10
+	SHLQ $4, R12
+	ADDQ R9, R10
+	ADDQ R9, R12
+	VXORPD Y0, Y0, Y0
+	VXORPD Y3, Y3, Y3
+	MOVQ R11, BX
+	CMPQ R14, BX
+	CMOVQLT R14, BX // of both
+	SUBQ BX, R11
+	SUBQ BX, R14
+	TESTQ BX, BX
+	JLE hrest1
+hboth:
+	MOVLQSX 0(R10), R13
+	MOVLQSX 0(R12), AX
+	SHLQ $5, R13
+	SHLQ $5, AX
+	VBROADCASTSD 8(R10), Y1
+	VBROADCASTSD 8(R12), Y4
+	VMULPD (SI)(R13*1), Y1, Y2
+	VMULPD (SI)(AX*1), Y4, Y5
+	VADDPD Y2, Y0, Y0
+	VADDPD Y5, Y3, Y3
+	ADDQ $16, R10
+	ADDQ $16, R12
+	DECQ BX
+	JNZ hboth
+hrest1:
+	TESTQ R11, R11
+	JLE hrest2
+	MOVLQSX 0(R10), R13
+	SHLQ $5, R13
+	VBROADCASTSD 8(R10), Y1
+	VMULPD (SI)(R13*1), Y1, Y2
+	VADDPD Y2, Y0, Y0
+	ADDQ $16, R10
+	DECQ R11
+	JMP hrest1
+hrest2:
+	TESTQ R14, R14
+	JLE hput2
+	MOVLQSX 0(R12), R13
+	SHLQ $5, R13
+	VBROADCASTSD 8(R12), Y1
+	VMULPD (SI)(R13*1), Y1, Y2
+	VADDPD Y2, Y3, Y3
+	ADDQ $16, R12
+	DECQ R14
+	JMP hrest2
+hput2:
+	VBROADCASTSD 16(R8), Y1
+	VBROADCASTSD 40(R8), Y4
+	VMULPD Y1, Y0, Y0
+	VMULPD Y4, Y3, Y3
+	TESTQ DX, DX
+	JZ hstore2
+	VBLENDPD $8, Y15, Y0, Y0
+	VBLENDPD $8, Y15, Y3, Y3
+hstore2:
+	VMOVUPD Y0, (DI)
+	VMOVUPD Y3, 32(DI)
+	ADDQ $64, DI
+	ADDQ $48, R8
+	SUBQ $2, CX
+	JGE hpair
+hlast:
+	ADDQ $2, CX
+	JLE hdone
 hloop:
 	MOVLQSX 0(R8), R10
 	MOVLQSX 4(R8), R11

@@ -1,21 +1,17 @@
 package vp8enc
 
 import (
-	"encoding/binary"
 	"errors"
 	"io"
-	"math/bits"
 )
 
 // The spool holds, per macroblock row (see rows.go): the contexts found
-// above each macroblock, a stream with the modes of its macroblocks (a "no
-// coefficients" bit, a "4x4 prediction" bit and the prediction modes as
-// plain numbers) and a stream with their coefficient blocks, coded exactly
-// as in a VP8 token partition but with the default probabilities. Both are
-// arithmetic coded, so that the spool is about as small as the final file.
+// above each macroblock, a stream with the modes of its macroblocks and a
+// stream with their coefficient blocks, both of plain bits (spoolbits.go),
+// so that the spool is not much larger than the final file.
 //
-// Writing the file decodes the spool and codes it again with the frame's
-// final probabilities: the modes into the first partition, the
+// Writing the file reads the spool and codes it with the frame's final
+// probabilities: the modes into the first partition, the
 // coefficients of every nParts-th row into each token partition. Each
 // partition is coded on its own, at the same time as the others when there
 // are helpers, which is what a row's contexts in the spool are for.
@@ -55,45 +51,6 @@ func walkBlocks(i4 bool, up, left *mbCtx, visit func(plane, first, ctx, n int) b
 	up.nzMask, left.nzMask = unz, lnz
 }
 
-// boolDec is the boolean arithmetic decoder (the decoder's partition
-// reader), reading the spool through a buffer.
-type boolDec struct {
-	sp       *store
-	off, end int64
-	buf      []byte
-	r, n     int
-	err      error
-
-	// As libwebp's VP8BitReader: value holds bits+8 bits of the stream
-	// not yet read (bits goes below 0 when fewer than 8 are left, and
-	// value is then refilled with 56 bits at a time), and rangeM1 is the
-	// range less 1.
-	value   uint64
-	bits    int
-	rangeM1 uint32
-}
-
-// init reads bytes off..end of sp.
-func (d *boolDec) init(sp *store, off, end int64, buf []byte) {
-	*d = boolDec{sp: sp, off: off, end: end, buf: buf, rangeM1: 254, bits: -8}
-}
-
-// readModes reads a macroblock's entry in a row's modes stream: modes holds
-// the sixteen 4x4 modes when i4 is set and the 16x16 mode in modes[0]
-// otherwise.
-func readModes(d *boolDec, modes *[16]uint8) (skip, i4 bool, uvMode uint8) {
-	skip = d.readBit(128)
-	i4 = d.readBit(128)
-	if i4 {
-		for i := range modes {
-			modes[i] = d.readUint(4)
-		}
-	} else {
-		modes[0] = d.readUint(2)
-	}
-	return skip, i4, d.readUint(2)
-}
-
 // setPreds leaves a macroblock's luma modes for the macroblocks below and
 // to the right.
 func setPreds(up, left *mbCtx, i4 bool, modes *[16]uint8) {
@@ -104,154 +61,6 @@ func setPreds(up, left *mbCtx, i4 bool, modes *[16]uint8) {
 			up.pred[i], left.pred[i] = modes[0], modes[0]
 		}
 	}
-}
-
-func (d *boolDec) fill() {
-	d.r, d.n = 0, 0
-	k := int(min(int64(len(d.buf)), d.end-d.off))
-	if k <= 0 || d.err != nil {
-		return
-	}
-	n, err := d.sp.ReadAt(d.buf[:k], d.off)
-	if n < k {
-		if err == nil {
-			err = io.ErrUnexpectedEOF
-		}
-		d.err = err
-		return
-	}
-	d.off += int64(n)
-	d.n = n
-}
-
-// load adds 56 bits to value, or 8 near the end of the buffer.
-func (d *boolDec) load() {
-	if d.r+8 <= d.n {
-		d.value = d.value<<56 | binary.BigEndian.Uint64(d.buf[d.r:])>>8
-		d.r += 7
-		d.bits += 56
-		return
-	}
-	if d.r == d.n {
-		d.fill()
-	}
-	var b uint64 // past the end the stream continues with zeros
-	if d.r < d.n {
-		b = uint64(d.buf[d.r])
-		d.r++
-	}
-	d.value = d.value<<8 | b
-	d.bits += 8
-}
-
-// readBit reads a bit whose probability of being 0 is prob/256, as
-// libwebp's VP8GetBit does.
-func (d *boolDec) readBit(prob uint8) bool {
-	rng := d.rangeM1
-	if d.bits < 0 {
-		d.load()
-	}
-	pos := uint(d.bits) & 63
-	split := rng * uint32(prob) >> 8
-	bit := uint32(d.value>>pos) > split
-	if bit {
-		rng -= split
-		d.value -= uint64(split+1) << pos
-	} else {
-		rng = split + 1
-	}
-	shift := 7 ^ (31 - bits.LeadingZeros32(rng))
-	d.rangeM1 = rng<<shift - 1
-	d.bits -= shift
-	return bit
-}
-
-func (d *boolDec) readUint(n int) uint8 {
-	var v uint8
-	for ; n > 0; n-- {
-		v <<= 1
-		if d.readBit(128) {
-			v |= 1
-		}
-	}
-	return v
-}
-
-// getCoeffs is the inverse of putCoeffs: it reads one block into lv (scan
-// order) and returns the position of its last non-zero coefficient, or -1.
-func getCoeffs(d *boolDec, pr *[nBand][nContext][nProb]uint8, first, ctx int, lv *[16]int16) int {
-	n := first
-	p := &pr[bands[n]][ctx]
-	if !d.readBit(p[0]) {
-		return -1
-	}
-	last := -1
-	for n < 16 {
-		n++
-		if !d.readBit(p[1]) {
-			lv[n-1] = 0
-			p = &pr[bands[n]][0]
-			continue
-		}
-		v := 1
-		if !d.readBit(p[2]) {
-			p = &pr[bands[n]][1]
-		} else {
-			switch {
-			case !d.readBit(p[3]):
-				v = 2
-				if d.readBit(p[4]) {
-					v = 3
-					if d.readBit(p[5]) {
-						v = 4
-					}
-				}
-			case !d.readBit(p[6]):
-				if !d.readBit(p[7]) {
-					v = 5
-					if d.readBit(159) {
-						v = 6
-					}
-				} else {
-					v = 7
-					if d.readBit(165) {
-						v += 2
-					}
-					if d.readBit(145) {
-						v++
-					}
-				}
-			default:
-				cat := 0
-				if d.readBit(p[8]) {
-					cat = 2
-					if d.readBit(p[10]) {
-						cat = 3
-					}
-				} else if d.readBit(p[9]) {
-					cat = 1
-				}
-				v = 0
-				for i, nb := 0, catBits[cat]; i < nb; i++ {
-					v <<= 1
-					if d.readBit(cat3456[cat][i]) {
-						v |= 1
-					}
-				}
-				v += 3 + 8<<uint(cat)
-			}
-			p = &pr[bands[n]][2]
-		}
-		if d.readBit(128) {
-			v = -v
-		}
-		lv[n-1] = int16(v)
-		last = n - 1
-		if n == 16 || !d.readBit(p[0]) {
-			break
-		}
-	}
-	return last
 }
 
 // frameFilter is the frame's loop filter level. With segments it only
@@ -390,12 +199,12 @@ func (e *encoder) writeModes(ioBuf, readBuf []byte) error {
 	}
 	var modes [16]uint8
 	for r := range e.rows {
-		var d boolDec
+		var d bitIn
 		d.init(e.spool, e.rows[r].modes, e.rows[r].coeffs, readBuf)
 		var left mbCtx
 		for x := range e.up {
 			up := &e.up[x]
-			skip, i4, uvMode := readModes(&d, &modes)
+			skip, i4, uvMode := d.modes(&modes)
 			if e.updateMap {
 				s := e.segMap[r*e.mbw+x]
 				if mw.putBit(s >= 2, e.segProb[0]); s >= 2 {
@@ -431,12 +240,12 @@ func (e *encoder) writeTokens(part int, ioBuf []byte, readBufs [2][]byte, ctxs [
 		if _, err := e.spool.ReadAt(ctxs, sp.ctxs); err != nil {
 			return err
 		}
-		var md, cd boolDec
+		var md, cd bitIn
 		md.init(e.spool, sp.modes, sp.coeffs, readBufs[0])
 		cd.init(e.spool, sp.coeffs, sp.end, readBufs[1])
 		var left mbCtx
 		for x := 0; x < e.mbw; x++ {
-			skip, i4, _ := readModes(&md, &modes)
+			skip, i4, _ := md.modes(&modes)
 			up := mbCtx{nzMask: ctxs[2*x], nzY16: ctxs[2*x+1]}
 			walkBlocks(i4, &up, &left, func(plane, first, ctx, n int) bool {
 				if skip {
@@ -447,7 +256,7 @@ func (e *encoder) writeTokens(part int, ioBuf []byte, readBufs [2][]byte, ctxs [
 					}
 					return false
 				}
-				last := getCoeffs(&cd, &defaultTokenProb[plane], first, ctx, &lv)
+				last := cd.block(first, &lv)
 				putCoeffs(&bw, &e.probs[plane], first, ctx, last, &lv)
 				return last >= 0
 			})

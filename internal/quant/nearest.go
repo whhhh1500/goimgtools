@@ -1,7 +1,9 @@
 package quant
 
 import (
+	"encoding/binary"
 	"image/color"
+	"math/bits"
 
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
@@ -28,6 +30,7 @@ import (
 // cells concerned are searched in full instead; the result is the same.
 type searcher struct {
 	pal      [][4]int32
+	short    [][4]int16               // pal, for the SIMD passes
 	slabs    [alphaSlabs + 1][]uint32 // per cell: list position<<9 | length; 0 = not computed
 	side     [alphaSlabs + 1]int32    // cells per colour axis
 	denied   [alphaSlabs + 1]bool
@@ -48,6 +51,9 @@ const (
 
 func newSearcher(pal [][4]int32, budget *pipeline.Budget) *searcher {
 	s := &searcher{pal: pal, budget: budget}
+	if useSIMD {
+		s.short = shortPalette(pal)
+	}
 	for sl := range s.side {
 		s.side[sl] = fullSide
 		if sl < alphaSlabs {
@@ -68,6 +74,10 @@ func (s *searcher) release() {
 
 // brute searches the whole palette.
 func (s *searcher) brute(t0, t1, t2, t3 int32) int {
+	if len(s.short) > 0 {
+		var d [256]int32
+		return nearestSIMD(&s.short[0], &[4]int16{int16(t0), int16(t1), int16(t2), int16(t3)}, len(s.short), &d)
+	}
 	best, bi := int32(1<<31-1), 0
 	for j := range s.pal {
 		q := &s.pal[j]
@@ -134,6 +144,45 @@ func (s *searcher) nearest(t0, t1, t2, t3 int32) int {
 	return bi
 }
 
+// within has a bit set for each entry whose smallest possible distance to a
+// point of the cell from lo to hi is not above the smallest of the largest
+// possible ones.
+func (s *searcher) within(lo, hi *[4]int32) (in [4]uint64) {
+	var near [256]int32
+	if len(s.short) > 0 {
+		var set [32]uint8
+		var l, h [4]int16
+		for i := range l {
+			l[i], h[i] = int16(lo[i]), int16(hi[i])
+		}
+		cellSIMD(&s.short[0], &l, &h, len(s.short), &near, &set)
+		for i := range in {
+			in[i] = binary.LittleEndian.Uint64(set[8*i:])
+		}
+		return in
+	}
+	bound := int32(1<<31 - 1)
+	for j := range s.pal {
+		q := &s.pal[j]
+		var dn, df int32
+		for i := 0; i < 4; i++ {
+			// Of the two, the larger is the way to the far side; the
+			// smaller is less than 0 outside.
+			a, b := q[i]-lo[i], hi[i]-q[i]
+			df += sq(max(a, b))
+			dn += sq(min(a, b, 0))
+		}
+		near[j] = dn
+		bound = min(bound, df)
+	}
+	for j := range s.pal {
+		if near[j] <= bound {
+			in[j>>6] |= 1 << (j & 63)
+		}
+	}
+	return in
+}
+
 // fill computes the list of cell c of slab sl and returns its reference,
 // or 0 when there is no room to keep it.
 func (s *searcher) fill(sl int, c [3]int32) uint32 {
@@ -156,23 +205,7 @@ func (s *searcher) fill(sl int, c [3]int32) uint32 {
 		lo[3] = int32(sl) << cellShift
 		hi[3] = min(lo[3]+1<<cellShift-1, maxA-1)
 	}
-	var near [256]int32
-	bound := int32(1<<31 - 1)
-	for j := range s.pal {
-		q := &s.pal[j]
-		var dn, df int32
-		for i := 0; i < 4; i++ {
-			a, b := q[i]-lo[i], hi[i]-q[i]
-			if a < 0 {
-				dn += a * a
-			} else if b < 0 {
-				dn += b * b
-			}
-			df += sq(max(a, -a, b, -b))
-		}
-		near[j] = dn
-		bound = min(bound, df)
-	}
+	in := s.within(&lo, &hi)
 	// Of those, drop the ones that are further than the entry nearest to
 	// the middle of the cell at every point of the cell. Being nearer to
 	// one point than to another is a half-space, so it holds for the whole
@@ -180,19 +213,16 @@ func (s *searcher) fill(sl int, c [3]int32) uint32 {
 	// which is linear, is largest.
 	var list [256]uint8
 	k, mid, midDist := 0, 0, int32(1<<31-1)
-	for j := range s.pal {
-		if near[j] > bound {
-			continue
-		}
-		list[k] = uint8(j)
-		k++
-		q := &s.pal[j]
-		var d int32
-		for i := 0; i < 4; i++ {
-			d += sq(q[i] - (lo[i]+hi[i])/2)
-		}
-		if d < midDist {
-			mid, midDist = j, d
+	at := [4]int32{(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2, (lo[3] + hi[3]) / 2}
+	for b, w := range in {
+		for ; w != 0; w &= w - 1 {
+			j := b<<6 + bits.TrailingZeros64(w)
+			list[k] = uint8(j)
+			k++
+			q := &s.pal[j]
+			if d := sq(q[0]-at[0]) + sq(q[1]-at[1]) + sq(q[2]-at[2]) + sq(q[3]-at[3]); d < midDist {
+				mid, midDist = j, d
+			}
 		}
 	}
 	m := &s.pal[mid]
@@ -221,7 +251,8 @@ func (s *searcher) fill(sl int, c [3]int32) uint32 {
 			return 0
 		}
 		s.reserved += poolChunk
-		s.pool = append(s.pool, make([]uint8, 0, poolChunk))
+		// (Lists are read eight entries at a time, past their ends.)
+		s.pool = append(s.pool, make([]uint8, 0, poolChunk+8))
 	}
 	last := &s.pool[len(s.pool)-1]
 	pos := uint32(len(s.pool)-1)<<16 | uint32(len(*last))
@@ -236,8 +267,9 @@ type mapper struct {
 	first    int       // index of the first opaque entry
 	pal      [][4]int32
 	dither   bool
-	trans    uint8      // index of the fully transparent entry, if any
-	limit    int32      // largest error passed on to a pixel, per channel
+	trans    uint8 // index of the fully transparent entry, if any
+	limit    int32 // largest error passed on to a pixel, per channel
+	shares   *[8*2*255 + 1]uint32
 	cur, nxt [][4]int32 // Floyd-Steinberg error of this row and the next, times 16
 }
 
@@ -290,6 +322,7 @@ func newMapper(pal []color.NRGBA, w int, dither bool, budget *pipeline.Budget) *
 			l += colorScale
 		}
 		m.limit = max(l, 16*colorScale)
+		m.shares = shares()
 	}
 	return m
 }
@@ -327,6 +360,10 @@ func clampTo(v, lo, hi int32) int32 { return min(max(v, lo), hi) }
 func activity(act []uint16, prev, cur, next []byte) {
 	w := len(act)
 	for x := 0; x < w; x++ {
+		if n := (w - 1 - x) &^ 7; x == 1 && useSIMD && n > 0 {
+			activitySIMD(&act[x], &prev[4*x], &cur[4*x], &next[4*x], n)
+			x += n
+		}
 		i := 4 * x
 		l, r := max(i-4, 0), min(i+4, 4*w-4)
 		var a int
@@ -387,6 +424,13 @@ func (m *mapper) row(src, dst []byte, act []uint16, y int) {
 	}
 	for i := 0; i < w; i, x = i+1, x+dir {
 		p := src[4*x : 4*x+4 : 4*x+4]
+		if p[3] == 255 {
+			n := m.run(src, dst, act, x, dir, w-i)
+			if i, x = i+n, x+n*dir; i == w {
+				break
+			}
+			p = src[4*x : 4*x+4 : 4*x+4]
+		}
 		if p[3] == 0 {
 			// Fully transparent stays fully transparent; the error that
 			// reached this pixel is dropped.

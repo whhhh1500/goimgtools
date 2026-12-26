@@ -522,7 +522,7 @@ func (s *stream) openBlock(i, j int) (err error) {
 	case cLZW:
 		sr := io.NewSectionReader(d.r, offset, n)
 		if s.lz == nil {
-			s.lz = lzw.NewReader(sr, lzw.MSB, 8)
+			s.lz = lzw.NewReader(sr)
 		} else {
 			s.lz.Reset(sr)
 		}

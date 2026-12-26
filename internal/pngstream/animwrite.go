@@ -13,6 +13,7 @@ import (
 	"math"
 	"sort"
 
+	"github.com/whhhh1500/goimgtools/internal/picstore"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
@@ -49,8 +50,8 @@ type apngEncoder struct {
 	env       *pipeline.Env
 	o         AnimOptions
 	w, h      int
-	store     *pipeline.Spill   // the pictures, NRGBA, one after another
-	prev, cur *pipeline.Scratch // the picture before, this one (NRGBA)
+	store     *pipeline.Spill // the pictures, NRGBA, one after another
+	prev, cur *picstore.Store // the picture before, this one (NRGBA)
 	frames    []apngFrame
 	opaque    bool
 	colors    map[uint32]int // up to 256 colours and how often each is used; nil past that
@@ -93,11 +94,11 @@ func EncodeAnimation(w io.Writer, env *pipeline.Env, o AnimOptions, next func() 
 	e.kept.blk = int(min(zBlockBytes, (4*int64(e.w)+1)*int64(e.h)))
 	defer e.close()
 	size := int64(e.w) * int64(e.h) * 4
-	if e.prev, err = pipeline.NewScratch(env, size); err != nil {
+	if e.prev, err = picstore.New(env, size); err != nil {
 		src.Close()
 		return err
 	}
-	if e.cur, err = pipeline.NewScratch(env, size); err != nil {
+	if e.cur, err = picstore.New(env, size); err != nil {
 		src.Close()
 		return err
 	}
@@ -118,7 +119,7 @@ func EncodeAnimation(w io.Writer, env *pipeline.Env, o AnimOptions, next func() 
 }
 
 func (e *apngEncoder) close() {
-	for _, s := range []*pipeline.Scratch{e.prev, e.cur} {
+	for _, s := range []*picstore.Store{e.prev, e.cur} {
 		if s != nil {
 			s.Close()
 		}
@@ -372,10 +373,10 @@ func (e *apngEncoder) write(w io.Writer) error {
 	e.prev.Close()
 	e.cur.Close()
 	e.prev, e.cur = nil, nil
-	if e.prev, err = pipeline.NewScratch(e.env, size); err != nil {
+	if e.prev, err = picstore.New(e.env, size); err != nil {
 		return err
 	}
-	if e.cur, err = pipeline.NewScratch(e.env, size); err != nil {
+	if e.cur, err = picstore.New(e.env, size); err != nil {
 		return err
 	}
 	seq := uint32(0)

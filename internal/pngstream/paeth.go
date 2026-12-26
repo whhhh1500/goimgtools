@@ -69,6 +69,19 @@ func paethOf(a, b, c int) int {
 // whole row and then the next, so that each step waits for the one before.
 func filterPaeth(cdat, pdat []byte, bytesPerPixel int) {
 	n := min(len(cdat), len(pdat))
+	if unfilterSIMD && (bytesPerPixel == 3 || bytesPerPixel == 4) && n >= 64 {
+		// The first pixel in Go, then as many as leave eight bytes to read.
+		bpp := bytesPerPixel
+		for j := range bpp {
+			cdat[j] += pdat[j]
+		}
+		k := (n - bpp - 8) / bpp
+		paethSIMD(&cdat[bpp], &pdat[bpp], bpp, k)
+		for j := bpp + k*bpp; j < n; j++ {
+			cdat[j] += uint8(paethOf(int(cdat[j-bpp]), int(pdat[j]), int(pdat[j-bpp])))
+		}
+		return
+	}
 	switch bytesPerPixel {
 	case 3:
 		var a0, a1, a2, c0, c1, c2 int
@@ -102,5 +115,36 @@ func filterPaeth(cdat, pdat []byte, bytesPerPixel int) {
 		for j := bytesPerPixel; j < n; j++ {
 			cdat[j] += uint8(paethOf(int(cdat[j-bytesPerPixel]), int(pdat[j]), int(pdat[j-bytesPerPixel])))
 		}
+	}
+}
+
+// filterUp undoes the Up filter: pdat is the row above.
+func filterUp(cdat, pdat []byte) {
+	pdat = pdat[:len(cdat)]
+	i := 0
+	if n := len(cdat) &^ 31; unfilterSIMD && n > 0 {
+		upSIMD(&cdat[0], &pdat[0], n)
+		i = n
+	}
+	for ; i < len(cdat); i++ {
+		cdat[i] += pdat[i]
+	}
+}
+
+// filterAverage undoes the Average filter.
+func filterAverage(cdat, pdat []byte, bpp int) {
+	pdat = pdat[:len(cdat)]
+	// The first pixel has nothing to its left.
+	for i := range min(bpp, len(cdat)) {
+		cdat[i] += pdat[i] / 2
+	}
+	i := bpp
+	if unfilterSIMD && (bpp == 3 || bpp == 4) && len(cdat) >= 64 {
+		n := (len(cdat) - bpp - 8) / bpp
+		avgSIMD(&cdat[bpp], &pdat[bpp], bpp, n)
+		i += n * bpp
+	}
+	for ; i < len(cdat); i++ {
+		cdat[i] += uint8((int(cdat[i-bpp]) + int(pdat[i])) / 2)
 	}
 }

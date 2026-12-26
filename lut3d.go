@@ -4,12 +4,12 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
-	"image"
 	"io"
 	"math"
 	"strconv"
 	"strings"
 
+	"github.com/whhhh1500/goimgtools/internal/ops"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
@@ -21,18 +21,15 @@ import (
 // from a function by NewLUT3D, and applied by ColorLUT.
 type LUT3D struct {
 	size  int
-	table []int16 // size^3 colours of three, red changing fastest; see lutScale
+	table []int16 // size^3 colours of three, red changing fastest; see lutPrecision
 }
 
 const (
 	// A side of 2 to 65 points, as Pillow's Color3DLUT has it: 65 points
 	// are 1.6MB.
 	lutMaxSize = 65
-	// The arithmetic of Pillow's ColorLUT.c: values in the table are in
-	// 1/64 of a level; a position between two points is in 1/32768.
-	lutPrecision = 6
-	lutScaleBits = 18
-	lutShiftBits = 15
+	// Values in the table are in 1/64 of a level.
+	lutPrecision = ops.CubePrecision
 )
 
 // Size is the number of points along each side of the cube.
@@ -65,7 +62,7 @@ func NewLUT3D(size int, f func(r, g, b float64) (float64, float64, float64)) (*L
 	if f == nil {
 		return nil, errors.New("goimgtools: NewLUT3D needs a function")
 	}
-	l := &LUT3D{size: size, table: make([]int16, 3*size*size*size)}
+	l := &LUT3D{size: size, table: make([]int16, 3*size*size*size, 3*size*size*size+ops.CubeSpare)}
 	i := 0
 	top := float64(size - 1)
 	for b := 0; b < size; b++ {
@@ -127,7 +124,7 @@ func ParseCube(r io.Reader) (*LUT3D, error) {
 			if size < 2 || size > lutMaxSize {
 				return bad("%d points a side, 2 to %d are read", size, lutMaxSize)
 			}
-			l = &LUT3D{size: size, table: make([]int16, 3*size*size*size)}
+			l = &LUT3D{size: size, table: make([]int16, 3*size*size*size, 3*size*size*size+ops.CubeSpare)}
 			continue
 		case "DOMAIN_MIN", "DOMAIN_MAX", "LUT_3D_INPUT_RANGE":
 			if key == "LUT_3D_INPUT_RANGE" {
@@ -192,48 +189,5 @@ func (o lutOp) apply(src pipeline.Source, r *run) (pipeline.Source, error) {
 	if r.sizeOnly {
 		return src, nil
 	}
-	size, table := o.l.size, o.l.table
-	// How far along the cube a level is, in 1/2^18 of a step: not rounded,
-	// so that level 255 stays below the last point (as Pillow has it).
-	scale := uint32(float64(size-1) / 255.0 * (1 << lutScaleBits))
-	row, plane := 3*size, 3*size*size
-	mix := func(a, b []int16, shift int32) [3]int32 {
-		k := 1<<lutShiftBits - shift
-		return [3]int32{
-			int32(int16((int32(a[0])*k + int32(b[0])*shift) >> lutShiftBits)),
-			int32(int16((int32(a[1])*k + int32(b[1])*shift) >> lutShiftBits)),
-			int32(int16((int32(a[2])*k + int32(b[2])*shift) >> lutShiftBits)),
-		}
-	}
-	mix2 := func(a, b [3]int32, shift int32) [3]int32 {
-		k := 1<<lutShiftBits - shift
-		return [3]int32{
-			int32(int16((a[0]*k + b[0]*shift) >> lutShiftBits)),
-			int32(int16((a[1]*k + b[1]*shift) >> lutShiftBits)),
-			int32(int16((a[2]*k + b[2]*shift) >> lutShiftBits)),
-		}
-	}
-	clip := func(v int32) uint8 {
-		v = (v + 1<<(lutPrecision-1)) >> lutPrecision
-		return uint8(max(0, min(v, 255)))
-	}
-	return pipeline.Map(src, func(s *image.NRGBA) error {
-		b := s.Rect
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			px := s.Pix[s.PixOffset(b.Min.X, y):][:4*b.Dx()]
-			for i := 0; i+3 < len(px); i += 4 {
-				i1, i2, i3 := uint32(px[i])*scale, uint32(px[i+1])*scale, uint32(px[i+2])*scale
-				s1 := int32(i1 & (1<<lutScaleBits - 1) >> (lutScaleBits - lutShiftBits))
-				s2 := int32(i2 & (1<<lutScaleBits - 1) >> (lutScaleBits - lutShiftBits))
-				s3 := int32(i3 & (1<<lutScaleBits - 1) >> (lutScaleBits - lutShiftBits))
-				at := 3*int(i1>>lutScaleBits) + row*int(i2>>lutScaleBits) + plane*int(i3>>lutScaleBits)
-				t := table[at : at+plane+row+6]
-				left := mix2(mix(t[0:], t[3:], s1), mix(t[row:], t[row+3:], s1), s2)
-				right := mix2(mix(t[plane:], t[plane+3:], s1), mix(t[plane+row:], t[plane+row+3:], s1), s2)
-				v := mix2(left, right, s3)
-				px[i], px[i+1], px[i+2] = clip(v[0]), clip(v[1]), clip(v[2])
-			}
-		}
-		return nil
-	}), nil
+	return ops.Cube(src, o.l.size, o.l.table)
 }

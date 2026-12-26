@@ -197,9 +197,54 @@ func (s *kernelStage) put(d []uint8, i int, ss float32, c uint8) {
 	d[i] = v
 }
 
+// simd makes a row of either filter with SIMD, the rows of the window in
+// the order of the kernel's; false when there is none or the row is short.
+func (s *kernelStage) simd(d, cur []uint8, rows ...[]uint8) bool {
+	r := s.size / 2
+	n := 4 * (s.w - 2*r) // bytes
+	if !useWindowSIMD || n < 8 || s.f-s.f != 0 {
+		return false
+	}
+	alpha := uint32(0)
+	if s.chans == 3 {
+		alpha = 0xff000000
+	}
+	var at [5]*uint8
+	run := func(o, n int) {
+		for i, row := range rows {
+			at[i] = &row[o : o+n+8*r][0]
+		}
+		kernelTapsSIMD(&d[o+4*r : o+n+4*r][0], &cur[o+4*r], &at[0], &s.k[0], s.size, n, s.offset, alpha)
+	}
+	run(0, n&^7)
+	if n&7 != 0 {
+		run(n-8, 8) // the last pixel with the one before it again
+	}
+	if s.blend && s.f != 0 {
+		blendRow(d, cur, s.f)
+	}
+	return true
+}
+
+// blendRow blends the levels of d to those of c by f.
+func blendRow(d, c []uint8, f float32) {
+	n := 0
+	if useWindowSIMD {
+		if n = len(d) &^ 7; n > 0 {
+			blendSIMD(&d[0], &c[:len(d)][0], f, n)
+		}
+	}
+	for i := n; i < len(d); i++ {
+		d[i] = blend(d[i], c[i], f)
+	}
+}
+
 // row3 is a row of the 3 × 3 filter: below is the row the first row of the
 // kernel weighs.
 func (s *kernelStage) row3(d, cur, below, above []uint8) {
+	if s.simd(d, cur, below, cur, above) {
+		return
+	}
 	k := s.k
 	for x := 1; x < s.w-1; x++ {
 		for c := 0; c < s.chans; c++ {
@@ -218,6 +263,9 @@ func (s *kernelStage) row3(d, cur, below, above []uint8) {
 
 // row5 is a row of the 5 × 5 filter, the rows from two below to two above.
 func (s *kernelStage) row5(d, b2, b1, cur, a1, a2 []uint8) {
+	if s.simd(d, cur, b2, b1, cur, a1, a2) {
+		return
+	}
 	k := s.k
 	for x := 2; x < s.w-2; x++ {
 		for c := 0; c < s.chans; c++ {

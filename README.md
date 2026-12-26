@@ -117,7 +117,7 @@ goimgtools batch -resize 1920x1920 -no-enlarge -quality 80 -format jpeg in_dir o
 | PDF | Written as the image is read: a page the size of the image at its resolution, lossless (a JPEG as it is) or JPEG with a quality, transparency as a soft mask, colour profile |
 | Netpbm | Text or binary, any maximum, as Pillow scales it, PAM with transparency: rows read by file offset; written as PGM or PPM, Pillow's bytes |
 
-Staged data is kept in memory up to 1/8 of the memory limit (8MB by default); beyond that it is written to temporary files, which are deleted after use. The WebP encoders are the exception: what they stage of a large picture goes to a temporary file at once, whatever the limit. So does what `ToBytes` collects beyond 1MB (or 1/64 of the limit, where that is more).
+Staged data is kept in memory up to 1/32 of the memory limit (2MB by default); beyond that it is written to temporary files, which are deleted after use (where none can be made it stays in memory, as far as the limit goes). The WebP encoders are the exception: what they stage of a large picture goes to a temporary file at once, whatever the limit. So does what `ToBytes` collects beyond 1MB (or 1/64 of the limit, where that is more).
 
 </details>
 

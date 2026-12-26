@@ -27,10 +27,10 @@ type mbCoder struct {
 	cuv    [2]candUV
 
 	// What the row decided: the modes and the coefficients, each its own
-	// arithmetic-coded stream, and the contexts found above each
+	// stream of bits (spoolbits.go), and the contexts found above each
 	// macroblock, which decoding the coefficients again needs.
 	modes, coeffs rowBuf
-	mw, cw        boolEnc
+	mw, cw        bitOut
 	ctxs          []byte
 	ioBufs        [2][]byte
 
@@ -98,11 +98,10 @@ func (c *mbCoder) startRow(costs *costTables, grant int64) {
 
 // finishRow ends the row's streams.
 func (c *mbCoder) finishRow() error {
-	if _, err := c.mw.finish(); err != nil {
+	if err := c.mw.finish(); err != nil {
 		return err
 	}
-	_, err := c.cw.finish()
-	return err
+	return c.cw.finish()
 }
 
 // prepare loads the borders of the workspace for macroblock (mbx, mby): the
@@ -572,25 +571,19 @@ func (c *mbCoder) emitMB(mbx int, up *mbCtx, i4 bool, c16 *cand16, uv *candUV) (
 		skip = skip && l < 0
 	}
 
-	mw := &c.mw
-	mw.putBit(skip, 128)
-	mw.putBit(i4, 128)
 	if i4 {
-		for _, m := range c.c4.modes {
-			mw.putUint(uint32(m), 4)
-		}
+		c.mw.spoolModes(skip, true, &c.c4.modes, uv.mode)
 		for i := 0; i < 4; i++ {
 			up.pred[i] = c.c4.modes[12+i]
 			c.left.pred[i] = c.c4.modes[4*i+3]
 		}
 		c.usedI4++
 	} else {
-		mw.putUint(uint32(c16.mode), 2)
+		c.mw.spoolModes(skip, false, &[16]uint8{c16.mode}, uv.mode)
 		for i := 0; i < 4; i++ {
 			up.pred[i], c.left.pred[i] = c16.mode, c16.mode
 		}
 	}
-	mw.putUint(uint32(uv.mode), 2)
 
 	// The contexts from above, which the coefficients are coded with.
 	c.ctxs[2*mbx], c.ctxs[2*mbx+1] = up.nzMask, up.nzY16
@@ -617,7 +610,7 @@ func (c *mbCoder) emitMB(mbx int, up *mbCtx, i4 bool, c16 *cand16, uv *candUV) (
 		if skip {
 			return false
 		}
-		putCoeffs(&c.cw, &defaultTokenProb[plane], first, ctx, last, b)
+		c.cw.spoolBlock(first, last, b)
 		return last >= 0
 	})
 	return skip

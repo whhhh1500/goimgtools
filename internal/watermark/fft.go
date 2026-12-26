@@ -89,32 +89,77 @@ func fft2Par(a []complex64, h, w int, inverse bool, par Parallel) {
 // fftCols is how many columns fft2 copies out at a time.
 const fftCols = 8
 
+// rowsAt and colsAt transform fftCols rows of a (rows of w) from y on, or
+// columns from x on, by way of buf, fftCols to each of a line's numbers.
+func (p *fftPlan) rowsAt(a, buf []complex64, y, w int, inverse bool) {
+	const n = fftCols
+	a, buf = a[y*w:][:n*w], buf[:n*w]
+	rowsInSIMD(&buf[0], &a[0], 8*w, &p.rev[0], w)
+	lanesSIMD(&buf[0], w, &p.tw[0], inverse)
+	turnSIMD(&a[0], &buf[0], 8*w, 8*n, 8*4, 4*8*n, w/4)
+	turnSIMD(&a[4*w], &buf[4], 8*w, 8*n, 8*4, 4*8*n, w/4)
+}
+
+func (p *fftPlan) colsAt(a, buf []complex64, x, h, w int, inverse bool) {
+	const n = fftCols
+	for y, r := range p.rev[:h] {
+		*(*[n]complex64)(buf[int(r)*n:]) = *(*[n]complex64)(a[y*w+x:])
+	}
+	lanesSIMD(&buf[0], h, &p.tw[0], inverse)
+	for y := range h {
+		*(*[n]complex64)(a[y*w+x:]) = *(*[n]complex64)(buf[y*n:])
+	}
+}
+
 // fft2With is fft2Par with col for the columns when one share is done at a
 // time (fftCols times h at least; nil, or shorter: its own).
 func fft2With(a []complex64, h, w int, inverse bool, par Parallel, col []complex64) {
-	const cols = fftCols // columns copied out at a time
-	const blocks = 8     // of them a share at a time
+	const cols = fftCols
 	// One share at a time, they take turns with one buffer.
 	var one []complex64
 	if par == nil {
 		if cap(col) >= cols*h {
 			one = col[:cols*h]
 		} else {
-			one = make([]complex64, cols*h)
+			one = make([]complex64, cols*max(h, w))
 		}
-		par = func(n int, fn func(i int)) {
-			for i := range n {
-				fn(i)
-			}
-		}
+		par = inTurn
 	}
-	pw, ph := planOf(w), planOf(h)
+	pw := planOf(w)
+	simd := useSIMD && w >= cols && h >= cols
 	const rows = 32 // rows a share at a time
 	par((h+rows-1)/rows, func(i int) {
+		if simd {
+			buf := one
+			if cap(buf) < cols*w {
+				buf = make([]complex64, cols*w)
+			}
+			for y := i * rows; y < min(h, (i+1)*rows); y += cols {
+				pw.rowsAt(a, buf[:cols*w], y, w, inverse)
+			}
+			return
+		}
 		for y := i * rows; y < min(h, (i+1)*rows); y++ {
 			pw.transform(a[y*w:], inverse)
 		}
 	})
+	columns(a, h, w, inverse, par, one)
+	if inverse {
+		s := 1 / float32(h*w)
+		for i, v := range a {
+			a[i] = complex(real(v)*s, imag(v)*s)
+		}
+	}
+}
+
+// columns transforms the columns of a, h rows of w, shared out by par, by
+// way of one when that is not nil (fftCols times h, for one share at a
+// time).
+func columns(a []complex64, h, w int, inverse bool, par Parallel, one []complex64) {
+	const cols = fftCols // columns copied out at a time
+	const blocks = 8     // of them a share at a time
+	ph := planOf(h)
+	simd := useSIMD && w%cols == 0 && h >= cols
 	par((w+cols*blocks-1)/(cols*blocks), func(i int) {
 		buf := one
 		if buf == nil {
@@ -122,6 +167,10 @@ func fft2With(a []complex64, h, w int, inverse bool, par Parallel, col []complex
 		}
 		for x0 := i * cols * blocks; x0 < min(w, (i+1)*cols*blocks); x0 += cols {
 			n := min(cols, w-x0)
+			if simd {
+				ph.colsAt(a, buf, x0, h, w, inverse)
+				continue
+			}
 			for y := range h {
 				row := a[y*w+x0 : y*w+x0+n]
 				for c, v := range row {
@@ -139,12 +188,6 @@ func fft2With(a []complex64, h, w int, inverse bool, par Parallel, col []complex
 			}
 		}
 	})
-	if inverse {
-		s := 1 / float32(h*w)
-		for i, v := range a {
-			a[i] = complex(real(v)*s, imag(v)*s)
-		}
-	}
 }
 
 func pow2(n int) int { return 1 << bits.Len(uint(n-1)) }

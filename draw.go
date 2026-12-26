@@ -1,11 +1,13 @@
 package goimgtools
 
 import (
+	"encoding/binary"
 	"errors"
 	"image"
 	"image/color"
 	"math"
 
+	"github.com/whhhh1500/goimgtools/internal/pixels"
 	"github.com/whhhh1500/goimgtools/internal/raster"
 	"github.com/whhhh1500/goimgtools/internal/trig"
 	"github.com/whhhh1500/goimgtools/pipeline"
@@ -385,11 +387,7 @@ func (d drawOp) apply(src pipeline.Source, r *run) (pipeline.Source, error) {
 			sh.path.Render(cov, w, x0-b.Min.X, y0-b.Min.Y, w, h, &cells)
 			for yy := 0; yy < h; yy++ {
 				row := s.Pix[s.PixOffset(x0, y0+yy):]
-				for xx, c := range cov[yy*w : yy*w+w] {
-					if c != 0 {
-						over(row[4*xx:4*xx+4:4*xx+4], sh.c, uint32(c))
-					}
-				}
+				paintRow(row[:4*w], sh.c, cov[yy*w:yy*w+w])
 			}
 		}
 		return nil
@@ -411,6 +409,36 @@ func (d *drawSource) Close() error {
 	d.env.Budget.Release(d.held)
 	d.held = 0
 	return d.Source.Close()
+}
+
+// paintRow paints colour c over the pixels of row, each with its coverage:
+// where many in a row have the same, as inside a shape, together.
+func paintRow(row []uint8, c color.NRGBA, cov []uint8) {
+	for i := 0; i < len(cov); {
+		v := cov[i]
+		same, j := uint64(v)*0x0101010101010101, i+1
+		for j+8 <= len(cov) && binary.LittleEndian.Uint64(cov[j:]) == same {
+			j += 8
+		}
+		for j < len(cov) && cov[j] == v {
+			j++
+		}
+		px := row[4*i : 4*j]
+		i = j
+		if v == 0 {
+			continue
+		}
+		a := uint8((uint32(c.A)*uint32(v) + 127) / 255)
+		for len(px) > 0 {
+			if len(px) >= 32 && px[3] == 255 {
+				if px = pixels.Paint(px, [3]uint8{c.R, c.G, c.B}, a); len(px) == 0 {
+					break
+				}
+			}
+			over(px[:4:4], c, uint32(v))
+			px = px[4:]
+		}
+	}
 }
 
 // over paints colour c with coverage cov (0 to 255) over the non-premultiplied

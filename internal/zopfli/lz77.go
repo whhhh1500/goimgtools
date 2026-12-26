@@ -1,5 +1,10 @@
 package zopfli
 
+import (
+	"encoding/binary"
+	"math/bits"
+)
+
 // blockState is what the parse of a block of data shares (lz77.c): its
 // range and the longest match cache, if any.
 type blockState struct {
@@ -95,42 +100,34 @@ func (s *blockState) findLongestMatch(h *hash, data []byte, pos, size, limit int
 	if pos+limit > size {
 		limit = size - pos
 	}
-	arrayEnd := pos + limit
 	bestDist, bestLength := uint16(0), uint16(1)
 	chainCounter := maxChainHits
 
 	hhead, hprev, hval := h.head, h.prev, h.val
 	pp := uint16(hhead[hval])
 	p := hprev[pp]
-	var d uint32
-	if p < pp {
-		d = uint32(pp - p)
-	} else {
-		d = uint32(windowSize-int(p)) + uint32(pp)
+	d := uint32(pp-p) & windowMask
+	if p == pp {
+		d = windowSize
 	}
 	usingSecond := false
+	same := h.same[hpos]
+	// A longer match agrees at the byte after the best so far and the three
+	// before it. Zopfli looks at that one byte, which is the same by chance
+	// too often for the processor to guess, and then compares the matches,
+	// a byte at a time after the run of the same byte they start with.
+	var end []byte // of data, up to the byte after the best so far
+	var want uint32
 	for d < windowSize {
-		var cur uint16
-		if d > 0 {
-			scan, match := pos, pos-int(d)
-			if pos+int(bestLength) >= size || data[scan+int(bestLength)] == data[match+int(bestLength)] {
-				same0 := h.same[pos&windowMask]
-				if same0 > 2 && data[scan] == data[match] {
-					same1 := h.same[(pos-int(d))&windowMask]
-					same := min(same0, same1)
-					if int(same) > limit {
-						same = uint16(limit)
-					}
-					scan += int(same)
-					match += int(same)
-				}
-				for scan < arrayEnd && data[scan] == data[match] {
-					scan++
-					match++
-				}
-				cur = uint16(scan - pos)
-			}
-			if cur > bestLength {
+		match := pos - int(d)
+		var longer bool
+		if bestLength >= 3 {
+			longer = binary.LittleEndian.Uint32(end[len(end)-4-int(d):]) == want
+		} else {
+			longer = data[pos+int(bestLength)] == data[match+int(bestLength)]
+		}
+		if longer {
+			if cur := uint16(agree(data, pos, match, limit)); cur > bestLength {
 				if sublen != nil {
 					for j := bestLength + 1; j <= cur; j++ {
 						sublen[j] = uint16(d)
@@ -140,9 +137,13 @@ func (s *blockState) findLongestMatch(h *hash, data []byte, pos, size, limit int
 				if int(cur) >= limit {
 					break
 				}
+				if cur >= 3 {
+					end = data[:pos+int(cur)+1]
+					want = binary.LittleEndian.Uint32(end[len(end)-4:])
+				}
 			}
 		}
-		if !usingSecond && bestLength >= h.same[hpos] && h.val2 == int32(h.hashVal2[p]) {
+		if !usingSecond && bestLength >= same && h.val2 == int32(h.hashVal2[p]) {
 			usingSecond = true
 			hprev = h.prev2
 		}
@@ -151,11 +152,7 @@ func (s *blockState) findLongestMatch(h *hash, data []byte, pos, size, limit int
 		if p == pp {
 			break
 		}
-		if p < pp {
-			d += uint32(pp - p)
-		} else {
-			d += uint32(windowSize-int(p)) + uint32(pp)
-		}
+		d += uint32(pp-p) & windowMask
 		chainCounter--
 		if chainCounter <= 0 {
 			break
@@ -163,6 +160,22 @@ func (s *blockState) findLongestMatch(h *hash, data []byte, pos, size, limit int
 	}
 	s.storeInCache(pos, full, sublen, bestDist, bestLength)
 	return bestDist, bestLength
+}
+
+// agree returns how far, up to limit, data[p:] and data[m:] agree, m before
+// p.
+func agree(data []byte, p, m, limit int) int {
+	a, b := data[p:p+limit], data[m:m+limit]
+	l := 0
+	for ; l+8 <= len(a) && l+8 <= len(b); l += 8 {
+		if x := binary.LittleEndian.Uint64(a[l:]) ^ binary.LittleEndian.Uint64(b[l:]); x != 0 {
+			return l + bits.TrailingZeros64(x)>>3
+		}
+	}
+	for l < len(a) && l < len(b) && a[l] == b[l] {
+		l++
+	}
+	return l
 }
 
 // greedy makes a lazy-matching LZ77 parse of data[inStart:inEnd] into

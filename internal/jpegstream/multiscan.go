@@ -133,7 +133,7 @@ func (d *decoder) skipEntropy() error {
 // marker, making a cursor for each scan. It reports false, having read
 // nothing, if ra's bytes are not those Open's reader read. It stops at the
 // scan after maxCursors, or once the cursors and the tables they keep take
-// more than the share of the memory limit that may be staged, with s.rest
+// more than the share of the memory limit there is for them, with s.rest
 // set to read the rest from Open's reader.
 func (s *stream) planScans(ra io.ReaderAt, size int64) (bool, error) {
 	d := s.d
@@ -153,7 +153,7 @@ func (s *stream) planScans(ra io.ReaderAt, size int64) (bool, error) {
 		return false, nil
 	}
 	tables0 := d.tables
-	share := s.env.Budget.Limit() / pipeline.StagingShare
+	share := s.env.Budget.Limit() / 8 // what TryReserveWork may give
 	for {
 		off := d.offset()
 		s.held = int64(len(s.cursors))*cursorBytes + int64(d.tables-tables0)*tableBytes
@@ -205,7 +205,7 @@ func (s *stream) startScans() error {
 		row += int64(d.mxx*d.comp[i].h*d.comp[i].v) * (4*blockSize + 8)
 	}
 	need := row + s.held
-	if s.rest != nil || testNoStep || !s.env.Budget.TryReserve(need) {
+	if s.rest != nil || testNoStep || !s.env.Budget.TryReserveWork(need) {
 		return s.scanAll(s.cursors)
 	}
 	s.reserved += need

@@ -420,25 +420,38 @@ func longestMatch(d []byte, prev []uint16, i, ring int, mark uint8, maxLen, wind
 		return l, dist
 	}
 	far += int(prev[(ring-far)&m])
-	// A longer match agrees at the byte after the best so far.
-	if mark&markSecond != 0 && d[i-far+l] == d[i+l] {
-		if j := matchLen(d, i, i-far, 3, maxLen); j > l {
+	// A longer match agrees at the byte after the best so far and at the
+	// three before it (its first three when there is none yet): looked at
+	// together, for that one byte is the same by chance too often for the
+	// processor to guess.
+	at, want, mask := 0, load32(d, i), uint32(0xffffff)
+	if l >= 3 {
+		at, mask = l-3, 0xffffffff
+		want = load32(d, i+at)
+	}
+	if mark&markSecond != 0 && (load32(d, i-far+at)^want)&mask == 0 {
+		if j := matchLen(d, i, i-far, 0, maxLen); j > l {
 			l, dist = j, far
+			if l == maxLen {
+				return l, dist
+			}
+			at, mask = l-3, 0xffffffff
+			want = load32(d, i+at)
 		}
 	}
-	if mark&markMore == 0 || l == maxLen {
+	if mark&markMore == 0 {
 		return l, dist
 	}
-	cur := load32(d, i)
 	far += int(prev[(ring-far)&m])
 	for k := 2; k < chain; k++ {
-		// Most positions of a long chain do not agree at that byte.
-		if c := i - far; d[c+l] == d[i+l] && (load32(d, c)^cur)&0xffffff == 0 {
-			if j := matchLen(d, i, c, 3, maxLen); j > l {
+		if c := i - far; (load32(d, c+at)^want)&mask == 0 {
+			if j := matchLen(d, i, c, 0, maxLen); j > l {
 				l, dist = j, far
 				if l == maxLen {
 					break // none is longer
 				}
+				at, mask = l-3, 0xffffffff
+				want = load32(d, i+at)
 			}
 		}
 		step := int(prev[(ring-far)&m])

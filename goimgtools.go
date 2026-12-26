@@ -244,9 +244,12 @@ func (m *Image) framesLimit() int64 {
 // CPUs. Without it a run uses what SetDefaultThreads says, which is 1
 // unless the program changed it. With 2 the input is decoded on one core
 // while the other does the rest; with 3 the encoder gets a core of its own
-// as well; from 4 on, the cores beyond those three are shared by the
-// steps that can split their work: Resize, Blur, Sharpen, Modulate,
-// Rotate, JPEG encoding and PNG compression. The frames of an animated
+// as well; from 4 on, every core beyond the first is shared by decoding,
+// the encoder and the steps that can split their work (Resize, Blur,
+// Sharpen, Modulate, Rotate, JPEG encoding and PNG compression among
+// them), so that none waits while another has work left. An encoder that goes on once
+// the last row has been read (lossy WebP, a palette's, MinSSIM) has all n
+// then, from 2 on. The frames of an animated
 // WebP (Animated) are decoded and encoded on one core, so there every core
 // beyond the first is shared that way; so it is in the encoder of an
 // animated GIF, which starts once every frame has been read. However the
@@ -276,9 +279,9 @@ func (m *Image) threadCount() int {
 	return max(1, int(defaultThreads.Load()))
 }
 
-// helperCount is how many cores of the run go to the operations that
-// split their work: those beyond the run's own, the decoder's and the
-// encoder's. (An animated WebP has no such goroutines: see write.)
+// helperCount is how many cores go to the operations of an animation that
+// split their work: those beyond three. (An animated WebP has more: see
+// write. For a still image see newEnv.)
 func (m *Image) helperCount() int { return max(0, m.threadCount()-3) }
 
 // TempDir sets where temporary files go when an image has to spill to disk

@@ -65,10 +65,10 @@ func plain(a, b *image.NRGBA) float64 {
 // and translucent parts), at the sizes where the window is cut short and
 // where its rows come round, whatever strips the pictures arrive in.
 func TestSSIMSame(t *testing.T) {
-	for i, sz := range [][2]int{{1, 1}, {5, 4}, {11, 11}, {12, 29}, {37, 11}, {10, 40}, {40, 7}, {12, 10}, {203, 3}, {3, 203}, {64, 48}, {203, 31}, {31, 203}} {
+	for i, sz := range [][2]int{{1, 1}, {5, 4}, {11, 11}, {12, 29}, {37, 11}, {10, 40}, {40, 7}, {12, 10}, {203, 3}, {3, 203}, {64, 48}, {203, 31}, {31, 203}, {522, 30}, {523, 21}, {1100, 37}} {
 		w, h := sz[0], sz[1]
 		// A piece of a photograph-like picture.
-		whole := testutil.Natural(256, 256, uint64(i)+1)
+		whole := testutil.Natural(max(256, w+40), 256, uint64(i)+1)
 		a := image.NewNRGBA(image.Rect(0, 0, w, h))
 		for y := 0; y < h; y++ {
 			copy(a.Pix[y*a.Stride:][:4*w], whole.Pix[whole.PixOffset(17+i, 9+y):])
@@ -97,6 +97,14 @@ func TestSSIMSame(t *testing.T) {
 				t.Errorf("%dx%d in strips of %v: %.17g, %v; the long way %.17g", w, h, strips, got, err, want)
 			}
 		}
+		for _, helpers := range []int{1, 3} {
+			env := pipeline.NewEnv(0, "")
+			env.SetHelpers(helpers)
+			got, err := SSIM(testutil.ChoppedEnv(a, 7, env), testutil.ChoppedEnv(b, 3, env))
+			if err != nil || got != want || env.Budget.Used() != 0 {
+				t.Errorf("%dx%d with %d helpers: %.17g, %v, %d bytes left reserved; the long way %.17g", w, h, helpers, got, err, env.Budget.Used(), want)
+			}
+		}
 		if same, err := SSIM(testutil.Chopped(a, 5), testutil.Chopped(a, 9)); err != nil || same != 1 {
 			t.Errorf("%dx%d against itself: %v, %v", w, h, same, err)
 		}
@@ -111,7 +119,7 @@ func TestSSIMBudget(t *testing.T) {
 	const w, h, rows = 300, 40, 7
 	a := testutil.Natural(w, h, 3)
 	n := int64(w - 11 + 1)
-	sums := (5*int64(w) + 11*5*n + 5*n) * 8
+	sums := 2*4*4*int64(w) + ((11*5+4)*n+5*(ssimTile+10)+5*ssimTile)*8
 	strip := int64(4 * w * rows)
 	env := pipeline.NewEnv(0, "")
 	if s, err := SSIM(testutil.ChoppedEnv(a, rows, env), testutil.ChoppedEnv(a, rows, env)); err != nil || s != 1 {
@@ -133,5 +141,41 @@ func TestSSIMBudget(t *testing.T) {
 	exact := pipeline.NewEnv(sums+2*strip, "")
 	if _, err := SSIM(testutil.ChoppedEnv(a, rows, exact), testutil.ChoppedEnv(a, rows, exact)); err != nil {
 		t.Errorf("a limit of what it needs: %v", err)
+	}
+}
+
+// failing is a source that fails with err in place of the strip with row y.
+type failing struct {
+	pipeline.Source
+	y   int
+	err error
+}
+
+func (f failing) Next() (image.Image, error) {
+	m, err := f.Source.Next()
+	if err == nil && m.Bounds().Max.Y > f.y {
+		return nil, f.err
+	}
+	return m, err
+}
+
+// TestSSIMErrors: of two pictures that both fail, the error is that of the
+// row that comes first, the first picture's when it is the same, with and
+// without helpers.
+func TestSSIMErrors(t *testing.T) {
+	a := testutil.Natural(40, 60, 1)
+	one, two := errors.New("one"), errors.New("two")
+	for _, helpers := range []int{0, 3} {
+		for _, c := range []struct {
+			a, b int
+			want error
+		}{{0, 0, one}, {30, 100, one}, {100, 30, two}, {31, 30, two}, {30, 31, one}, {30, 30, one}, {59, 2, two}} {
+			env := pipeline.NewEnv(0, "")
+			env.SetHelpers(helpers)
+			_, err := SSIM(failing{testutil.ChoppedEnv(a, 1, env), c.a, one}, failing{testutil.ChoppedEnv(a, 1, env), c.b, two})
+			if !errors.Is(err, c.want) || env.Budget.Used() != 0 {
+				t.Errorf("%d helpers, failing at %d and %d: %v, want %v; %d bytes left reserved", helpers, c.a, c.b, err, c.want, env.Budget.Used())
+			}
+		}
 	}
 }

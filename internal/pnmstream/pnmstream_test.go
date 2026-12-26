@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math/rand/v2"
 	"strings"
 	"testing"
 
@@ -92,6 +93,37 @@ func TestBinaryBytes(t *testing.T) {
 
 // FuzzOpen: any file is read or refused, without a panic, within the
 // memory it reserves.
+// onlyAt hides an image's type, so that its pixels are read with At.
+type onlyAt struct{ image.Image }
+
+// TestDeepColour: colour of 16 bits a sample, clear or not, is written as
+// its pixels are one by one.
+func TestDeepColour(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	rect := image.Rect(-3, 2, 60, 51)
+	c, n, o := image.NewRGBA64(rect), image.NewNRGBA64(rect), image.NewRGBA64(rect)
+	for _, pix := range [][]uint8{c.Pix, n.Pix, o.Pix} {
+		for i := range pix {
+			pix[i] = uint8(r.Uint32())
+		}
+	}
+	for i := 6; i < len(o.Pix); i += 8 {
+		o.Pix[i], o.Pix[i+1] = 255, 255
+	}
+	part := image.Rect(1, 5, 40, 48)
+	for _, m := range []image.Image{c, n, o, c.SubImage(part), n.SubImage(part), o.SubImage(part)} {
+		b := m.Bounds()
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			got, want := make([]byte, 6*b.Dx()), make([]byte, 6*b.Dx())
+			fill(got, m, b.Min.X, y, false, true)
+			fill(want, onlyAt{m}, b.Min.X, y, false, true)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("%T, %v: row %d is another", m, b, y)
+			}
+		}
+	}
+}
+
 func FuzzOpen(f *testing.F) {
 	for _, s := range []string{
 		"P1\n3 2\n1 0 1\n0 1 0\n", "P2\n# c\n2 2\n100\n0 50 100 7\n", "P3\n1 1\n255\n1 2 3\n",

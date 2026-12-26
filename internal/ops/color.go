@@ -1,6 +1,7 @@
 package ops
 
 import (
+	"encoding/binary"
 	"errors"
 	"image"
 	"image/color"
@@ -153,81 +154,114 @@ func Modulate(src pipeline.Source, brightness, saturation, hue, lightness float6
 	if brightness == 1 && saturation == 1 && math.Mod(hue, 360) == 0 && lightness == 0 {
 		return src, nil
 	}
-	t := labTables()
 	sin, cos := math.Sincos(hue * math.Pi / 180)
 	// Hue turns (a, b) about the grey axis; saturation scales it.
-	ka, kb := float32(saturation*cos), float32(saturation*sin)
-	br, lt := float32(brightness), float32(lightness)
-	env := pipeline.EnvOf(src)
-	ways := env.Helpers() + 1
-	// Each part of a strip has a cache of the colours it has turned
-	// (a photograph has a few hundred thousand colours among its millions
-	// of pixels): the result of a colour, worked out once, is looked up.
-	caches := make([][]colorEntry, ways)
-	cached := env.Budget.TryReserve(int64(ways) * colorCacheBytes)
-	// The pixels of a part of a strip.
-	modulate := func(pix []uint8, cache []colorEntry) {
-		var lastIn, lastOut [3]uint8
-		have := false
-		for i := 0; i+3 < len(pix); i += 4 {
-			p := pix[i : i+4 : i+4]
-			if p[3] == 0 {
-				continue
-			}
-			in := [3]uint8{p[0], p[1], p[2]}
-			if have && in == lastIn {
-				p[0], p[1], p[2] = lastOut[0], lastOut[1], lastOut[2]
-				continue
-			}
-			key := 1<<24 | uint32(in[0])<<16 | uint32(in[1])<<8 | uint32(in[2])
-			var e *colorEntry
-			if cache != nil {
-				if e = &cache[colorSlot(key)]; e.key == key {
-					p[0], p[1], p[2] = e.out[0], e.out[1], e.out[2]
-					lastIn, lastOut, have = in, e.out, true
-					continue
-				}
-			}
-			L, a, b := t.toLab(p[0], p[1], p[2])
-			L = float32(L*br) + lt
-			// Each product rounded before it is added: see toLab.
-			a, b = float32(a*ka)-float32(b*kb), float32(a*kb)+float32(b*ka)
-			p[0], p[1], p[2] = t.fromLab(L, a, b)
-			lastIn, lastOut, have = in, [3]uint8{p[0], p[1], p[2]}, true
-			if e != nil {
-				*e = colorEntry{key, lastOut}
+	return labTurn(src, false, &[4]float32{float32(brightness), float32(lightness),
+		float32(saturation * cos), float32(saturation * sin)}), nil
+}
+
+// labTurn makes L* of every pixel L* times m[0] plus m[1], and turns and
+// scales a* and b* by m[2] and m[3], their cosine and sine parts.
+// Transparency is kept; pixels nothing shows of (alpha 0) are left as they
+// are unless clear.
+func labTurn(src pipeline.Source, clear bool, m *[4]float32) pipeline.Source {
+	t := labTables()
+	turn := func(r, g, b8 uint8) (uint8, uint8, uint8) {
+		L, a, b := t.toLab(r, g, b8)
+		// Each product rounded before it is added: see toLab.
+		return t.fromLab(float32(L*m[0])+m[1], float32(a*m[2])-float32(b*m[3]), float32(a*m[3])+float32(b*m[2]))
+	}
+	if !useLabSIMD {
+		return eachColour(src, clear, turn)
+	}
+	skip := ^uint32(0)
+	if clear {
+		skip = 0
+	}
+	return pixelParts(src, func(_ int, px []uint8) {
+		n := len(px) &^ 31
+		if n > 0 {
+			labTurnSIMD(&px[0], n/4, t, m, skip)
+		}
+		for px = px[n:]; len(px) > 0; px = px[4:] {
+			if px[3] != 0 || clear {
+				px[0], px[1], px[2] = turn(px[0], px[1], px[2])
 			}
 		}
-	}
-	m := pipeline.Map(src, func(strip *image.NRGBA) error {
-		// With helpers, the rows of the strip are shared out, in parts of
-		// at least 8K pixels.
+	})
+}
+
+// pixelParts calls f for every row of the strips of src, as pixels it may
+// change. With helpers, the rows of a strip are shared out, in parts of at
+// least 8K pixels: part is the number of the part a row is in, from 0 to
+// the number of helpers.
+func pixelParts(src pipeline.Source, f func(part int, px []uint8)) pipeline.Source {
+	env := pipeline.EnvOf(src)
+	ways := env.Helpers() + 1
+	return pipeline.Map(src, func(strip *image.NRGBA) error {
 		rows := strip.Rect.Dy()
 		parts := max(1, min(ways, rows, rows*strip.Rect.Dx()/(8<<10)))
 		row := 4 * strip.Rect.Dx()
 		env.Parallel(parts, func(k int) {
-			if cached && caches[k] == nil {
-				caches[k] = make([]colorEntry, 1<<colorCacheBits)
-			}
-			y0, y1 := k*rows/parts, (k+1)*rows/parts
-			for y := y0; y < y1; y++ {
-				modulate(strip.Pix[y*strip.Stride:][:row], caches[k])
+			for y := k * rows / parts; y < (k+1)*rows/parts; y++ {
+				f(k, strip.Pix[y*strip.Stride:][:row])
 			}
 		})
 		return nil
 	})
-	if !cached {
-		return m, nil
-	}
-	return &releasing{Source: m, release: func() { env.Budget.Release(int64(ways) * colorCacheBytes) }}, nil
 }
 
-// colorEntry is a colour (in the low 24 bits of key, bit 24 set) and what
-// an operation turns it into.
-type colorEntry struct {
-	key uint32
-	out [3]uint8
+// eachColour gives every pixel of src the colour f makes of its colour,
+// transparency kept; pixels nothing shows of (alpha 0) are left as they
+// are unless clear. f is slow: each part of a strip has a cache of the
+// colours it has turned (a photograph has a few hundred thousand colours
+// among its millions of pixels), where the result of a colour, worked out
+// once, is looked up.
+func eachColour(src pipeline.Source, clear bool, f func(r, g, b uint8) (uint8, uint8, uint8)) pipeline.Source {
+	env := pipeline.EnvOf(src)
+	ways := env.Helpers() + 1
+	caches := make([][]colorEntry, ways)
+	cached := env.Budget.TryReserveWork(int64(ways) * colorCacheBytes)
+	// The pixels of a part of a strip.
+	turn := func(pix []uint8, cache []colorEntry) {
+		// The colour before, the result kept with it. (No colour is 1<<24.)
+		var one [1]colorEntry
+		last := &one[0]
+		for i := 0; i+3 < len(pix); i += 4 {
+			v := binary.LittleEndian.Uint32(pix[i:])
+			if v>>24 == 0 && !clear {
+				continue
+			}
+			key := v&0xffffff | 1<<24
+			if last.key != key {
+				e := &one[0]
+				if cache != nil {
+					e = &cache[colorSlot(key)&(1<<colorCacheBits-1)]
+				}
+				if e.key != key {
+					r, g, b := f(uint8(v), uint8(v>>8), uint8(v>>16))
+					*e = colorEntry{key, uint32(r) | uint32(g)<<8 | uint32(b)<<16}
+				}
+				last = e
+			}
+			binary.LittleEndian.PutUint32(pix[i:], v&0xff000000|last.out)
+		}
+	}
+	m := pixelParts(src, func(k int, px []uint8) {
+		if cached && caches[k] == nil {
+			caches[k] = make([]colorEntry, 1<<colorCacheBits)
+		}
+		turn(px, caches[k])
+	})
+	if !cached {
+		return m
+	}
+	return &releasing{Source: m, release: func() { env.Budget.Release(int64(ways) * colorCacheBytes) }}
 }
+
+// colorEntry is a colour (in the low 24 bits of key, red lowest, bit 24
+// set) and what an operation turns it into (the same way, bit 24 clear).
+type colorEntry struct{ key, out uint32 }
 
 // The colour caches: direct-mapped, 32K entries of 8 bytes.
 const (
@@ -359,11 +393,18 @@ func fInv(v float32) float32 {
 	return (float32(116*v) - 16) / labKappa
 }
 
+// lightness is the L* toLab gives alone.
+//
 // toLab and fromLab round every product before adding it to something
 // (the explicit float32 conversions): Go may otherwise fuse a
 // multiplication and an addition into one instruction, which rounds once
 // instead of twice, on some processors (ARM64, PowerPC, s390x, RISC-V)
 // and not on others, and the same image would come out differently.
+func (t *labTable) lightness(r8, g8, b8 uint8) float32 {
+	y := float32(0.2126729*t.linear[r8]) + float32(0.7151522*t.linear[g8]) + float32(0.0721750*t.linear[b8])
+	return float32(116*t.f(y)) - 16
+}
+
 func (t *labTable) toLab(r8, g8, b8 uint8) (L, a, b float32) {
 	r, g, bl := t.linear[r8], t.linear[g8], t.linear[b8]
 	x := (float32(0.4124564*r) + float32(0.3575761*g) + float32(0.1804375*bl)) / whiteX

@@ -20,6 +20,7 @@ package raster
 import (
 	"cmp"
 	"math"
+	"math/bits"
 	"slices"
 	"sync"
 )
@@ -30,9 +31,12 @@ const one = 256
 // pt is a point in 1/256 of a pixel.
 type pt struct{ x, y int64 }
 
+// spt is a pt as a path keeps it: fix holds it within 2^28.
+type spt struct{ x, y int32 }
+
 // Path is a set of closed contours.
 type Path struct {
-	contours               [][]pt
+	contours               [][]spt
 	spans                  [][2]int64 // the least and greatest y of each contour
 	minX, minY, maxX, maxY int64
 	// Union covers a pixel by the union of the contours, exactly, rather
@@ -55,14 +59,22 @@ type Path struct {
 func (p *Path) edgeEnds(e uint64) (a, b pt) {
 	ct := p.contours[e>>32]
 	i := int(e & 0xffffffff)
-	return ct[i], ct[(i+1)%len(ct)]
+	j := i + 1
+	if j == len(ct) {
+		j = 0
+	}
+	return pt{int64(ct[i].x), int64(ct[i].y)}, pt{int64(ct[j].x), int64(ct[j].y)}
 }
 
 // edgeOrder is the edges that are not level, in the order of their tops
 // (and, for equal tops, theirs in the path).
 func (p *Path) edgeOrder() []uint64 {
 	build := func() []uint64 {
-		var order []uint64
+		n := 0
+		for _, ct := range p.contours {
+			n += len(ct)
+		}
+		order := make([]uint64, 0, n)
 		for k, ct := range p.contours {
 			for i := range ct {
 				if ct[i].y != ct[(i+1)%len(ct)].y {
@@ -88,7 +100,7 @@ func (p *Path) Add(xy []float64) {
 	if len(xy) < 6 {
 		return
 	}
-	c := make([]pt, 0, len(xy)/2)
+	c := make([]spt, 0, len(xy)/2)
 	var span [2]int64
 	for i := 0; i+1 < len(xy); i += 2 {
 		q := pt{fix(xy[i]), fix(xy[i+1])}
@@ -101,7 +113,7 @@ func (p *Path) Add(xy []float64) {
 		p.minX, p.maxX = min(p.minX, q.x), max(p.maxX, q.x)
 		p.minY, p.maxY = min(p.minY, q.y), max(p.maxY, q.y)
 		span = [2]int64{min(span[0], q.y), max(span[1], q.y)}
-		c = append(c, q)
+		c = append(c, spt{int32(q.x), int32(q.y)})
 	}
 	p.contours = append(p.contours, c)
 	p.spans = append(p.spans, span)
@@ -159,13 +171,61 @@ func lerp(u0, v0, u1, v1, v int64) int64 {
 	return u0 + floorDiv(2*num+den, 2*den)
 }
 
+// line is a row of cells, one a pixel: what the edges in the pixel add to
+// the winding of it and the pixels right of it, and the area they take from
+// it. Between rows all are 0. touched has a bit for each cell that an edge
+// was in: the others need no look, nor clearing.
+type line struct {
+	cells   []cell
+	touched []uint64
+}
+
+type cell struct{ cover, area int64 }
+
+// sweep writes the coverage of the pixels of the row to out, given the cover
+// of what lies left of it, and clears the cells.
+func (l *line) sweep(out []uint8, left int64) {
+	acc := left * 2 * one
+	level := func(v int64) uint8 {
+		if v < 0 {
+			v = -v
+		}
+		return uint8(min(255, v>>9))
+	}
+	x := 0 // the pixels before it are written
+	run := func(to int) {
+		if v := level(acc); v != 0 && x < to {
+			for i := range out[x:to] {
+				out[x+i] = v
+			}
+		}
+		x = to
+	}
+	for i, w := range l.touched {
+		if w == 0 {
+			continue
+		}
+		l.touched[i] = 0
+		for ; w != 0; w &= w - 1 {
+			at := i<<6 + bits.TrailingZeros64(w)
+			run(at)
+			c := &l.cells[at]
+			acc += c.cover * 2 * one
+			out[at] = level(acc - c.area)
+			*c = cell{}
+			x = at + 1
+		}
+	}
+	run(len(out))
+}
+
 // Cells is the scratch of a rendering, reused from one to the next.
 type Cells struct {
-	cover, area []int64
-	edges       []edge
-	events      []int64
-	act         []int32
-	rows        []uint64 // the edges that cross the row, in their order in the path
+	line   line
+	edges  []edge
+	events []int64
+	act    []int32
+	rows   []uint64 // the edges that cross the row, in their order in the path
 }
 
 // Render writes the coverage of the path, 0 to 255, of the pixels of rows
@@ -188,10 +248,10 @@ func (p *Path) render(dst []uint8, stride, x0, y0, w, h int, ox, oy int64, c *Ce
 	if p.Empty() || w <= 0 || h <= 0 {
 		return
 	}
-	if cap(c.cover) < w {
-		c.cover, c.area = make([]int64, w), make([]int64, w)
+	if len(c.line.cells) < w {
+		c.line = line{make([]cell, w), make([]uint64, (w+63)>>6)}
 	}
-	cover, area := c.cover[:w], c.area[:w]
+	ln := &c.line
 	lo, hi := int64(x0)*one, int64(x0+w)*one
 	// The edges crossing the row, kept going down: those whose top is
 	// above its bottom come in, those whose bottom is above its top go; in
@@ -224,11 +284,9 @@ func (p *Path) render(dst []uint8, stride, x0, y0, w, h int, ox, oy int64, c *Ce
 			}
 		}
 		act = kept
-		clear(cover)
-		clear(area)
 		var left int64 // the cover of what lies left of x0
 		if p.Union {
-			left = p.unionRow(cover, area, int64(x0), lo, hi, top, bot, ox, oy, act, c)
+			left = p.unionRow(ln, int64(x0), lo, hi, top, bot, ox, oy, act, c)
 		} else {
 			for _, e := range act {
 				{
@@ -253,32 +311,23 @@ func (p *Path) render(dst []uint8, stride, x0, y0, w, h int, ox, oy int64, c *Ce
 					if y2 != b.y {
 						x2 = lerp(a.x, a.y, b.x, b.y, y2)
 					}
-					left += row(cover, area, int64(x0), lo, hi, x1, y1-top, x2, y2-top)
+					left += ln.add(int64(x0), lo, hi, x1, y1-top, x2, y2-top)
 				}
 			}
 		}
-		// Sweep: the cover of the edges to the left runs on to the right.
-		acc := left * 2 * one
-		out := dst[r*stride : r*stride+w]
-		for x := range out {
-			acc += cover[x] * 2 * one
-			v := acc - area[x]
-			if v < 0 {
-				v = -v
-			}
-			out[x] = uint8(min(255, v>>9))
-		}
+		// The cover of the edges to the left runs on to the right.
+		ln.sweep(dst[r*stride:r*stride+w], left)
 	}
 	c.rows = act
 }
 
-// row adds an edge piece within one row of pixels, from (x1, fy1) to (x2,
+// add adds an edge piece within one row of pixels, from (x1, fy1) to (x2,
 // fy2) (fy from the row's top), to the cells of the columns from lo to hi
 // (in 1/256 of a pixel; pixel x0 is index 0). It returns the cover of what
 // lies left of the columns, which counts for every pixel of the row.
-func row(cover, area []int64, x0, lo, hi, x1, fy1, x2, fy2 int64) (left int64) {
-	// add adds a part that lies within one column.
-	add := func(ax, ay, bx, by int64) {
+func (l *line) add(x0, lo, hi, x1, fy1, x2, fy2 int64) (left int64) {
+	// part adds a part that lies within one column.
+	part := func(ax, ay, bx, by int64) {
 		dy := by - ay
 		switch {
 		case dy == 0:
@@ -287,8 +336,10 @@ func row(cover, area []int64, x0, lo, hi, x1, fy1, x2, fy2 int64) (left int64) {
 		case min(ax, bx) >= hi:
 		default:
 			cx := floorDiv(min(ax, bx), one)
-			cover[cx-x0] += dy
-			area[cx-x0] += (ax + bx - 2*cx*one) * dy
+			c := &l.cells[cx-x0]
+			c.cover += dy
+			c.area += (ax + bx - 2*cx*one) * dy
+			l.touched[(cx-x0)>>6] |= 1 << uint((cx-x0)&63)
 		}
 	}
 	px, py := x1, fy1
@@ -296,17 +347,17 @@ func row(cover, area []int64, x0, lo, hi, x1, fy1, x2, fy2 int64) (left int64) {
 	case x2 > x1:
 		for c := (floorDiv(x1, one) + 1) * one; c < x2; c += one {
 			cy := lerp(fy1, x1, fy2, x2, c)
-			add(px, py, c, cy)
+			part(px, py, c, cy)
 			px, py = c, cy
 		}
 	case x2 < x1:
 		for c := floorDiv(x1-1, one) * one; c > x2; c -= one {
 			cy := lerp(fy1, x1, fy2, x2, c)
-			add(px, py, c, cy)
+			part(px, py, c, cy)
 			px, py = c, cy
 		}
 	}
-	add(px, py, x2, fy2)
+	part(px, py, x2, fy2)
 	return left
 }
 
@@ -338,7 +389,7 @@ const (
 // unionRow adds the boundary of the union of the contours, moved by (ox,
 // oy), within the row from top to bot to the cells, and returns the cover
 // of what lies left of the columns.
-func (p *Path) unionRow(cover, area []int64, x0, lo, hi, top, bot, ox, oy int64, act []uint64, c *Cells) (left int64) {
+func (p *Path) unionRow(ln *line, x0, lo, hi, top, bot, ox, oy int64, act []uint64, c *Cells) (left int64) {
 	es, ev := c.edges[:0], c.events[:0]
 	for _, k := range act {
 		{
@@ -364,7 +415,7 @@ func (p *Path) unionRow(cover, area []int64, x0, lo, hi, top, bot, ox, oy int64,
 	if len(es) == 0 {
 		return 0
 	}
-	u := union{es: es, cover: cover, area: area, x0: x0, lo: lo, hi: hi, top: top, c: c, budget: maxBands, evenOdd: p.EvenOdd}
+	u := union{es: es, ln: ln, x0: x0, lo: lo, hi: hi, top: top, c: c, budget: maxBands, evenOdd: p.EvenOdd}
 	if len(ev) <= maxCuts {
 		slices.Sort(ev)
 		ev = slices.Compact(ev)
@@ -385,7 +436,7 @@ func (p *Path) unionRow(cover, area []int64, x0, lo, hi, top, bot, ox, oy int64,
 // union is the rendering of a row of a Union path.
 type union struct {
 	es              []edge
-	cover, area     []int64
+	ln              *line
 	x0, lo, hi, top int64
 	c               *Cells
 	budget          int
@@ -447,9 +498,9 @@ func (u *union) band(ya, yb int64) {
 				w += e.dir
 				switch {
 				case !u.inside(was) && u.inside(w):
-					u.left += row(u.cover, u.area, u.x0, u.lo, u.hi, e.t, ya-u.top, e.b, yb-u.top)
+					u.left += u.ln.add(u.x0, u.lo, u.hi, e.t, ya-u.top, e.b, yb-u.top)
 				case u.inside(was) && !u.inside(w):
-					u.left += row(u.cover, u.area, u.x0, u.lo, u.hi, e.b, yb-u.top, e.t, ya-u.top)
+					u.left += u.ln.add(u.x0, u.lo, u.hi, e.b, yb-u.top, e.t, ya-u.top)
 				}
 			}
 			return
@@ -482,9 +533,9 @@ func (u *union) band(ya, yb int64) {
 		w += e.dir
 		switch {
 		case !u.inside(was) && u.inside(w):
-			u.left += row(u.cover, u.area, u.x0, u.lo, u.hi, e.t, ya-u.top, e.t, yb-u.top)
+			u.left += u.ln.add(u.x0, u.lo, u.hi, e.t, ya-u.top, e.t, yb-u.top)
 		case u.inside(was) && !u.inside(w):
-			u.left += row(u.cover, u.area, u.x0, u.lo, u.hi, e.t, yb-u.top, e.t, ya-u.top)
+			u.left += u.ln.add(u.x0, u.lo, u.hi, e.t, yb-u.top, e.t, ya-u.top)
 		}
 	}
 }

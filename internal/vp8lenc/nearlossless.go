@@ -1,6 +1,9 @@
 package vp8lenc
 
-import "math/bits"
+import (
+	"math"
+	"math/bits"
+)
 
 // Near-lossless coding, and the cleaning of fully transparent pixels, as
 // libwebp does them with its predictor (src/enc/predictor_enc.c, BSD
@@ -243,17 +246,19 @@ func (f *frontend) chooseModesLossy(r0, r1 int, cm *costModel, tmp []uint32) {
 	w := f.sw
 	res, u, c := tmp[:w], tmp[w:2*w+1], tmp[2*w+1:3*w+2]
 	row := ((f.y0 + r0 - 1) >> f.bits) * f.tw
-	left := uint8(255)
+	left, order := uint8(255), newModeOrder()
 	for tx := 0; tx < f.tw; tx++ {
 		x0, x1 := max(tx<<f.bits, 1), min(w, (tx+1)<<f.bits)
 		simulate := f.ls.q > 1 || f.ls.clean && f.tileTransparent(r0, r1, x0, x1)
-		best, bestCost := f.modeSet[0], uint32(1<<32-1)
-		for _, m := range f.modeSet {
+		best, bestCost := 0, uint32(math.MaxUint32)
+		for k, i := range order[:len(f.modeSet)] {
+			m := f.modeSet[i]
+			limit := modeLimit(k, i, best, bestCost)
 			var cost uint32
 			if m != left {
 				cost = modeBias
 			}
-			for r := r0; r < r1 && cost < bestCost; r++ {
+			for r := r0; r < r1 && cost < limit; r++ {
 				y := f.y0 + r - 1
 				if y == 0 {
 					continue
@@ -276,7 +281,7 @@ func (f *frontend) chooseModesLossy(r0, r1 int, cm *costModel, tmp []uint32) {
 					md = f.maxDiffs[(r-1)*w : r*w]
 				}
 				nlRow := y < f.h-1 && m != 0
-				for x := x0; x < x1; x++ {
+				for x := x0; x < x1 && cost < limit; x++ {
 					p := predict(m, c[x-1], u[x-1], u[x], u[x+1])
 					d := 0
 					if md != nil {
@@ -288,12 +293,13 @@ func (f *frontend) chooseModesLossy(r0, r1 int, cm *costModel, tmp []uint32) {
 				}
 				u, c = c, u
 			}
-			if cost < bestCost {
-				best, bestCost = m, cost
+			if cost < limit {
+				best, bestCost = i, cost
 			}
 		}
-		f.modes[row+tx] = best
-		left = best
+		left = f.modeSet[best]
+		order.chosen(best)
+		f.modes[row+tx] = left
 	}
 }
 

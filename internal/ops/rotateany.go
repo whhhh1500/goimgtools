@@ -1,6 +1,7 @@
 package ops
 
 import (
+	"errors"
 	"image"
 	"image/color"
 	"image/draw"
@@ -15,7 +16,10 @@ import (
 // has to be at hand in any order, so it is first stored in working storage
 // (a temporary file beyond its share of the limit), in tiles of 32 x 32
 // pixels; what the output rows pass over is read back through a small
-// cache of tiles.
+// cache of tiles. Each tile begins where the pixels a point is made from
+// would no longer all be in the one before: the last columns and rows of a
+// tile, one for 2 x 2 pixels and three for 4 x 4, are the first of the next
+// again, so that a tile has all the pixels of any point within the image.
 
 const tileSide = 32
 
@@ -28,13 +32,16 @@ type rotated struct {
 	// aff is the transform; the source arrives as NRGBA and is stored as
 	// it is (not premultiplied). span is how far the source point moves
 	// for each output column.
-	aff  *affineMap
-	span float64
+	aff *affineMap
+	// lean is how much of it is along the source's rows, at the least: from 0
+	// (straight down) to 1.
+	span, lean float64
 	// pil, instead of aff: Pillow's transform (see pillowMap).
 	pil *pillowMap
 
 	sc             *pipeline.Scratch
 	sw, sh         int // source size
+	step           int // from one tile to the next: tileSide less what they share
 	tilesX, tilesY int
 	// The output columns are shared out in parts, each with a cache of
 	// its own.
@@ -44,21 +51,41 @@ type rotated struct {
 	loaded   bool
 }
 
+// lean is the part of a step of (dx, dy) that is along x (see rotated).
+func lean(dx, dy float64) float64 {
+	dx, dy = math.Abs(dx), math.Abs(dy)
+	if v := dx / (dx + dy); v >= 0 {
+		return v
+	}
+	return 0 // not a number: no step, or one beyond all bounds
+}
+
 // tileCache holds some of the tiles of the stored source, read in as they
 // are needed and replaced by the clock.
 type tileCache struct {
-	// The slot of each tile (-1 when not held), the tile of each slot,
+	// The slot of each run of tiles (-1 when not held), the run of each slot,
 	// whether a slot was used since the clock hand last passed.
 	slotOf []int32
 	tileOf []int32
 	used   []bool
 	data   []uint8
 	hand   int
+	// A slot holds run tiles, one after another in a row of the source and in
+	// the store, read together.
+	run int
+	// What sampling through it works in: a run of points, and the pixels
+	// around one that is at the edge of the image.
+	xs, ys [sampleRun]float64
+	patch  [4 * (3*tileSide + 8)]uint8
+	w      window
 }
 
-func newTileCache(nTiles, slots int) *tileCache {
-	c := &tileCache{slotOf: make([]int32, nTiles), tileOf: make([]int32, slots), used: make([]bool, slots),
-		data: make([]uint8, slots*tileBytes)}
+// sampleRun is how many points are sampled at a time.
+const sampleRun = 128
+
+func newTileCache(nTiles, slots, run int) *tileCache {
+	c := &tileCache{run: run, slotOf: make([]int32, (nTiles+run-1)/run), tileOf: make([]int32, slots), used: make([]bool, slots),
+		data: make([]uint8, slots*run*tileBytes)}
 	for i := range c.slotOf {
 		c.slotOf[i] = -1
 	}
@@ -109,8 +136,15 @@ const tileBytes = tileSide * tileSide * 4
 func (t *rotated) load() error {
 	b := t.src.Bounds()
 	t.sw, t.sh = b.Dx(), b.Dy()
-	t.tilesX = (t.sw + tileSide - 1) / tileSide
-	t.tilesY = (t.sh + tileSide - 1) / tileSide
+	shared := 0
+	if t.aff != nil {
+		shared = samplerSide(t.aff.interp, AffineBilinear, AffineBicubic) - 1
+	} else {
+		shared = samplerSide(t.pil.filter, PillowBilinear, PillowBicubic) - 1
+	}
+	t.step = tileSide - shared
+	t.tilesX = max(1, (t.sw-shared+t.step-1)/t.step)
+	t.tilesY = max(1, (t.sh-shared+t.step-1)/t.step)
 	nTiles := t.tilesX * t.tilesY
 	// A row of tiles is gathered, laid out as it is stored (tile after
 	// tile, each row after row), and written in one go.
@@ -129,9 +163,14 @@ func (t *rotated) load() error {
 		if _, err := t.sc.WriteAt(gather, int64(ty*t.tilesX)*tileBytes); err != nil {
 			return err
 		}
-		clear(gather)
+		// The next row of tiles begins with the last rows of this one.
+		for tile := gather; len(tile) > 0; tile = tile[tileBytes:] {
+			n := copy(tile, tile[4*tileSide*t.step:tileBytes])
+			clear(tile[n:tileBytes])
+		}
 		return nil
 	}
+	ty := 0 // the row of tiles being gathered
 	y := 0
 	for {
 		s, err := t.src.Next()
@@ -155,29 +194,32 @@ func (t *rotated) load() error {
 			pix, stride = dst.Pix[dst.PixOffset(b.Min.X, r.Min.Y):], dst.Stride
 		}
 		for sy := r.Min.Y; sy < r.Max.Y; sy++ {
-			// Row y of the image is row y%32 of each tile of the row.
+			if y == t.sh {
+				return errors.New("goimgtools: source has more rows than its bounds")
+			}
+			// Row y of the image is row ry of each tile of the row.
 			src := pix[(sy-r.Min.Y)*stride:][:4*t.sw]
-			ry := y % tileSide
+			ry := y - ty*t.step
 			for tx := 0; tx < t.tilesX; tx++ {
-				x0 := tx * tileSide
+				x0 := tx * t.step
 				x1 := min(x0+tileSide, t.sw)
-				copy(gather[tx*tileBytes+ry*tileSide*4:], src[4*x0:4*x1])
+				d := gather[tx*tileBytes+ry*tileSide*4:]
+				n := copy(d, src[4*x0:4*x1])
+				if t.pil != nil && t.pil.premul {
+					pilPremul(d[:n])
+				}
 			}
 			y++
-			if y%tileSide == 0 {
-				if err := flush(y/tileSide - 1); err != nil {
+			if ry == tileSide-1 || y == t.sh {
+				if err := flush(ty); err != nil {
 					return err
 				}
+				ty++
 			}
 		}
 	}
 	if y != t.sh {
 		return io.ErrUnexpectedEOF
-	}
-	if y%tileSide != 0 {
-		if err := flush(y / tileSide); err != nil {
-			return err
-		}
 	}
 	// With helpers the output columns are shared out, in parts at least
 	// 256 pixels wide. The cache of a part holds what the line of its
@@ -188,12 +230,20 @@ func (t *rotated) load() error {
 	for p := range t.caches {
 		t.caches[p] = &tileCache{}
 		x0, x1 := t.columns(p)
-		span := int(math.Ceil(float64(x1-x0)*t.span/tileSide)) + 4
-		slots := min(nTiles, 2*span+8)
-		if err := t.reserve(int64(slots)*(tileBytes+5)+int64(nTiles)*4, "rotation tile cache"); err != nil {
+		span := int(math.Ceil(float64(x1-x0)*t.span/float64(t.step))) + 4
+		// Two tiles are read at a time (in half as many calls to the system,
+		// the greater part of what a small read costs), but where the line
+		// goes nearly straight down: it could then run along the seam between
+		// two pairs, and need twice as many slots as there are.
+		run := 1
+		if t.lean >= 1.0/7 && float64(x1-x0)*t.span*t.lean >= 4*tileSide {
+			run = 2
+		}
+		slots := min((nTiles+run-1)/run, (2*span+8)/run)
+		if err := t.reserve(int64(slots)*int64(run*tileBytes+5)+int64(nTiles)*4, "rotation tile cache"); err != nil {
 			return err
 		}
-		t.caches[p] = newTileCache(nTiles, slots)
+		t.caches[p] = newTileCache(nTiles, slots, run)
 	}
 	t.n = pipeline.StripRows(int64(t.rect.Dx())*4, t.rect.Dy())
 	t.loaded = true
@@ -203,9 +253,10 @@ func (t *rotated) load() error {
 // tile returns the pixels of tile ti, reading it from sc into the cache if
 // needed. (Reading a Scratch from several goroutines at once is safe.)
 func (c *tileCache) tile(sc *pipeline.Scratch, ti int) ([]uint8, error) {
-	if s := c.slotOf[ti]; s >= 0 {
+	run, in := ti/c.run, ti%c.run*tileBytes
+	if s := c.slotOf[run]; s >= 0 {
 		c.used[s] = true
-		return c.data[int(s)*tileBytes:][:tileBytes], nil
+		return c.data[int(s)*c.run*tileBytes+in:][:tileBytes], nil
 	}
 	// The clock: the first slot not used since the hand last passed.
 	for c.used[c.hand] {
@@ -217,26 +268,28 @@ func (c *tileCache) tile(sc *pipeline.Scratch, ti int) ([]uint8, error) {
 	if old := c.tileOf[s]; old >= 0 {
 		c.slotOf[old] = -1
 	}
-	buf := c.data[s*tileBytes:][:tileBytes]
-	if _, err := sc.ReadAt(buf, int64(ti)*tileBytes); err != nil {
+	buf := c.data[s*c.run*tileBytes:][:c.run*tileBytes]
+	at := int64(run) * int64(len(buf))
+	if _, err := sc.ReadAt(buf[:min(int64(len(buf)), sc.Size()-at)], at); err != nil {
 		c.tileOf[s] = -1
 		return nil, err
 	}
-	c.tileOf[s], c.slotOf[ti], c.used[s] = int32(ti), int32(s), true
-	return buf, nil
+	c.tileOf[s], c.slotOf[run], c.used[s] = int32(run), int32(s), true
+	return buf[in:][:tileBytes], nil
 }
 
-// pixel returns the premultiplied pixel at (x, y) through cache c, or nil
+// pixel returns the pixel (as it is stored) at (x, y) through cache c, or nil
 // when it is outside the source.
 func (t *rotated) pixel(c *tileCache, x, y int) ([]uint8, error) {
 	if x < 0 || y < 0 || x >= t.sw || y >= t.sh {
 		return nil, nil
 	}
-	tl, err := c.tile(t.sc, (y/tileSide)*t.tilesX+x/tileSide)
+	tx, ty := min(int(uint32(x)/uint32(t.step)), t.tilesX-1), min(int(uint32(y)/uint32(t.step)), t.tilesY-1)
+	tl, err := c.tile(t.sc, ty*t.tilesX+tx)
 	if err != nil {
 		return nil, err
 	}
-	o := ((y%tileSide)*tileSide + x%tileSide) * 4
+	o := ((y-ty*t.step)*tileSide + x - tx*t.step) * 4
 	return tl[o : o+4 : o+4], nil
 }
 

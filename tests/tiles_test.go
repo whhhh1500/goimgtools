@@ -272,8 +272,8 @@ func TestTileLayouts(t *testing.T) {
 
 // TestTilesInMemory: the tiles' JPEGs are staged in memory, whatever the
 // image's own stages hold: with a temporary directory that cannot be
-// written, a pyramid whose rows of tiles take more than an eighth of the
-// limit (the part staged data may take) is written all the same. Counted
+// written, a pyramid whose rows of tiles take more than the part of the
+// limit staged data may take is written all the same. Counted
 // against the image's budget, every tile went to a temporary file.
 func TestTilesInMemory(t *testing.T) {
 	img := testutil.Natural(2400, 1200, 5)

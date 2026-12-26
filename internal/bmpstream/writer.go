@@ -16,6 +16,7 @@ import (
 
 	"github.com/whhhh1500/goimgtools/internal/density"
 	"github.com/whhhh1500/goimgtools/internal/outfile"
+	"github.com/whhhh1500/goimgtools/internal/pixels"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
@@ -114,14 +115,7 @@ func pixOf(m image.Image) (pix []uint8, stride, bpp int) {
 // bgrRow writes one row of 4-byte pixels as 24-bit BGR. dst may be the start
 // of the buffer src is in, at or before src.
 func bgrRow(dst, src []byte) {
-	off := 0
-	for i := 0; i+3 < len(src); i += 4 {
-		r, g, b := src[i+0], src[i+1], src[i+2]
-		dst[off+2] = r
-		dst[off+1] = g
-		dst[off+0] = b
-		off += 3
-	}
+	pixels.ToBGR(dst, src)
 }
 
 // bgraRow writes one row of premultiplied RGBA pixels as 32-bit BGRA with

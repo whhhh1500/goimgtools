@@ -24,40 +24,37 @@ import "image/color"
 // lzwMaxCode is the last code a GIF stream may use.
 const lzwMaxCode = 1<<12 - 1
 
-type lzwChild struct {
-	pix  uint8
-	code uint16
-}
-
 // lossyLZW encodes the pixels of one frame at a time.
 type lossyLZW struct {
-	bw          blockWriter
+	out         lzwOut
 	lit         uint
 	width       uint
 	clear       uint32
 	hi          uint32
 	overflow    uint32
-	acc         uint32
-	nacc        uint
 	cur         uint32
 	started     bool
 	threshold   int32 // squared colour distance
 	transparent int
 	pal         [256][3]int32
 	err         [3]int32
-	// children[c] are the strings that continue string c by one pixel.
-	children [1 << 12][]lzwChild
+	// The strings that continue string c by one pixel are, oldest first,
+	// first[c], next[first[c]] and so on (0: no more), the last of them
+	// last[c]; pix is the pixel each adds.
+	first, last, next [1 << 12]uint16
+	pix               [1 << 12]uint8
+	// table finds the one that adds a given pixel, as deferLZW's.
+	table [deferTableSize]uint32
 }
 
 // reset starts a frame of palette pal written with literal width lit;
 // transparent is -1 when the frame has no transparent index.
 func (z *lossyLZW) reset(bw blockWriter, lit uint, pal color.Palette, transparent, threshold int) {
-	z.bw = bw
+	z.out.start(bw)
 	z.lit = lit
 	z.clear = 1 << lit
 	z.width = lit + 1
 	z.hi, z.overflow = z.clear+1, z.clear<<1
-	z.acc, z.nacc = 0, 0
 	z.started = false
 	z.threshold = int32(threshold * threshold)
 	z.transparent = transparent
@@ -78,20 +75,11 @@ func (z *lossyLZW) reset(bw blockWriter, lit uint, pal color.Palette, transparen
 
 // forget empties the dictionary.
 func (z *lossyLZW) forget() {
-	for i := range z.children {
-		z.children[i] = z.children[i][:0]
-	}
+	clear(z.first[:])
+	clear(z.table[:])
 }
 
-func (z *lossyLZW) put(code uint32) {
-	z.acc |= code << z.nacc
-	z.nacc += z.width
-	for z.nacc >= 8 {
-		z.bw.WriteByte(byte(z.acc))
-		z.acc >>= 8
-		z.nacc -= 8
-	}
-}
+func (z *lossyLZW) put(code uint32) { z.out.put(code, z.width) }
 
 // inc counts the code just implied, as compress/lzw's incHi; false when
 // the dictionary was full and has been cleared.
@@ -110,12 +98,6 @@ func (z *lossyLZW) inc() bool {
 	return true
 }
 
-func (z *lossyLZW) decay() {
-	for k := range z.err {
-		z.err[k] >>= 1
-	}
-}
-
 // write encodes the next pixels of the frame.
 func (z *lossyLZW) write(pix []byte) {
 	if len(pix) == 0 {
@@ -126,53 +108,58 @@ func (z *lossyLZW) write(pix []byte) {
 		z.cur = uint32(pix[0])
 		pix = pix[1:]
 	}
+	cur := z.cur
+	e0, e1, e2 := z.err[0], z.err[1], z.err[2]
+	table := &z.table
+next:
 	for _, p := range pix {
-		children := z.children[z.cur]
-		next := -1
-		for _, c := range children {
-			if c.pix == p {
-				next = int(c.code)
+		key := cur<<8 | uint32(p)
+		h := deferHash(key)
+		for {
+			t := table[h]
+			if t>>12 == key && t != 0 {
+				cur = t & lzwMaxCode
+				e0, e1, e2 = e0>>1, e1>>1, e2>>1
+				continue next
+			}
+			if t == 0 {
 				break
 			}
+			h = (h + 1) & deferTableMask
 		}
-		if next >= 0 {
-			z.cur = uint32(next)
-			z.decay()
-			continue
-		}
-		if z.threshold > 0 && int(p) != z.transparent && len(children) > 0 {
-			want := z.pal[p]
-			for k := range want {
-				want[k] += z.err[k]
-			}
-			best, q := z.threshold+1, -1
-			for i, c := range children {
-				if int(c.pix) == z.transparent {
-					continue
-				}
-				v := z.pal[c.pix]
-				dr, dg, db := v[0]-want[0], v[1]-want[1], v[2]-want[2]
-				if d := dr*dr + dg*dg + db*db; d < best {
-					best, q = d, i
+		if c := z.first[cur&lzwMaxCode]; c != 0 && z.threshold > 0 && int(p) != z.transparent {
+			want := &z.pal[p]
+			w0, w1, w2 := want[0]+e0, want[1]+e1, want[2]+e2
+			best, q := z.threshold+1, uint16(0)
+			for ; c != 0; c = z.next[c&lzwMaxCode] {
+				v := &z.pal[z.pix[c&lzwMaxCode]]
+				dr, dg, db := v[0]-w0, v[1]-w1, v[2]-w2
+				if d := dr*dr + dg*dg + db*db; d < best && int(z.pix[c&lzwMaxCode]) != z.transparent {
+					best, q = d, c
 				}
 			}
-			if q >= 0 {
-				c := children[q]
-				v := z.pal[c.pix]
-				for k := range z.err {
-					z.err[k] = (want[k] - v[k]) >> 1
-				}
-				z.cur = uint32(c.code)
+			if q != 0 {
+				v := &z.pal[z.pix[q&lzwMaxCode]]
+				e0, e1, e2 = (w0-v[0])>>1, (w1-v[1])>>1, (w2-v[2])>>1
+				cur = uint32(q)
 				continue
 			}
 		}
-		z.put(z.cur)
+		z.put(cur)
 		if z.inc() {
-			z.children[z.cur] = append(z.children[z.cur], lzwChild{p, uint16(z.hi)})
+			hi, c := uint16(z.hi), cur&lzwMaxCode
+			table[h] = key<<12 | z.hi
+			if z.first[c] == 0 {
+				z.first[c] = hi
+			} else {
+				z.next[z.last[c]&lzwMaxCode] = hi
+			}
+			z.last[c], z.next[hi&lzwMaxCode], z.pix[hi&lzwMaxCode] = hi, 0, p
 		}
-		z.cur = uint32(p)
-		z.decay()
+		cur = uint32(p)
+		e0, e1, e2 = e0>>1, e1>>1, e2>>1
 	}
+	z.cur, z.err = cur, [3]int32{e0, e1, e2}
 }
 
 // close ends the frame: the last string, the end code, the last bits.
@@ -182,8 +169,5 @@ func (z *lossyLZW) close() {
 		z.inc()
 	}
 	z.put(z.clear + 1)
-	if z.nacc > 0 {
-		z.bw.WriteByte(byte(z.acc))
-		z.acc, z.nacc = 0, 0
-	}
+	z.out.finish()
 }

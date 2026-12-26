@@ -42,7 +42,7 @@ func TestWriterRoundTrip(t *testing.T) {
 			if err := w.Close(); err != nil {
 				t.Fatal(err)
 			}
-			got, err := io.ReadAll(NewReader(bytes.NewReader(buf.Bytes()), MSB, 8))
+			got, err := io.ReadAll(NewReader(bytes.NewReader(buf.Bytes())))
 			if err != nil {
 				t.Fatalf("%s in pieces of %d: %v", name, piece, err)
 			}
@@ -70,7 +70,7 @@ func FuzzWriterRoundTrip(f *testing.F) {
 		if err := w.Close(); err != nil {
 			t.Fatal(err)
 		}
-		got, err := io.ReadAll(NewReader(bytes.NewReader(buf.Bytes()), MSB, 8))
+		got, err := io.ReadAll(NewReader(bytes.NewReader(buf.Bytes())))
 		if err != nil || !bytes.Equal(got, data) {
 			t.Fatalf("%d bytes back (%v), %d written", len(got), err, len(data))
 		}

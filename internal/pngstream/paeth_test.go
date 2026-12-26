@@ -59,3 +59,34 @@ func refFilterPaeth(cdat, pdat []byte, bytesPerPixel int) {
 		}
 	}
 }
+
+// TestUnfilter: Up and Average undone are the sums of the standard
+// library's loops, for rows of any width.
+func TestUnfilter(t *testing.T) {
+	r := rand.New(rand.NewSource(2))
+	for _, bpp := range []int{1, 2, 3, 4, 6, 8} {
+		for k := range 400 {
+			n := bpp * (1 + k)
+			cur, prev := make([]byte, n), make([]byte, n)
+			r.Read(cur)
+			r.Read(prev)
+			up, avg := bytes.Clone(cur), bytes.Clone(cur)
+			for i := range up {
+				left := 0
+				if i >= bpp {
+					left = int(avg[i-bpp])
+				}
+				up[i] += prev[i]
+				avg[i] += uint8((left + int(prev[i])) / 2)
+			}
+			got := bytes.Clone(cur)
+			if filterUp(got, prev); !bytes.Equal(got, up) {
+				t.Fatalf("bpp %d, %d bytes: another row from Up", bpp, n)
+			}
+			copy(got, cur)
+			if filterAverage(got, prev, bpp); !bytes.Equal(got, avg) {
+				t.Fatalf("bpp %d, %d bytes: another row from Average", bpp, n)
+			}
+		}
+	}
+}

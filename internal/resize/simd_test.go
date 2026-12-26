@@ -82,14 +82,15 @@ func TestScaleSIMD(t *testing.T) {
 	if !useSIMD {
 		t.Skip("no SIMD")
 	}
-	defer func() { useSIMD = true }()
+	defer func(v bool) { useSIMD, useRowSIMD = true, v }(useRowSIMD)
+	rows := useRowSIMD
 	for name, m := range testutil.Images(97, 61) {
 		for _, sz := range [][2]int{{40, 25}, {150, 90}, {97, 30}, {13, 200}} {
 			for _, helpers := range []int{0, 3} {
 				for _, linear := range []bool{false, true} {
 					var outs [2]image.Image
 					for k, simd := range []bool{false, true} {
-						useSIMD = simd
+						useSIMD, useRowSIMD = simd, simd && rows
 						env := pipeline.NewEnv(0, "")
 						env.SetHelpers(helpers)
 						src := testutil.ChoppedEnv(m, 7, env)
@@ -111,6 +112,57 @@ func TestScaleSIMD(t *testing.T) {
 						t.Errorf("%s to %v, %d helpers, linear %v: SIMD differs", name, sz, helpers, linear)
 					}
 				}
+			}
+		}
+	}
+}
+
+// TestPillowSIMD: Pillow's resize gives the same pixels with SIMD as
+// without, for every filter, up and down, with transparency and without.
+func TestPillowSIMD(t *testing.T) {
+	if !useRowSIMD {
+		t.Skip("no SIMD")
+	}
+	defer func() { useRowSIMD = true }()
+	for name, m := range testutil.Images(97, 61) {
+		for _, f := range []PillowFilter{PillowBox, PillowBilinear, PillowHamming, PillowBicubic, PillowLanczos} {
+			for _, sz := range [][2]int{{40, 25}, {150, 90}, {97, 30}, {13, 200}, {3, 3}, {1, 1}, {30, 61}} {
+				var outs [2]image.Image
+				for k, simd := range []bool{false, true} {
+					useRowSIMD = simd
+					sc, err := Pillow(testutil.Chopped(m, 7), sz[0], sz[1], f, PillowOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if outs[k], err = pipeline.Collect(sc); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !reflect.DeepEqual(outs[0], outs[1]) {
+					t.Errorf("%s to %v: SIMD differs", name, sz)
+				}
+			}
+		}
+	}
+}
+
+// TestReadRowNRGBA: every colour with every alpha, and rows of any width.
+func TestReadRowNRGBA(t *testing.T) {
+	m := image.NewNRGBA(image.Rect(0, 0, 256, 256))
+	for a := range 256 {
+		for p := range 256 {
+			copy(m.Pix[m.PixOffset(p, a):], []uint8{uint8(p), uint8(255 - p), uint8(p ^ 0x55), uint8(a)})
+		}
+	}
+	for y := range 256 {
+		w := 256 - y%9
+		out := make([][4]float64, w)
+		readRow(m.SubImage(image.Rect(0, 0, w, 256)), y, out)
+		for x := range w {
+			c := m.NRGBAAt(x, y)
+			r, g, b, a := c.RGBA()
+			if want := [4]float64{float64(r), float64(g), float64(b), float64(a)}; out[x] != want {
+				t.Fatalf("%v: %v, want %v", c, out[x], want)
 			}
 		}
 	}

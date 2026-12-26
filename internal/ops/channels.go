@@ -20,6 +20,26 @@ func Recomb(src pipeline.Source, m [4][4]float64, alpha bool) pipeline.Source {
 		n = 4
 		src = pipeline.WithAlpha(src)
 	}
+	if useLabSIMD {
+		// By the channels they are made of; without alpha, alpha is itself.
+		t := [4][4]float64{3: {3: 1}}
+		for v := range n {
+			for u := range n {
+				t[u][v] = m[v][u]
+			}
+		}
+		return pixelParts(src, func(_ int, px []uint8) {
+			n := len(px) &^ 7
+			if n > 0 {
+				recombSIMD(&px[0], n/4, &t)
+			}
+			if n < len(px) {
+				two := [8]uint8(append(px[n:len(px):len(px)], 0, 0, 0, 0))
+				recombSIMD(&two[0], 2, &t)
+				copy(px[n:], two[:])
+			}
+		})
+	}
 	// The products, each rounded as libvips rounds it, by level: the sums
 	// are made of them in libvips' order.
 	var prod [4][4][256]float64

@@ -318,7 +318,7 @@ func TestManyTables(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := src.(*stream)
-	if st.rest == nil || len(st.cursors) >= 2000 || st.held > env.Budget.Limit()/pipeline.StagingShare+cursorBytes+4*tableBytes {
+	if st.rest == nil || len(st.cursors) >= 2000 || st.held > env.Budget.Limit()/8+cursorBytes+4*tableBytes {
 		t.Errorf("%d cursors, rest %v, %d bytes held", len(st.cursors), st.rest != nil, st.held)
 	}
 	src.Close()
@@ -391,7 +391,7 @@ func TestPillowCorpus(t *testing.T) {
 	// Also with three helpers, which make the pixels of sequential scans
 	// (idct.go) and convert them.
 	helped := pipeline.NewEnv(0, "")
-	helped.SetHelpers(3)
+	helped.SetHelpers(4)
 	for name, data := range corpus(t) {
 		want, ok := pillowCorpus[name]
 		if !ok || flex[name] {

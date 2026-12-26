@@ -275,16 +275,15 @@ func (e *extendFrom) Next() (image.Image, error) {
 		// The rows kept go where the whole image would have gone: in
 		// memory when the image could be staged there, else in a temporary
 		// file, so that keeping less never takes more memory than keeping
-		// all did. The file is asked for as a store too large to be staged
-		// in memory; only the rows kept are written to it.
+		// all did.
 		n := int64(len(e.row))
 		kept, whole := int64(e.headN+e.src.Bounds().Dy()-e.tail0)*n, int64(e.src.Bounds().Dy())*n
+		store := pipeline.NewDiskScratch
 		if e.env.Budget.TryReserve(whole) {
 			e.env.Budget.Release(whole)
-		} else {
-			kept = max(kept, e.env.Budget.Limit()/pipeline.StagingShare+1)
+			store = pipeline.NewScratch
 		}
-		if e.sc, e.err = pipeline.NewScratch(e.env, kept); e.err != nil {
+		if e.sc, e.err = store(e.env, kept); e.err != nil {
 			return nil, e.err
 		}
 	}

@@ -14,7 +14,6 @@ package gifstream
 import (
 	"bufio"
 	"bytes"
-	"compress/lzw"
 	"errors"
 	"fmt"
 	"image"
@@ -61,14 +60,12 @@ type encoder struct {
 	buf              [256]byte
 	globalColorTable [3 * 256]byte
 	localColorTable  [3 * 256]byte
-	// lzww is reused from frame to frame.
-	lzww *lzw.Writer
 	// lossy is the colour difference the lossy LZW encoder accepts; 0
-	// for lossless LZW (compress/lzw). lz is that encoder.
+	// for lossless LZW. lz is that encoder.
 	lossy int
 	lz    *lossyLZW
-	// clearPolicy, from 1, codes lossless frames with deferLZW, dz,
-	// clearing as clearPolicies says.
+	// Lossless frames are coded with dz, which clears its dictionary as
+	// clearPolicies[clearPolicy] says.
 	clearPolicy int
 	dz          *deferLZW
 }
@@ -95,10 +92,6 @@ func (b blockWriter) setup() {
 	b.e.buf[0] = 0
 }
 
-func (b blockWriter) Flush() error {
-	return b.e.err
-}
-
 func (b blockWriter) WriteByte(c byte) error {
 	if b.e.err != nil {
 		return b.e.err
@@ -117,15 +110,17 @@ func (b blockWriter) WriteByte(c byte) error {
 	return b.e.err
 }
 
-// blockWriter must be an io.Writer for lzw.NewWriter, but this is never
-// actually called.
-func (b blockWriter) Write(data []byte) (int, error) {
-	for i, c := range data {
-		if err := b.WriteByte(c); err != nil {
-			return i, err
+// writeAll is WriteByte of each byte of data.
+func (b blockWriter) writeAll(data []byte) {
+	e := b.e
+	for len(data) > 0 && e.err == nil {
+		n := copy(e.buf[1+int(e.buf[0]):], data)
+		data = data[n:]
+		if e.buf[0] += uint8(n); e.buf[0] == 255 {
+			e.write(e.buf[:256])
+			e.buf[0] = 0
 		}
 	}
-	return len(data), nil
 }
 
 func (b blockWriter) close() {
@@ -368,18 +363,10 @@ func (e *encoder) beginImage(pal color.Palette, b image.Rectangle, delay int, di
 		e.lz.reset(bw, uint(litWidth), pal, transparentIndex, e.lossy)
 		return
 	}
-	if e.clearPolicy > 0 {
-		if e.dz == nil {
-			e.dz = new(deferLZW)
-		}
-		e.dz.reset(bw, uint(litWidth), clearPolicies[e.clearPolicy])
-		return
+	if e.dz == nil {
+		e.dz = new(deferLZW)
 	}
-	if e.lzww == nil {
-		e.lzww = lzw.NewWriter(bw, lzw.LSB, litWidth).(*lzw.Writer)
-	} else {
-		e.lzww.Reset(bw, lzw.LSB, litWidth)
-	}
+	e.dz.reset(bw, uint(litWidth), clearPolicies[e.clearPolicy])
 }
 
 // writePixels compresses the next color indexes of the frame.
@@ -391,11 +378,10 @@ func (e *encoder) writePixels(pix []byte) {
 		e.lz.write(pix)
 		return
 	}
-	if e.clearPolicy > 0 {
-		e.dz.write(pix)
-		return
+	if !e.dz.write(pix) && e.err == nil {
+		// (The error of compress/lzw.)
+		e.err = errors.New("lzw: input byte too large for the litWidth")
 	}
-	_, e.err = e.lzww.Write(pix)
 }
 
 // endImage is the end of the standard library's writeImageBlock.
@@ -403,13 +389,10 @@ func (e *encoder) endImage() {
 	if e.err != nil {
 		return
 	}
-	switch {
-	case e.lossy > 0:
+	if e.lossy > 0 {
 		e.lz.close()
-	case e.clearPolicy > 0:
+	} else {
 		e.dz.close()
-	default:
-		e.lzww.Close() // flush to bw
 	}
 	blockWriter{e: e}.close() // flush to e.w
 }

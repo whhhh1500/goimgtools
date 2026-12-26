@@ -180,7 +180,9 @@ func (e *encoder) codeAlphaWith(method int, opts *vp8lenc.Options) (*alphaLL, er
 		pix: make([]uint8, 4*e.w*rows), cur: make([]uint8, e.w), prev: make([]uint8, e.w)}
 	e.alpha.rewind(e.readBuf)
 	st := newStore(e.env)
-	if err := vp8lenc.Encode(st, src, opts); err != nil {
+	own := *opts
+	own.OwnBudget = true
+	if err := vp8lenc.Encode(st, src, &own); err != nil {
 		st.Close()
 		return nil, err
 	}

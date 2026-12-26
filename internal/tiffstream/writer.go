@@ -6,7 +6,6 @@ package tiffstream
 
 import (
 	"bytes"
-	"compress/zlib"
 	"encoding/binary"
 	"errors"
 	"image"
@@ -17,7 +16,9 @@ import (
 	"sort"
 
 	"github.com/whhhh1500/goimgtools/internal/density"
+	"github.com/whhhh1500/goimgtools/internal/gflate"
 	"github.com/whhhh1500/goimgtools/internal/outfile"
+	"github.com/whhhh1500/goimgtools/internal/pixels"
 	"github.com/whhhh1500/goimgtools/internal/tiffstream/lzw"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
@@ -260,6 +261,10 @@ func swap16(dst, src []byte) {
 // dropAlpha writes the colour of the pixels of src (four samples of bps
 // bytes each) to dst, three samples a pixel.
 func dropAlpha(dst, src []byte, bps int) {
+	if bps == 1 {
+		pixels.ToRGB(dst, src)
+		return
+	}
 	for i, j := 0, 0; i+4*bps <= len(src); i, j = i+4*bps, j+3*bps {
 		copy(dst[j:j+3*bps], src[i:i+3*bps])
 	}
@@ -495,7 +500,7 @@ func Encode(w io.Writer, src pipeline.Source, o *Options) error {
 			sp.Expect(imageLen)
 			sink = sp
 		}
-		var zw *zlib.Writer
+		var zw *gflate.Zlib
 		var lw *lzw.Writer
 		comp := func() io.WriteCloser {
 			if compression == cLZW {
@@ -507,22 +512,21 @@ func Encode(w io.Writer, src pipeline.Source, o *Options) error {
 				return lw
 			}
 			if zw == nil {
-				zw = zlib.NewWriter(sink)
+				zw = gflate.NewZlib(sink)
 			} else {
 				zw.Reset(sink)
 			}
 			return zw
 		}
 		strips = &stripWriter{sp: sink, comp: comp, size: rowsPerStrip * rowLen}
-		if h := env.Helpers(); h > 0 {
-			// The strips are compressed on helpers, a few at a time, each
-			// with a compressor of its own, and go into the spill in order.
-			slots := h + 1
+		// With helpers the strips are compressed on them, a few at a time, each
+		// with a compressor of its own, and go into the spill in order: as many
+		// as fit in half of what is left of the budget, so that what else needs
+		// memory still gets it; else one after the other, without slots.
+		if slots := min(env.Helpers()+1, int(env.Budget.Spare()/2/(2*strips.size))); slots > 1 && env.Budget.Reserve(int64(slots)*2*strips.size, "tiff strips in flight") == nil {
 			need := int64(slots) * 2 * strips.size
-			if err := env.Budget.Reserve(need, "tiff strips in flight"); err != nil {
-				return err
-			}
 			defer env.Budget.Release(need)
+			defer strips.endSlots()
 			strips.env = env
 			strips.slots = make([]stripSlot, slots)
 			for i := range strips.slots {
@@ -540,7 +544,7 @@ func Encode(w io.Writer, src pipeline.Source, o *Options) error {
 				} else {
 					sl.comp = func(w io.Writer) io.WriteCloser {
 						if sl.zw == nil {
-							sl.zw = zlib.NewWriter(w)
+							sl.zw = gflate.NewZlib(w)
 						} else {
 							sl.zw.Reset(w)
 						}
@@ -863,7 +867,7 @@ type stripSlot struct {
 	raw  []byte
 	out  bytes.Buffer
 	comp func(io.Writer) io.WriteCloser
-	zw   *zlib.Writer
+	zw   *gflate.Zlib
 	lw   *lzw.Writer
 	wait func()
 	err  error
@@ -964,12 +968,23 @@ func (s *stripWriter) launch() {
 	s.busy++
 }
 
+// endSlots waits for the strips still being compressed after an error; they
+// are not written.
+func (s *stripWriter) endSlots() {
+	if s.busy > 0 {
+		defer s.endSlots() // for the others, after a panic of this one too
+		i := (s.next - s.busy + len(s.slots)) % len(s.slots)
+		s.busy--
+		s.slots[i].wait()
+	}
+}
+
 // collect waits for the oldest strip handed out and writes it to the spill.
 func (s *stripWriter) collect() error {
 	i := (s.next - s.busy + len(s.slots)) % len(s.slots)
 	sl := &s.slots[i]
-	sl.wait()
 	s.busy--
+	sl.wait()
 	sl.raw = sl.raw[:0]
 	if sl.err != nil {
 		return sl.err

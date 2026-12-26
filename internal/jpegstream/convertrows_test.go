@@ -18,7 +18,7 @@ func TestConvertRows(t *testing.T) {
 	defer func(v int) { testMCURows = v }(testMCURows)
 	for name, data := range corpus(t) {
 		for _, k := range []int{0, 1, 3} {
-			for _, helpers := range []int{0, 3} {
+			for _, helpers := range []int{0, 4} {
 				testMCURows = k
 				env := func() *pipeline.Env {
 					e := pipeline.NewEnv(0, "")

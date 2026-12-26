@@ -595,7 +595,7 @@ func (m *Image) MaxFileSize(n int64) *Image {
 // colours fall short). When even the highest quality falls short it is
 // written at that.
 //
-// The image is encoded, decoded and compared some eight times; it is kept
+// The image is encoded, decoded and compared some four times; it is kept
 // in working storage meanwhile (a temporary file beyond its memory share).
 // It does not go with MaxFileSize, nor with an animation that Animated
 // keeps (an error wrapping errors.ErrUnsupported). A transparent image
@@ -930,6 +930,8 @@ func (m *Image) write(w io.Writer, ext string) (err error) {
 				// it takes twice the memory with them; for a GIF, see
 				// writeAnimated.)
 				env.SetHelpers(m.threadCount() - 1)
+			} else {
+				env.SetHelpers(m.helperCount())
 			}
 			return m.writeAnimated(w, f, env, inFormat, format)
 		}
@@ -979,6 +981,7 @@ func (m *Image) write(w io.Writer, ext string) (err error) {
 	if m.threadCount() >= 3 {
 		src = pipeline.Async(src)
 	}
+	src = &readOnce{Source: src, env: pipeline.EnvOf(src), free: m.threadCount() - 1 - pipeline.EnvOf(src).Helpers()}
 	defer src.Close()
 	if m.maxBytes > 0 && m.minSSIM > 0 {
 		return errors.New("goimgtools: MaxFileSize and MinSSIM do not go together")
@@ -1384,41 +1387,105 @@ func (m *Image) writeAtSSIM(w io.Writer, src pipeline.Source, format string, met
 		}
 		best = s
 	}
-	sTop, out, err := score(top)
-	if err != nil {
-		return err
+	// The likeness grows with the step: the lowest that reaches it.
+	f := ssimSearch{want: m.minSSIM, lo: bottom - 1, hi: top + 1, quality: top <= 100 && bottom == 1}
+	for f.hi-f.lo > 1 {
+		k := f.next()
+		s, out, err := score(k)
+		if err != nil {
+			return err
+		}
+		if f.tried(k, s); s >= m.minSSIM || k == top {
+			keep(out)
+		} else {
+			out.Close()
+		}
 	}
-	keep(out)
-	if sTop < m.minSSIM {
+	if po, _ := m.optionsFor(format).(PNGOptions); f.hi > top && format == "png" && po.Colors == 0 {
 		// Not even the top: a lossless PNG when no colours were asked for,
 		// else the top as it is.
-		if po, _ := m.optionsFor(format).(PNGOptions); format == "png" && po.Colors == 0 {
-			_, out, err := score(0)
-			if err != nil {
-				return err
-			}
-			keep(out)
+		_, out, err := score(0)
+		if err != nil {
+			return err
 		}
-	} else {
-		// The likeness grows with the step: the lowest that reaches it.
-		lo, hi := bottom-1, top
-		for hi-lo > 1 {
-			mid := (lo + hi) / 2
-			s, out, err := score(mid)
-			if err != nil {
-				return err
-			}
-			if s >= m.minSSIM {
-				hi = mid
-				keep(out)
-			} else {
-				lo = mid
-				out.Close()
-			}
-		}
+		keep(out)
 	}
 	_, err = io.Copy(w, io.NewSectionReader(best, 0, best.Size()))
 	return err
+}
+
+// ssimSearch looks for the lowest step of a knob whose likeness reaches
+// want, between lo, which does not, and hi, which does (at the start the
+// steps just outside the knob, not tried). Halving takes seven or eight
+// tries of a knob of 100 steps, and a try encodes, decodes and measures the
+// whole image. What is lost, 1 less the likeness, is close to a power of
+// how coarse the step is, so that two tries tell about where the wanted one
+// is, and mostly the next two are that step and the one below it. Wherever
+// the likeness grows with the step it finds the step halving finds.
+type ssimSearch struct {
+	want    float64
+	lo, hi  int
+	quality bool // steps are qualities of 1 to 100; else numbers of colours
+	// Tried steps: how coarse, and what was lost, both as logarithms.
+	x, y  []float64
+	wide  int // tries since the steps between lo and hi were last halved
+	width int
+}
+
+// coarse is the logarithm of how coarse step k is: of the scale of the
+// quantization tables JPEG has at quality k, or of 1 over the colours.
+func (f *ssimSearch) coarse(k int) float64 {
+	switch {
+	case !f.quality:
+		return -math.Log2(float64(k))
+	case k < 50:
+		return math.Log2(5000 / float64(k))
+	}
+	return math.Log2(float64(202 - 2*min(k, 100)))
+}
+
+// next is the step to try, between lo and hi.
+func (f *ssimSearch) next() int {
+	if f.width == 0 {
+		f.width = f.hi - f.lo
+	}
+	if f.wide >= 3 {
+		// The guesses do not close in: halve.
+		return (f.lo + f.hi) / 2
+	}
+	goal := math.Log2(max(1-f.want, 1e-6))
+	// The line through the last two tries; through the one try with a slope
+	// that is usual; without any, through a usual photograph's.
+	x0, y0, slope := 5.3, -5.6, 0.8
+	if !f.quality {
+		x0, y0, slope = -6.5, -5, 1.0
+	}
+	if n := len(f.x); n > 0 {
+		x0, y0 = f.x[n-1], f.y[n-1]
+		if n > 1 && f.x[n-2] != x0 {
+			slope = max(0.3, min((f.y[n-2]-y0)/(f.x[n-2]-x0), 2))
+		}
+	}
+	x := x0 + (goal-y0)/slope
+	// The lowest step that is no coarser than that.
+	k := f.lo + 1
+	for k < f.hi-1 && f.coarse(k) > x {
+		k++
+	}
+	return k
+}
+
+// tried takes in that step k scored s.
+func (f *ssimSearch) tried(k int, s float64) {
+	f.x, f.y = append(f.x, f.coarse(k)), append(f.y, math.Log2(max(1-s, 1e-6)))
+	if s >= f.want {
+		f.hi = k
+	} else {
+		f.lo = k
+	}
+	if f.wide++; 2*(f.hi-f.lo) <= f.width {
+		f.wide, f.width = 0, f.hi-f.lo
+	}
 }
 
 // ssimOf decodes the file in out (of format) and measures it against the
@@ -1438,7 +1505,9 @@ func ssimOf(rec *pipeline.Recording, out *pipeline.Spill, format string, env *pi
 	defer got.Close()
 	var a pipeline.Source = ref
 	if format == "jpeg" || format == "tiff" {
-		a = ops.Flatten(ref, color.Black)
+		black, done := onBlack(ref)
+		defer done()
+		a = black
 	}
 	return metric.SSIM(a, got)
 }

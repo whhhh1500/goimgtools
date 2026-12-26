@@ -1,6 +1,7 @@
 package svg
 
 import (
+	"encoding/binary"
 	"image/color"
 	"math"
 	"strconv"
@@ -32,7 +33,16 @@ type gradient struct {
 	sweep      bool
 	start, end float64
 	spread     int
-	lut        [lutSize][4]uint8
+	lut        *lutTable // shared, not written to once made
+}
+
+// lutTable is the colours along a gradient.
+type lutTable [lutSize][4]uint8
+
+// fadedLut is a table with every colour more transparent by o.
+type fadedLut struct {
+	of *lutTable
+	o  float64
 }
 
 const (
@@ -55,8 +65,9 @@ func premul(r, g, b, a float64) [4]uint8 {
 	return [4]uint8{uint8(math.Round(float64(r * k))), uint8(math.Round(float64(g * k))), uint8(math.Round(float64(b * k))), uint8(math.Round(a))}
 }
 
-// faded is the shader with every colour more transparent by o.
-func (s *shader) faded(o float64) *shader {
+// faded is s with every colour more transparent by o. The shapes of one
+// gradient share its table, and the faded ones that of theirs.
+func (b *builder) faded(s *shader, o float64) *shader {
 	f := func(c [4]uint8) [4]uint8 {
 		var out [4]uint8
 		for i, v := range c {
@@ -74,8 +85,16 @@ func (s *shader) faded(o float64) *shader {
 	}
 	if s.grad != nil {
 		g := *s.grad
-		for i := range g.lut {
-			g.lut[i] = f(g.lut[i])
+		k := fadedLut{g.lut, o}
+		if g.lut = b.fadedLuts[k]; g.lut == nil {
+			g.lut = new(lutTable)
+			for i, c := range k.of {
+				g.lut[i] = f(c)
+			}
+			if b.fadedLuts == nil {
+				b.fadedLuts = map[fadedLut]*lutTable{}
+			}
+			b.fadedLuts[k] = g.lut
 		}
 		t.grad = &g
 	}
@@ -493,6 +512,24 @@ func (b *builder) gradient(g *node, opacity float64, st style, segs []seg, m mat
 			break
 		}
 	}
+	key := make([]byte, 0, 9+20*len(sv))
+	key = binary.LittleEndian.AppendUint64(key, math.Float64bits(opacity))
+	if linear {
+		key = append(key, 1)
+	}
+	for _, s := range sv {
+		key = binary.LittleEndian.AppendUint64(key, math.Float64bits(s.off))
+		key = append(key, s.c.R, s.c.G, s.c.B, s.c.A)
+		key = binary.LittleEndian.AppendUint64(key, math.Float64bits(s.a))
+	}
+	if gr.lut = b.luts[string(key)]; gr.lut != nil {
+		return &shader{grad: gr}
+	}
+	gr.lut = new(lutTable)
+	if b.luts == nil {
+		b.luts = map[string]*lutTable{}
+	}
+	b.luts[string(key)] = gr.lut
 	k := 0
 	for i := range gr.lut {
 		t := float64(i) / (lutSize - 1)

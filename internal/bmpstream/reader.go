@@ -24,6 +24,7 @@ import (
 	"math/bits"
 
 	"github.com/whhhh1500/goimgtools/internal/density"
+	"github.com/whhhh1500/goimgtools/internal/pixels"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
@@ -86,27 +87,16 @@ func palettedRow(p, b []byte, width, bpp int, palette color.Palette) error {
 // rgbRow converts one row of a 24 bit-per-pixel BMP image from b to p. It
 // is the body of the row loop of x/image's decodeRGB.
 func rgbRow(p, b []byte) {
-	for i, j := 0, 0; i < len(p); i, j = i+4, j+3 {
-		// BMP images are stored in BGR order rather than RGB order.
-		p[i+0] = b[j+2]
-		p[i+1] = b[j+1]
-		p[i+2] = b[j+0]
-		p[i+3] = 0xFF
-	}
+	// BMP images are stored in BGR order rather than RGB order.
+	pixels.FromBGR(p, b)
 }
 
 // nrgbaRow converts one row of a 32 bit-per-pixel BMP image from b to p. It
 // is the body of the row loop of x/image's decodeNRGBA, which reads the row
 // into p and converts it in place.
 func nrgbaRow(p, b []byte, allowAlpha bool) {
-	copy(p, b)
-	for i := 0; i < len(p); i += 4 {
-		// BMP images are stored in BGRA order rather than RGBA order.
-		p[i+0], p[i+2] = p[i+2], p[i+0]
-		if !allowAlpha {
-			p[i+3] = 0xFF
-		}
-	}
+	// BMP images are stored in BGRA order rather than RGBA order.
+	pixels.Swap(p, b, !allowAlpha)
 }
 
 // stream is a BMP image decoded strip by strip.

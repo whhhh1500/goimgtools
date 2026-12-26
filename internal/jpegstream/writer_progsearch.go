@@ -27,6 +27,9 @@ package jpegstream
 // freqSplits are where the first scans of a group may split their band.
 var freqSplits = [...]int{2, 8, 5, 12, 18}
 
+// cutOrder are the indexes of freqSplits from the lowest to the highest.
+var cutOrder = [len(freqSplits)]int{0, 2, 1, 3, 4}
+
 // progGroup is the AC coefficients of one or two components.
 type progGroup struct {
 	comps []int
@@ -40,6 +43,7 @@ type progGroup struct {
 	// splits[0] codes 1..63 at al, splits[i+1] the bands of freqSplits[i].
 	splits [][]*progScan
 	split  int
+	bands  []*bandCounter // what counts the first scans
 }
 
 func newProgGroup(e *encoder, comps []int, alMax int) *progGroup {
@@ -47,9 +51,9 @@ func newProgGroup(e *encoder, comps []int, alMax int) *progGroup {
 	for al := 0; al <= alMax; al++ {
 		var first []*progScan
 		for _, ci := range comps {
-			first = append(first,
-				&progScan{e: e, gather: true, comps: []int{ci}, ss: 1, se: 8, al: al},
-				&progScan{e: e, gather: true, comps: []int{ci}, ss: 9, se: 63, al: al})
+			c := newBandCounter(e, ci, al, 8)
+			g.bands = append(g.bands, c)
+			first = append(first, c.lo[0], c.hi[0])
 		}
 		g.first = append(g.first, first)
 		if al < alMax {
@@ -76,19 +80,19 @@ func (g *progGroup) chooseAl(e *encoder) {
 			best, g.al = c, al
 		}
 	}
-	whole := []*progScan{}
-	for _, ci := range g.comps {
-		whole = append(whole, &progScan{e: e, gather: true, comps: []int{ci}, ss: 1, se: 63, al: g.al})
+	cuts := make([]int, len(freqSplits))
+	for i, s := range cutOrder {
+		cuts[i] = freqSplits[s]
 	}
-	g.splits = [][]*progScan{whole}
-	for _, s := range freqSplits {
-		var c []*progScan
-		for _, ci := range g.comps {
-			c = append(c,
-				&progScan{e: e, gather: true, comps: []int{ci}, ss: 1, se: s, al: g.al},
-				&progScan{e: e, gather: true, comps: []int{ci}, ss: s + 1, se: 63, al: g.al})
+	g.bands = nil
+	g.splits = make([][]*progScan, 1+len(freqSplits))
+	for _, ci := range g.comps {
+		c := newBandCounter(e, ci, g.al, cuts...)
+		g.bands = append(g.bands, c)
+		g.splits[0] = append(g.splits[0], c.all)
+		for i, s := range cutOrder {
+			g.splits[1+s] = append(g.splits[1+s], c.lo[i], c.hi[i])
 		}
-		g.splits = append(g.splits, c)
 	}
 }
 
@@ -128,26 +132,28 @@ func newProgSearch(e *encoder, nComponent int) *progSearch {
 }
 
 // counted are the scans counted while the image is quantized.
-func (ps *progSearch) counted() []*progScan {
-	out := []*progScan{ps.dc}
+func (ps *progSearch) counted() []scanCounter {
+	out := []scanCounter{ps.dc}
 	for _, g := range ps.groups {
-		for _, c := range g.first {
-			out = append(out, c...)
+		for _, c := range g.bands {
+			out = append(out, c)
 		}
 		for _, c := range g.refine {
-			out = append(out, c...)
+			for _, s := range c {
+				out = append(out, s)
+			}
 		}
 	}
 	return out
 }
 
 // splitScans are the band split candidates, once Al is chosen.
-func (ps *progSearch) splitScans() []*progScan {
-	var out []*progScan
+func (ps *progSearch) splitScans() []scanCounter {
+	var out []scanCounter
 	for _, g := range ps.groups {
 		g.chooseAl(ps.dc.e)
-		for _, c := range g.splits {
-			out = append(out, c...)
+		for _, c := range g.bands {
+			out = append(out, c)
 		}
 	}
 	return out

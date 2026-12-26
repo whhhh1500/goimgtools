@@ -1,6 +1,7 @@
 package ops
 
 import (
+	"encoding/binary"
 	"errors"
 	"image"
 	"image/color"
@@ -32,22 +33,18 @@ func Levels(src pipeline.Source, lut *[256]uint8) pipeline.Source {
 // (sharp's greyscale), to the byte: see grey. An opaque source gives
 // *image.Gray strips; transparency is kept.
 func GrayscaleLinear(src pipeline.Source) pipeline.Source {
-	t := labTables()
 	if !pipeline.IsOpaque(src) {
-		return pipeline.Map(src, func(strip *image.NRGBA) error {
-			for i := 0; i+3 < len(strip.Pix); i += 4 {
-				p := strip.Pix[i : i+4 : i+4]
-				v := t.grey(p[0], p[1], p[2])
-				p[0], p[1], p[2] = v, v, v
-			}
-			return nil
-		})
+		var lut [256]uint32
+		for i := range lut {
+			lut[i] = uint32(i) * 0x010101
+		}
+		return throughGrey(src, &lut)
 	}
 	if src.ColorModel() == color.GrayModel {
 		return src // the grey of a grey is itself
 	}
 	return &grayOf{src: pipeline.Map(src, func(*image.NRGBA) error { return nil }), env: pipeline.EnvOf(src),
-		f: t.grey}
+		f: labTables().greyRow}
 }
 
 // NegateAll turns every channel of src into its opposite, alpha too (an
@@ -118,25 +115,27 @@ func Threshold(src pipeline.Source, level int) pipeline.Source {
 		lut[i] = 255
 	}
 	if !pipeline.IsOpaque(src) {
-		return pipeline.Map(src, func(strip *image.NRGBA) error {
-			for i := 0; i+3 < len(strip.Pix); i += 4 {
-				p := strip.Pix[i : i+4 : i+4]
-				v := lut[t.grey(p[0], p[1], p[2])]
-				p[0], p[1], p[2] = v, v, v
-			}
-			return nil
-		})
+		var c [256]uint32
+		for i, v := range lut {
+			c[i] = uint32(v) * 0x010101
+		}
+		return throughGrey(src, &c)
 	}
 	return &grayOf{src: pipeline.Map(src, func(*image.NRGBA) error { return nil }), env: pipeline.EnvOf(src),
-		f: func(r, g, b uint8) uint8 { return lut[t.grey(r, g, b)] }}
+		f: func(dst, pix []uint8) {
+			t.greyRow(dst, pix)
+			for i, v := range dst {
+				dst[i] = lut[v]
+			}
+		}}
 }
 
 // grayOf makes *image.Gray strips of the NRGBA strips of a source, each
-// pixel's grey f of its colour, or its channel ch when f is nil.
+// row's greys worked out by f, or its channel ch when f is nil.
 type grayOf struct {
 	src      pipeline.Source
 	env      *pipeline.Env
-	f        func(r, g, b uint8) uint8
+	f        func(dst, pix []uint8)
 	ch       int
 	buf      []uint8
 	reserved int64
@@ -179,9 +178,7 @@ func (g *grayOf) Next() (image.Image, error) {
 			}
 			continue
 		}
-		for x := range d {
-			d[x] = g.f(sp[4*x], sp[4*x+1], sp[4*x+2])
-		}
+		g.f(d, sp)
 	}
 	return out, nil
 }
@@ -253,31 +250,53 @@ func Tint(src pipeline.Source, c color.Color) pipeline.Source {
 	t := labTables()
 	n := color.NRGBAModel.Convert(c).(color.NRGBA)
 	_, ta, tb := t.toLab(n.R, n.G, n.B)
-	var lut [256][3]uint8
+	var lut [256]uint32
 	for v := range lut {
 		L, _, _ := t.toLab(uint8(v), uint8(v), uint8(v))
 		l := float64(L) / 100
 		w := float32(1 - float64(4*(l-0.5)*(l-0.5)))
-		lut[v][0], lut[v][1], lut[v][2] = t.fromLab(L, w*ta, w*tb)
+		r, g, b := t.fromLab(L, w*ta, w*tb)
+		lut[v] = uint32(r) | uint32(g)<<8 | uint32(b)<<16
 	}
-	return pipeline.Map(src, func(strip *image.NRGBA) error {
-		for i := 0; i+3 < len(strip.Pix); i += 4 {
-			p := strip.Pix[i : i+4 : i+4]
-			o := &lut[t.grey(p[0], p[1], p[2])]
-			p[0], p[1], p[2] = o[0], o[1], o[2]
-		}
-		return nil
-	})
+	return throughGrey(src, &lut)
 }
 
 // GreyRow sets dst[i] to libvips' 8-bit B_W (sharp's greyscale) of the
 // colour of pixel i of the NRGBA pixels pix, to the byte (see grey).
 func GreyRow(dst, pix []uint8) {
-	t := labTables()
-	for i := range dst {
+	labTables().greyRow(dst, pix)
+}
+
+// greyRow is grey of the pixels of pix.
+func (t *labTable) greyRow(dst, pix []uint8) {
+	n := 0
+	if useLabSIMD {
+		if n = len(dst) &^ 7; n > 0 {
+			greySIMD(&dst[0], &pix[:4*n][0], n, t)
+		}
+	}
+	for i := n; i < len(dst); i++ {
 		p := pix[4*i : 4*i+3 : 4*i+3]
 		dst[i] = t.grey(p[0], p[1], p[2])
 	}
+}
+
+// throughGrey gives every pixel of src the colour lut has for its grey,
+// red lowest; transparency is kept.
+func throughGrey(src pipeline.Source, lut *[256]uint32) pipeline.Source {
+	t := labTables()
+	return pixelParts(src, func(_ int, px []uint8) {
+		var grey [256]uint8
+		for len(px) > 0 {
+			n := min(len(px), 4*len(grey))
+			t.greyRow(grey[:n/4], px)
+			for i, v := range grey[:n/4] {
+				p := px[4*i : 4*i+4 : 4*i+4]
+				binary.LittleEndian.PutUint32(p, lut[v]|uint32(p[3])<<24)
+			}
+			px = px[n:]
+		}
+	})
 }
 
 // grey is libvips' 8-bit B_W of an sRGB colour, to the byte (checked
@@ -339,22 +358,7 @@ func Normalize(src pipeline.Source, lower, upper float64) (pipeline.Source, erro
 	if hi-lo > 1 {
 		f := float32(100.0 / float64(hi-lo))
 		a := -float32(lo) * f
-		out = pipeline.Map(replay, func(strip *image.NRGBA) error {
-			var lastIn, lastOut [3]uint8
-			have := false
-			for i := 0; i+3 < len(strip.Pix); i += 4 {
-				p := strip.Pix[i : i+4 : i+4]
-				in := [3]uint8{p[0], p[1], p[2]}
-				if have && in == lastIn {
-					p[0], p[1], p[2] = lastOut[0], lastOut[1], lastOut[2]
-					continue
-				}
-				L, la, lb := t.toLab(p[0], p[1], p[2])
-				p[0], p[1], p[2] = t.fromLab(float32(L*f)+a, la, lb)
-				lastIn, lastOut, have = in, [3]uint8{p[0], p[1], p[2]}, true
-			}
-			return nil
-		})
+		out = labTurn(replay, true, &[4]float32{f, a, 1, 0})
 	}
 	return &recorded{Source: out, rec: rec, src: counted}, nil
 }
@@ -369,21 +373,31 @@ type lightness struct {
 }
 
 func (s *lightness) count(pix []uint8) {
-	var last [3]uint8
-	lastL, have := 0, false
-	for i := 0; i+3 < len(pix); i += 4 {
-		c := [3]uint8{pix[i], pix[i+1], pix[i+2]}
-		if !have || c != last {
-			L, _, _ := s.t.toLab(c[0], c[1], c[2])
-			lastL, last = max(0, min(100, int(L))), c
-			if s.n == 0 && !have {
-				s.min, s.max = lastL, lastL
+	var levels [256]uint8
+	for ; len(pix) >= 4; pix = pix[4*min(len(pix)/4, len(levels)):] {
+		n, done := min(len(pix)/4, len(levels)), 0
+		if useLabSIMD {
+			if done = n &^ 7; done > 0 {
+				lightnessSIMD(&levels[0], &pix[0], done, s.t)
 			}
-			have = true
-			s.min, s.max = min(s.min, lastL), max(s.max, lastL)
 		}
-		s.hist[lastL]++
-		s.n++
+		var last uint32
+		for i := done; i < n; i++ {
+			p := pix[4*i : 4*i+4 : 4*i+4]
+			if c := uint32(p[0]) | uint32(p[1])<<8 | uint32(p[2])<<16; i > done && c == last {
+				levels[i] = levels[i-1]
+			} else {
+				levels[i], last = uint8(max(0, min(100, int(s.t.lightness(p[0], p[1], p[2]))))), c
+			}
+		}
+		if s.n == 0 {
+			s.min, s.max = int(levels[0]), int(levels[0])
+		}
+		for _, l := range levels[:n] {
+			s.hist[l]++
+			s.min, s.max = min(s.min, int(l)), max(s.max, int(l))
+		}
+		s.n += int64(n)
 	}
 }
 

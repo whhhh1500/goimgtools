@@ -41,6 +41,10 @@ import (
 
 // Options are the encoding parameters.
 type Options struct {
+	// OwnBudget says that the budget is the encoder's and its source's
+	// alone, so that it need not leave a part of it for other threads (see
+	// encoder.room).
+	OwnBudget bool
 	// Effort trades speed for size: 1 is the fastest, 9 gives the smallest
 	// files. Zero means the default (5).
 	Effort int
@@ -191,7 +195,7 @@ func Encode(w io.Writer, src pipeline.Source, o *Options) error {
 		if o.NearLossless < 0 || o.NearLossless > 5 {
 			return errors.New("goimgtools: webp near-lossless bits must be 0 to 5")
 		}
-		e.clean, e.nearLossless = o.Clean, o.NearLossless
+		e.clean, e.nearLossless, e.ownBudget = o.Clean, o.NearLossless, o.OwnBudget
 	}
 	defer e.close()
 	return e.encode(src)
@@ -211,6 +215,7 @@ type encoder struct {
 	// Options.Clean and Options.NearLossless.
 	clean        bool
 	nearLossless int
+	ownBudget    bool
 	few          bool // at most 16 colours: the packed and the unpacked pixels race
 }
 
@@ -227,8 +232,30 @@ func (e *encoder) unreserve(n int64) {
 	e.reserved -= n
 }
 
-// avail is the part of the budget nobody has reserved.
+// avail is the part of the budget nobody has reserved. With threads it
+// depends on what the stages before the encoder hold at the moment: only what
+// makes no difference to the file may go by it (see room).
 func (e *encoder) avail() int64 { return e.env.Budget.Limit() - e.env.Budget.Used() }
+
+// room is the part of the budget the encoder may plan with, where the plan
+// shows in the file: the limit less what it holds itself and an allowance
+// for everything else (the strips between threads, the write buffers of
+// spills), so that it is the same whatever the other threads are doing. When
+// the stages before it hold more than the allowance, or the limit is too
+// small to set one aside, the plan goes by what they leave.
+func (e *encoder) room() int64 {
+	limit, a := e.env.Budget.Limit(), e.avail()
+	if e.ownBudget || limit < 5<<20 {
+		return a
+	}
+	others := min(limit/3, 3<<20)
+	if limit >= 32<<20 {
+		// What is planned is far below such a limit, but for the widest
+		// images, whose plan a larger allowance would change.
+		others = 1 << 20
+	}
+	return min(a, max(0, limit-others-e.reserved))
+}
 
 func (e *encoder) close() {
 	if e.probe != nil {
@@ -490,7 +517,7 @@ func (e *encoder) newRace(palette []uint32, specs ...spec) (*race, error) {
 			limit++ // beside the others, not instead of one
 		}
 	}
-	n := min(len(specs), limit, max(1, int(e.avail()/raceMem)))
+	n := min(len(specs), limit, max(1, int(e.room()/raceMem)))
 	rc := &race{e: e, next: raceFirst}
 	for i, s := range specs[:n] {
 		f, err := e.newFrontend(s, palette, n-i)
@@ -514,7 +541,7 @@ func (e *encoder) newRace(palette []uint32, specs ...spec) (*race, error) {
 			}
 		}
 		need := int64(max(len(share)-1, 0)) * optimalBytes
-		if len(rc.alive) > 1 && need <= e.avail()/4 && e.reserve(need, "webp optimal parse") == nil {
+		if len(rc.alive) > 1 && need <= min(e.avail(), e.room())/4 && e.reserve(need, "webp optimal parse") == nil {
 			for _, f := range share[min(1, len(share)):] {
 				f.tok.opt = newOptimal()
 			}
@@ -524,7 +551,7 @@ func (e *encoder) newRace(palette []uint32, specs ...spec) (*race, error) {
 		parts := min(16, 2*(helpers+1))
 		for _, f := range share {
 			mem := searchMem(parts)
-			if mem > e.avail()/4 || f.reserve(mem, "webp LZ77 search") != nil {
+			if mem > min(e.avail(), e.room())/4 || f.reserve(mem, "webp LZ77 search") != nil {
 				break
 			}
 			f.passOne += mem

@@ -27,3 +27,10 @@ var dpAsm = true
 
 //go:noescape
 func simplePositionsAsm(cache *lzMatch, costToEnd, items *uint32, dp *dpTables, i, cp int, best, baseCost uint32) (ni, ncp int, nbest uint32)
+
+// matchPositionsAsm works out the positions before i that simplePositions
+// leaves, as findMinCostPath does, for as long as there are such and none
+// needs rebasing, and returns what simplePositions does. It needs AVX2.
+//
+//go:noescape
+func matchPositionsAsm(cache *lzMatch, costToEnd, items *uint32, dp *dpTables, i, cp int, best, baseCost uint32) (ni, ncp int, nbest uint32)

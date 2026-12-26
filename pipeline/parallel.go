@@ -6,6 +6,82 @@ import (
 	"sync/atomic"
 )
 
+// helperSet counts the helpers of a pipeline: all of them, and the free ones.
+type helperSet struct {
+	all, free atomic.Int32
+	// With shared, the goroutines of Async work on helpers too, taking one
+	// for each strip.
+	shared  bool
+	waiting atomic.Int32
+	mu      sync.Mutex
+	wake    sync.Cond
+}
+
+// acquire waits for a helper to make a strip with. It is not needed while
+// the stage that wants the strip waits for it (hungry): then its core is
+// free for that. ok is false when the stage was closed.
+func (h *helperSet) acquire(hungry, closed *atomic.Bool) (own, ok bool) {
+	if closed.Load() {
+		return false, false
+	}
+	if hungry.Load() {
+		return false, true
+	}
+	if h.take() {
+		return true, true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.waiting.Add(1)
+	defer h.waiting.Add(-1)
+	for {
+		if closed.Load() {
+			return false, false
+		}
+		if hungry.Load() {
+			return false, true
+		}
+		if h.take() {
+			return true, true
+		}
+		h.wake.Wait()
+	}
+}
+
+// signal wakes those that wait in acquire.
+func (h *helperSet) signal() {
+	if h.waiting.Load() > 0 {
+		h.mu.Lock()
+		h.wake.Broadcast()
+		h.mu.Unlock()
+	}
+}
+
+// ShareHelpers is SetHelpers for a pipeline whose Async stages work on the
+// helpers as well, instead of on cores of their own: each takes one for as
+// long as it makes a strip, or works on the core of the stage that waits for
+// the strip. A stage that waits then leaves its core to the others. Call it
+// before the stages are made; n goroutines and that of the last stage are
+// busy at a time.
+func (e *Env) ShareHelpers(n int) {
+	e.SetHelpers(n)
+	h := e.helpers
+	h.shared, h.wake.L = true, &h.mu
+}
+
+// take takes a free helper, if there is one.
+func (h *helperSet) take() bool {
+	for n := h.free.Load(); n > 0; n = h.free.Load() {
+		if h.free.CompareAndSwap(n, n-1) {
+			return true
+		}
+	}
+	return false
+}
+
+// give gives a helper back, or adds one.
+func (h *helperSet) give() { h.free.Add(1); h.signal() }
+
 // SetHelpers lets the stages of the pipeline share their work with up to
 // n goroutines besides their own (see Parallel); 0, the default, keeps all
 // the work of a stage on the goroutine that pulls its strips. It is a
@@ -13,21 +89,33 @@ import (
 // than n helpers are busy at a time. Call it before the pipeline is
 // built, since stages that share work set themselves up for it then.
 func (e *Env) SetHelpers(n int) {
-	e.helpers = nil
-	if n > 0 {
-		e.helpers = make(chan struct{}, n)
-		for i := 0; i < n; i++ {
-			e.helpers <- struct{}{}
-		}
-	}
+	e.helpers = new(helperSet)
+	e.AddHelpers(n)
 }
 
-// Helpers is what SetHelpers was given.
+// AddHelpers adds n helpers while the pipeline runs: the cores of stages
+// that have done their work, for those that still have some (an encoder that
+// goes on once the last strip is read). Helpers then says more than it did
+// when the pipeline was built, so that a stage which sizes its buffers by it
+// asks once.
+func (e *Env) AddHelpers(n int) {
+	if n <= 0 {
+		return
+	}
+	if e.helpers == nil {
+		e.helpers = new(helperSet)
+	}
+	e.helpers.all.Add(int32(n))
+	e.helpers.free.Add(int32(n))
+}
+
+// Helpers is how many helpers there are, busy or free: what SetHelpers was
+// given and AddHelpers added.
 func (e *Env) Helpers() int {
-	if e == nil {
+	if e == nil || e.helpers == nil {
 		return 0
 	}
-	return cap(e.helpers)
+	return int(e.helpers.all.Load())
 }
 
 // Parallel calls fn(0), fn(1), …, fn(n-1), each once, and returns when all
@@ -53,6 +141,7 @@ func (e *Env) Parallel(n int, fn func(i int)) {
 		}
 		return
 	}
+	helpers := e.helpers
 	var (
 		next   atomic.Int64
 		failed atomic.Pointer[PanicError]
@@ -65,18 +154,16 @@ func (e *Env) Parallel(n int, fn func(i int)) {
 		if taken >= n-1 || next.Load() >= int64(n)-1 {
 			return false
 		}
-		select {
-		case <-e.helpers:
-			taken++
-			wg.Add(1)
-			go func() {
-				defer func() { e.helpers <- struct{}{}; wg.Done() }()
-				work(false)
-			}()
-			return true
-		default:
+		if !helpers.take() {
 			return false
 		}
+		taken++
+		wg.Add(1)
+		go func() {
+			defer func() { helpers.give(); wg.Done() }()
+			work(false)
+		}()
+		return true
 	}
 	work = func(caller bool) {
 		defer func() {
@@ -137,9 +224,8 @@ func (e *Env) TryGo(fn func()) (wait func(), ok bool) {
 	if e.Helpers() == 0 {
 		return nil, false
 	}
-	select {
-	case <-e.helpers:
-	default:
+	helpers := e.helpers
+	if !helpers.take() {
 		return nil, false
 	}
 	var failed *PanicError
@@ -153,7 +239,7 @@ func (e *Env) TryGo(fn func()) (wait func(), ok bool) {
 				}
 				failed = p
 			}
-			e.helpers <- struct{}{}
+			helpers.give()
 			close(done)
 		}()
 		fn()

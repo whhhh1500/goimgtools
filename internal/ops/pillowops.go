@@ -1,6 +1,7 @@
 package ops
 
 import (
+	"encoding/binary"
 	"errors"
 	"image"
 	"math"
@@ -270,10 +271,23 @@ func Enhance(src pipeline.Source, kind int, factor float64) (pipeline.Source, er
 	switch kind {
 	case EnhanceColor:
 		return pipeline.Map(src, func(strip *image.NRGBA) error {
-			for i := 0; i+3 < len(strip.Pix); i += 4 {
-				p := strip.Pix[i : i+4 : i+4]
-				l := pillowLuma(p[0], p[1], p[2])
-				p[0], p[1], p[2] = blend(l, p[0], f), blend(l, p[1], f), blend(l, p[2], f)
+			// A run of pixels at a time: their greys, alpha as it is (which
+			// blends to itself), then those blended with them.
+			var buf [512]uint8
+			for px := strip.Pix; len(px) > 0; {
+				n := min(len(px), len(buf))
+				grey := buf[:n]
+				for i := 0; i+3 < n; i += 4 {
+					v := binary.LittleEndian.Uint32(px[i:])
+					l := uint32(pillowLuma(uint8(v), uint8(v>>8), uint8(v>>16)))
+					binary.LittleEndian.PutUint32(grey[i:], l*0x010101|v&0xff000000)
+				}
+				if blendRow(grey, px[:n], f); f-f != 0 {
+					for i := 3; i < n; i += 4 {
+						grey[i] = px[i]
+					}
+				}
+				px = px[copy(px, grey):]
 			}
 			return nil
 		}), nil

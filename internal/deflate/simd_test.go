@@ -328,3 +328,86 @@ func TestSimplePositionsAsm(t *testing.T) {
 		t.Fatalf("the cost needed rebasing %d times: too few to tell", rebased)
 	}
 }
+
+// TestMatchPositionsAsm: the parse and its cost are those of the Go code
+// for positions of any number of matches, up to the longest, one length or
+// many after the one before, at the start of the block too, and with costs
+// that need rebasing.
+func TestMatchPositionsAsm(t *testing.T) {
+	if !dpAsm || !useSIMD {
+		t.Skip("no assembly")
+	}
+	defer func() { dpAsm = true }()
+	rng := rand.New(rand.NewPCG(61, 62))
+	const most = 3000
+	rebased := 0
+	for round := range 400 {
+		n := 1 + rng.IntN(most)
+		if round%4 == 0 {
+			n = 1 + rng.IntN(20)
+		}
+		var cs [2]*Compressor
+		for k := range cs {
+			cs[k] = New(Params{BlockLen: most, CachePerBlock: 60})
+		}
+		c := cs[0]
+		cp := 0
+		few := 1 + rng.IntN(30) // steps between the lengths, about
+		for i := range n {
+			matches := 0
+			longest := min(maxMatch, n-i+round%2*maxMatch) // in some rounds past the end of the block
+			if round%5 == 0 || rng.IntN(8) > round%8 {
+				longest = min(longest, 8)
+			}
+			for l := 2 + 1 + rng.IntN(few); l <= longest && matches < 50; l += 1 + rng.IntN(few) {
+				c.cache[cp] = lzMatch{uint16(l), uint16(1 + rng.IntN(1<<(1+rng.IntN(15))))}
+				cp++
+				matches++
+			}
+			c.cache[cp] = lzMatch{uint16(matches), uint16(rng.IntN(256))}
+			cp++
+		}
+		scale := 200
+		if round%5 == 0 {
+			scale = 12000 // costs that soon need rebasing
+		}
+		for i := range c.costs.literal {
+			c.costs.literal[i] = uint32(16 + rng.IntN(scale))
+		}
+		for i := range c.costs.offsetSlot {
+			c.costs.offsetSlot[i] = uint32(rng.IntN(2 * scale))
+		}
+		for i := range c.costs.length {
+			c.costs.length[i] = uint32(scale/2 + rng.IntN(1+rng.IntN(2*scale)))
+		}
+		c.costToEnd[n] = 0
+		for i := n + 1; i <= n+maxMatch; i++ {
+			c.costToEnd[i] = (rebaseThreshold / 2) << packedCostShift
+		}
+		copy(cs[1].cache, c.cache)
+		copy(cs[1].costToEnd, c.costToEnd)
+		cs[1].costs = c.costs
+		var cost [2]uint32
+		for k, x := range cs {
+			dpAsm = k == 1
+			cost[k] = x.findMinCostPath(n, cp)
+		}
+		if cost[0] >= rebaseThreshold {
+			rebased++
+		}
+		if cost[0] != cost[1] {
+			t.Fatalf("round %d, %d bytes: cost %d, want %d", round, n, cost[1], cost[0])
+		}
+		for i := range n {
+			if cs[1].items[i] != c.items[i] || cs[1].costToEnd[i] != c.costToEnd[i] {
+				t.Fatalf("round %d, position %d of %d: item %#x and cost %#x, want %#x and %#x", round, i, n, cs[1].items[i], cs[1].costToEnd[i], c.items[i], c.costToEnd[i])
+			}
+		}
+		if cs[1].dp != c.dp {
+			t.Fatalf("round %d: other costs left", round)
+		}
+	}
+	if rebased < 10 {
+		t.Fatalf("the cost needed rebasing %d times: too few to tell", rebased)
+	}
+}

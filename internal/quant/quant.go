@@ -465,10 +465,9 @@ func (q *quantized) polish(cent [][4]float64, solid int) error {
 		}
 	}
 	ic := make([][4]int32, len(cent))
-	wt := make([][]float64, workers)
-	sum := make([][][4]float64, workers)
-	for r := range workers {
-		wt[r], sum[r] = make([]float64, len(cent)), make([][4]float64, len(cent))
+	sums := make([]centreSums, workers)
+	for r := range sums {
+		sums[r] = centreSums{make([]int64, len(cent)), make([][4]int64, len(cent))}
 	}
 	rest := make([]*searcher, workers)
 	first := make([]*searcher, workers)
@@ -481,8 +480,8 @@ func (q *quantized) polish(cent [][4]float64, solid int) error {
 		// Opaque pixels go to the first solid centres, the others to the
 		// rest (see centres).
 		for r := range workers {
-			clear(wt[r])
-			clear(sum[r])
+			clear(sums[r].wt)
+			clear(sums[r].sum)
 			rest[r] = newSearcher(ic[solid:], q.env.Budget)
 			first[r] = rest[r]
 			if solid > 0 {
@@ -493,34 +492,6 @@ func (q *quantized) polish(cent [][4]float64, solid int) error {
 			for r := range workers {
 				rest[r].release()
 				first[r].release()
-			}
-		}
-		// row adds the pixels of a stored row to worker r's sums.
-		row := func(r int, px []byte) {
-			wt, sum, rest, first := wt[r], sum[r], rest[r], first[r]
-			prev, pi := uint32(0), -1
-			var t [4]int32
-			for i := 0; i < len(px); i += 4 {
-				p := px[i : i+4 : i+4]
-				if p[3] == 0 {
-					continue
-				}
-				if key := pixKey(p); pi < 0 || key != prev {
-					t = coords(p[0], p[1], p[2], p[3])
-					prev = key
-					if p[3] == 255 && solid > 0 {
-						pi = first.nearest(t[0], t[1], t[2], t[3])
-					} else {
-						pi = solid + rest.nearest(t[0], t[1], t[2], t[3])
-					}
-				}
-				n := float64(smoothWeight(px, i))
-				wt[pi] += n
-				a := &sum[pi]
-				a[0] += float64(n * float64(t[0]))
-				a[1] += float64(n * float64(t[1]))
-				a[2] += float64(n * float64(t[2]))
-				a[3] += float64(n * float64(t[3]))
 			}
 		}
 		for y := step / 2; y < h; {
@@ -534,28 +505,28 @@ func (q *quantized) polish(cent [][4]float64, solid int) error {
 			}
 			if workers == 1 {
 				for j := range nb {
-					row(0, bufs[j])
+					sums[0].add(bufs[j], first[0], rest[0], solid)
 				}
 				continue
 			}
 			q.env.Parallel(workers, func(r int) {
 				for j := r; j < nb; j += workers {
-					row(r, bufs[j])
+					sums[r].add(bufs[j], first[r], rest[r], solid)
 				}
 			})
 		}
 		done()
 		for r := 1; r < workers; r++ {
 			for i := range cent {
-				wt[0][i] += wt[r][i]
+				sums[0].wt[i] += sums[r].wt[i]
 				for c := 0; c < 4; c++ {
-					sum[0][i][c] += sum[r][i][c]
+					sums[0].sum[i][c] += sums[r].sum[i][c]
 				}
 			}
 		}
 		for i := range cent {
 			for c := 0; c < 4; c++ {
-				cent[i][c] = (sum[0][i][c] + float64(polishPrior*cent[i][c])) / (wt[0][i] + polishPrior)
+				cent[i][c] = (float64(sums[0].sum[i][c]) + float64(polishPrior*cent[i][c])) / (float64(sums[0].wt[i]) + polishPrior)
 			}
 		}
 	}

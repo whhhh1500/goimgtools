@@ -27,7 +27,7 @@ func (d *detector) perspective(B mat2) (mapping, bool) {
 	// One window at a time, they take turns with one spectrum's memory.
 	var shared []complex64
 	if d.par == nil {
-		shared = make([]complex64, pow2(ch)*pow2(cw))
+		shared = make([]complex64, pow2(ch)*halfRow(pow2(cw)))
 	}
 	d.parallel(len(windows), func(i int) {
 		o := windows[i]
@@ -102,7 +102,8 @@ func (d *detector) orient(m mapping) mapping {
 
 // polishFrom is polish started from a given B rather than a candidate.
 func (d *detector) polishFrom(B mat2) mat2 {
-	cur := d.score(d.magBox, B)
+	r := d.newRefs()
+	cur := d.score(d.magBox, B, r)
 	scale := max(math.Abs(B[0][0]), math.Abs(B[0][1]), math.Abs(B[1][0]), math.Abs(B[1][1]))
 	for _, step := range [...]float64{0.008, 0.004, 0.0015, 0.0005, 0.00015} {
 		for improved := true; improved; {
@@ -112,7 +113,7 @@ func (d *detector) polishFrom(B mat2) mat2 {
 					for _, sgn := range [2]float64{1, -1} {
 						T := B
 						T[i][j] += float64(sgn * step * scale)
-						if v := d.score(d.magBox, T); v > cur {
+						if v := d.score(d.magBox, T, r); v > cur {
 							B, cur, improved = T, v, true
 						}
 					}

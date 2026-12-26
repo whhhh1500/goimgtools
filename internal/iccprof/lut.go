@@ -3,6 +3,7 @@ package iccprof
 import (
 	"encoding/binary"
 	"math"
+	"math/bits"
 	"sync"
 )
 
@@ -247,7 +248,7 @@ func (l *lut) eval(x []float64) [3]float64 {
 // interp interpolates the grid at v as LittleCMS does: tetrahedrally in
 // three dimensions; in more, linearly along the first between the
 // interpolations of the others; in one, linearly.
-func interp[T float32 | float64](clut []T, grid []int, v []float64, out []float64) {
+func interp(clut []float64, grid []int, v []float64, out []float64) {
 	no := len(out)
 	switch len(grid) {
 	case 1:
@@ -256,7 +257,7 @@ func interp[T float32 | float64](clut []T, grid []int, v []float64, out []float6
 		i := min(int(p), g-2)
 		f := p - float64(i)
 		for k := 0; k < no; k++ {
-			a, b := float64(clut[i*no+k]), float64(clut[(i+1)*no+k])
+			a, b := clut[i*no+k], clut[(i+1)*no+k]
 			out[k] = a + float64((b-a)*f)
 		}
 	case 3:
@@ -283,7 +284,7 @@ func interp[T float32 | float64](clut []T, grid []int, v []float64, out []float6
 }
 
 // tetra is LittleCMS's tetrahedral interpolation in three dimensions.
-func tetra[T float32 | float64](clut []T, grid []int, v []float64, out []float64) {
+func tetra(clut []float64, grid []int, v []float64, out []float64) {
 	no := len(out)
 	var x0, x1 [3]int
 	var r [3]float64
@@ -301,7 +302,7 @@ func tetra[T float32 | float64](clut []T, grid []int, v []float64, out []float64
 	rx, ry, rz := r[0], r[1], r[2]
 	X0, X1, Y0, Y1, Z0, Z1 := x0[0], x1[0], x0[1], x1[1], x0[2], x1[2]
 	for k := 0; k < no; k++ {
-		d := func(a, b, c int) float64 { return float64(clut[a+b+c+k]) }
+		d := func(a, b, c int) float64 { return clut[a+b+c+k] }
 		c0 := d(X0, Y0, Z0)
 		var c1, c2, c3 float64
 		switch {
@@ -413,9 +414,20 @@ var toSRGBMatrix = sync.OnceValue(func() [3][3]float64 { return inverse(srgbXYZ)
 // of pixels are interpolated in it, as LittleCMS does after it has
 // optimized a transform.
 type lutGrid struct {
-	in   int
-	grid []int
-	val  []float32 // sRGB, 0 to 255
+	in int
+	// axes says where each value of the four bytes of a pixel is along its
+	// way through the grid: first the one interpolated along last (cyan;
+	// for an RGB profile there is none, and it is all zeros), then the
+	// three of the tetrahedra.
+	axes [4]gridAxis
+	val  []float32 // sRGB, 0 to 255, and one more, to be read past the last
+}
+
+// gridAxis is, for each value: the bytes to the grid point before it, those
+// from there to the next one, and how far between the two it is.
+type gridAxis [256]struct {
+	r         float64
+	off, step uint32
 }
 
 func gridPoints(in int) int {
@@ -429,12 +441,10 @@ func newLutGrid(p *Profile) *lutGrid {
 	l := p.lut
 	g := gridPoints(l.in)
 	n := 1
-	grid := make([]int, l.in)
-	for i := range grid {
-		grid[i] = g
+	for range l.in {
 		n *= g
 	}
-	t := &lutGrid{in: l.in, grid: grid, val: make([]float32, 3*n)}
+	t := &lutGrid{in: l.in, val: make([]float32, 3*n+1)}
 	x := make([]float64, l.in)
 	for k := 0; k < n; k++ {
 		q := k
@@ -445,17 +455,106 @@ func newLutGrid(p *Profile) *lutGrid {
 		s := srgbOf(p.bpc.apply(l.pcsToXYZ(l.eval(x), p.lab)))
 		t.val[3*k], t.val[3*k+1], t.val[3*k+2] = float32(s[0]), float32(s[1]), float32(s[2])
 	}
+	t.setAxes(g)
 	return t
 }
 
-// convert takes 8-bit device values to 8-bit sRGB.
-func (t *lutGrid) convert(dev []uint8) (uint8, uint8, uint8) {
-	var x [4]float64
-	for i := 0; i < t.in; i++ {
-		x[i] = float64(dev[i]) / 255
+// setAxes fills axes in, of a grid of g points each way.
+func (t *lutGrid) setAxes(g int) {
+	stride := 4 * 3 // bytes
+	for d := 3; d >= 4-t.in; d-- {
+		for v := range t.axes[d] {
+			p := float64(float64(v) / 255 * float64(g-1))
+			i := int(p)
+			if d == 0 {
+				i = min(i, g-2)
+			}
+			a := &t.axes[d][v]
+			a.r, a.off = p-float64(i), uint32(i*stride)
+			if i < g-1 {
+				a.step = uint32(stride)
+			}
+		}
+		stride *= g
 	}
-	var o [3]float64
-	interp(t.val, t.grid, x[:t.in], o[:])
-	r := func(v float64) uint8 { return uint8(max(0, min(255, math.Round(v)))) }
-	return r(o[0]), r(o[1]), r(o[2])
+}
+
+// at takes a pixel, its bytes in the order of axes, to 8-bit sRGB (and 255
+// above it) as interp and tetra would.
+func (t *lutGrid) at(px uint32) uint32 {
+	a, x, y, z := &t.axes[0][px&0xff], &t.axes[1][px>>8&0xff], &t.axes[2][px>>16&0xff], &t.axes[3][px>>24]
+	// Of the axes' steps the one with the largest r comes first, x before y
+	// before z where they are equal: how far the others' steps before each
+	// have led.
+	var bx, by, bz uint32
+	if y.r > x.r {
+		bx = y.step
+	} else {
+		by = x.step
+	}
+	if z.r > x.r {
+		bx += z.step
+	} else {
+		bz = x.step
+	}
+	if z.r > y.r {
+		by += z.step
+	} else {
+		bz += y.step
+	}
+	base := a.off + x.off + y.off + z.off
+	tetra := func(base uint32) (o [3]float64) {
+		at := func(off uint32) *[3]float32 { return (*[3]float32)(t.val[(base+off)/4:]) }
+		c, x0, x1 := at(0), at(bx), at(bx+x.step)
+		y0, y1, z0, z1 := at(by), at(by+y.step), at(bz), at(bz+z.step)
+		for k := range o {
+			o[k] = float64(c[k]) + float64((float64(x1[k])-float64(x0[k]))*x.r) +
+				float64((float64(y1[k])-float64(y0[k]))*y.r) + float64((float64(z1[k])-float64(z0[k]))*z.r)
+		}
+		return o
+	}
+	o := tetra(base)
+	if a.r != 0 {
+		hi := tetra(base + a.step)
+		for k := range o {
+			o[k] += float64((hi[k] - o[k]) * a.r)
+		}
+	}
+	r := func(v float64) uint32 { return uint32(max(0, min(255, math.Round(v)))) }
+	return r(o[0]) | r(o[1])<<8 | r(o[2])<<16 | 0xff<<24
+}
+
+// row is at of the pixels of src, a multiple of 4 bytes, into dst.
+func (t *lutGrid) row(dst, src []uint8) {
+	dst = dst[:len(src)]
+	if useSIMD && len(src) > 0 {
+		gridSIMD(&dst[0], &src[0], len(src)/4, &t.axes, &t.val[0])
+		return
+	}
+	var last, out uint32
+	for i := 0; i+3 < len(src); i += 4 {
+		if px := binary.LittleEndian.Uint32(src[i:]); i == 0 || px != last {
+			last, out = px, t.at(px)
+		}
+		binary.LittleEndian.PutUint32(dst[i:], out)
+	}
+}
+
+// rowRGB converts the NRGBA pixels pix, but for those of alpha 0.
+func (t *lutGrid) rowRGB(pix []uint8) {
+	var buf [256]uint8
+	for len(pix) > 0 {
+		n := min(len(pix), len(buf))
+		b := buf[:n]
+		for i := 0; i+3 < n; i += 4 {
+			binary.LittleEndian.PutUint32(b[i:], bits.RotateLeft32(binary.LittleEndian.Uint32(pix[i:]), 8))
+		}
+		t.row(b, b)
+		for i := 0; i+3 < n; i += 4 {
+			if a := uint32(pix[i+3]); a != 0 {
+				binary.LittleEndian.PutUint32(pix[i:], binary.LittleEndian.Uint32(b[i:])&0xffffff|a<<24)
+			}
+		}
+		pix = pix[n:]
+	}
 }

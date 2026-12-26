@@ -15,6 +15,7 @@ import (
 	"image/color"
 	"io"
 
+	"github.com/whhhh1500/goimgtools/internal/pixels"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
@@ -350,7 +351,7 @@ func (s *stream) read(n int) error {
 // one row to the next.
 func (s *stream) unpack(row []byte) error {
 	bpp := s.bpp
-	for i := 0; i < len(row); i += bpp {
+	for len(row) > 0 {
 		if s.count == 0 {
 			h, err := s.rle.ReadByte()
 			if err != nil {
@@ -363,12 +364,22 @@ func (s *stream) unpack(row []byte) error {
 				}
 			}
 		}
-		if s.run {
-			copy(row[i:i+bpp], s.pixel[:bpp])
-		} else if _, err := io.ReadFull(s.rle, row[i:i+bpp]); err != nil {
-			return err
+		k := min(s.count*bpp, len(row))
+		if !s.run {
+			if _, err := io.ReadFull(s.rle, row[:k]); err != nil {
+				return err
+			}
+		} else if bpp == 1 {
+			for i := range row[:k] {
+				row[i] = s.pixel[0]
+			}
+		} else {
+			for i := 0; i < k; i += bpp {
+				copy(row[i:i+bpp], s.pixel[:bpp])
+			}
 		}
-		s.count--
+		row = row[k:]
+		s.count -= k / bpp
 	}
 	return nil
 }
@@ -381,6 +392,30 @@ func (s *stream) compose(n int) image.Image {
 	rect := image.Rect(0, s.y, w, s.y+n)
 	for k := 0; k < n; k++ {
 		src := s.raw[k*rb : (k+1)*rb]
+		if !flip && !s.premul {
+			switch b := s.band.(type) {
+			case *image.Paletted:
+				if s.bpp == 1 {
+					copy(b.Pix[k*b.Stride:][:w], src)
+					continue
+				}
+			case *image.Gray:
+				if s.bpp == 1 {
+					copy(b.Pix[k*b.Stride:][:w], src)
+					continue
+				}
+			case *image.NRGBA:
+				if h.imgType&^8 == 2 && (h.depth == 24 || h.depth == 32) {
+					dst := b.Pix[k*b.Stride:][:4*w]
+					if s.bpp == 3 {
+						pixels.FromBGR(dst, src)
+					} else {
+						pixels.Swap(dst, src, !s.alpha)
+					}
+					continue
+				}
+			}
+		}
 		for x := 0; x < w; x++ {
 			sx := x
 			if flip {
@@ -480,7 +515,7 @@ func Encode(w io.Writer, src pipeline.Source) error {
 	defer env.Budget.Release(need)
 	bw := bufio.NewWriterSize(w, 64<<10)
 	bw.Write(head)
-	row := make([]byte, b.Dx()*bpp)
+	row := make([]byte, b.Dx()*bpp+rowPad)
 	packed := make([]byte, 0, b.Dx()*bpp+b.Dx())
 	rows := src
 	if pal == nil && !grey {
@@ -502,22 +537,24 @@ func Encode(w io.Writer, src pipeline.Source) error {
 			case *image.Paletted:
 				copy(row, p.Pix[p.PixOffset(r.Min.X, yy):][:r.Dx()])
 			case *image.NRGBA:
-				px := p.Pix[p.PixOffset(r.Min.X, yy):]
-				for x := 0; x < r.Dx(); x++ {
-					q := row[x*bpp:]
-					q[0], q[1], q[2] = px[4*x+2], px[4*x+1], px[4*x]
-					if bpp == 4 {
-						q[3] = px[4*x+3]
-					}
+				px := p.Pix[p.PixOffset(r.Min.X, yy):][:4*r.Dx()]
+				if bpp == 3 {
+					pixels.ToBGR(row, px)
+				} else {
+					pixels.Swap(row, px, false)
 				}
 			case *image.Gray:
 				copy(row, p.Pix[p.PixOffset(r.Min.X, yy):][:r.Dx()])
+			case *image.Gray16:
+				for x, px := 0, p.Pix[p.PixOffset(r.Min.X, yy):][:2*r.Dx()]; x < r.Dx(); x++ {
+					row[x] = px[2*x]
+				}
 			default:
 				for x := 0; x < r.Dx(); x++ {
 					row[x] = color.GrayModel.Convert(m.At(r.Min.X+x, yy)).(color.Gray).Y
 				}
 			}
-			packed = packRow(packed[:0], row, bpp)
+			packed = packRow(packed[:0], row, b.Dx(), bpp)
 			if _, err := bw.Write(packed); err != nil {
 				return err
 			}
@@ -544,51 +581,41 @@ func tgaHeader(cmType, imgType, cmLen, cmDepth, w, h, depth, flags int) []byte {
 	return b
 }
 
-// packRow compresses a row as Pillow's TgaRleEncode does: two equal pixels
-// in a row start a run, the rest go in literal packets, 128 pixels at most
-// each, none past the end of the row.
-func packRow(out, row []byte, bpp int) []byte {
-	w := len(row) / bpp
-	px := func(i int) []byte { return row[i*bpp : (i+1)*bpp] }
-	eq := func(i int) bool { // pixel i equals pixel i+1
-		a, b := px(i), px(i+1)
-		for k := range a {
-			if a[k] != b[k] {
-				return false
-			}
-		}
-		return true
-	}
+// rowPad is what packRow may read past the last pixel.
+const rowPad = 4
+
+// packRow compresses a row of w pixels, rowPad bytes after them, as
+// Pillow's TgaRleEncode does: two equal pixels in a row start a run, the
+// rest go in literal packets, 128 pixels at most each, none past the end
+// of the row.
+func packRow(out, row []byte, w, bpp int) []byte {
+	mask := ^uint32(0) >> (32 - 8*bpp)
+	at := func(i int) uint32 { return binary.LittleEndian.Uint32(row[i*bpp:]) & mask }
 	for x := 0; x < w; {
-		s := x
-		last := s
-		maxL := min(s+127, w-1)
-		run := x+1 < w && eq(x)
-		switch {
-		case run:
-			last = s + 1
-			for last < maxL && eq(last) {
-				last++
+		s, end := x, min(x+128, w)
+		first := at(s)
+		n, last := 1, first // the pixels of the packet, and the last of them
+		if s+1 < w && at(s+1) == first {
+			for n++; s+n < end && at(s+n) == first; n++ {
 			}
-		case x+1 < w:
-			last = s + 1
-			for last < maxL {
-				if !eq(last) {
-					last++
-				} else {
-					last--
-					break
-				}
+			out = append(out, 0x80|byte(n-1))
+			out = append(out, row[s*bpp:(s+1)*bpp]...)
+			x += n
+			continue
+		}
+		// Up to the pixel before the first of a run (which the pixel at
+		// the packet's bound is not looked at for).
+		for ; s+n < end; n++ {
+			v := at(s + n)
+			if v == last {
+				n--
+				break
 			}
+			last = v
 		}
-		if run {
-			out = append(out, 0x80|byte(last-s))
-			out = append(out, px(s)...)
-		} else {
-			out = append(out, byte(last-s))
-			out = append(out, row[s*bpp:(last+1)*bpp]...)
-		}
-		x = last + 1
+		out = append(out, byte(n-1))
+		out = append(out, row[s*bpp:(s+n)*bpp]...)
+		x += n
 	}
 	return out
 }

@@ -215,7 +215,8 @@ var builtin = []*formatDef{
 				return fmt.Errorf("goimgtools: JPEG quality must be 1 to 100, got %d", q)
 			}
 			// Transparency over black, as libvips (sharp) flattens it.
-			src = ops.Flatten(src, color.Black)
+			src, done := onBlack(src)
+			defer done()
 			return jpegstream.Encode(w, src, &jpegstream.Options{Quality: q, Exif: o.Exif, ICC: o.ICC, Xmp: o.Xmp, Iptc: o.Iptc, Density: o.Density,
 				Optimize: jo.Optimize, Progressive: jo.Progressive, Trellis: jo.Trellis, QuantTable: int(jo.QuantTable),
 				Subsampling: int(jo.ChromaSubsampling), OvershootDeringing: jo.OvershootDeringing})
@@ -491,7 +492,9 @@ var builtin = []*formatDef{
 		},
 		encode: func(w io.Writer, src pipeline.Source, o EncodeOptions) error {
 			// Transparency over black, as for JPEG.
-			return pnmstream.Encode(w, ops.Flatten(src, color.Black))
+			src, done := onBlack(src)
+			defer done()
+			return pnmstream.Encode(w, src)
 		},
 		check: noOptions("pnm"),
 	}, {
@@ -931,19 +934,17 @@ func encodeICO(w io.Writer, src pipeline.Source, sizes []int, level int) error {
 	env := pipeline.EnvOf(src)
 	b := src.Bounds()
 	var imgs []icostream.Image
-	var held int64
-	defer func() { env.Budget.Release(held) }()
+	// The PNG images, one after the other, until the header can be written.
+	sp := pipeline.NewSpill(env)
+	defer sp.Close()
+	reuse := new(pngstream.Reuse)
 	add := func(s pipeline.Source) error {
-		var buf bytes.Buffer
-		if err := pngstream.Encode(&buf, s, &pngstream.Options{Level: level}); err != nil {
+		at := sp.Size()
+		if err := pngstream.Encode(sp, s, &pngstream.Options{Level: level, Reuse: reuse}); err != nil {
 			return err
 		}
-		if err := env.Budget.Reserve(int64(buf.Len()), "ico images"); err != nil {
-			return err
-		}
-		held += int64(buf.Len())
 		sb := s.Bounds()
-		imgs = append(imgs, icostream.Image{W: sb.Dx(), H: sb.Dy(), PNG: buf.Bytes()})
+		imgs = append(imgs, icostream.Image{W: sb.Dx(), H: sb.Dy(), PNG: io.NewSectionReader(sp, at, sp.Size()-at)})
 		return nil
 	}
 	if len(sizes) == 0 {
@@ -1025,9 +1026,11 @@ func encodeICNS(w io.Writer, src pipeline.Source, sizes []int, level int) error 
 		return err
 	}
 	defer rec.Close()
-	pngs := map[int][]byte{}
-	var held int64
-	defer func() { env.Budget.Release(held) }()
+	pngs := map[int]*io.SectionReader{}
+	// The PNG images, one after the other, until the header can be written.
+	sp := pipeline.NewSpill(env)
+	defer sp.Close()
+	reuse := new(pngstream.Reuse)
 	for _, s := range sorted {
 		dw, dh := s, s
 		if b.Dx() > b.Dy() {
@@ -1053,32 +1056,14 @@ func encodeICNS(w io.Writer, src pipeline.Source, sizes []int, level int) error 
 				return err
 			}
 		}
-		// Reserved before it is written: at most the pixels, their rows'
-		// filter bytes and a little for the blocks and chunks.
-		bpp := int64(4)
-		if cm := out.ColorModel(); cm == color.NRGBA64Model || cm == color.RGBA64Model || cm == color.Gray16Model {
-			bpp = 8
-		}
-		bound := int64(s)*(bpp*int64(s)+1) + int64(s)*int64(s)/64 + 64<<10
-		if err := env.Budget.Reserve(bound, "icns images"); err != nil {
-			out.Close()
-			rs.Close()
-			return err
-		}
-		held += bound
-		var buf bytes.Buffer
-		buf.Grow(int(bound))
-		err = pngstream.Encode(&buf, out, &pngstream.Options{Level: level})
+		at := sp.Size()
+		err = pngstream.Encode(sp, out, &pngstream.Options{Level: level, Reuse: reuse})
 		out.Close()
 		rs.Close()
 		if err != nil {
 			return err
 		}
-		if c := int64(buf.Cap()); c < bound {
-			env.Budget.Release(bound - c) // what it did not take
-			held -= bound - c
-		}
-		pngs[s] = buf.Bytes()
+		pngs[s] = io.NewSectionReader(sp, at, sp.Size()-at)
 	}
 	return icnsstream.Encode(w, pngs)
 }

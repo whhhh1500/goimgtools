@@ -57,15 +57,16 @@ func SharpenLab(src pipeline.Source, sigma, m1, m2, x1, y2, y3 float64) (pipelin
 		opaque: opaque, t: labsOnce()}
 	s.n = pipeline.StripRows(int64(s.w)*4, s.h)
 	ring := min(2*r+s.n+1, s.h)
-	need := int64(ring)*int64(s.w)*9 + int64(s.n)*int64(s.w)*4 + int64(s.w)*8
+	need := int64(ring)*(int64(s.w)*9+int64(r)*4) + int64(s.n)*int64(s.w)*4 + int64(s.w)*8
 	if err := s.env.Budget.Reserve(need, "sharpen rows"); err != nil {
 		return nil, err
 	}
 	s.reserved = need
 	s.rows = make([]labRow, ring)
 	for i := range s.rows {
-		s.rows[i] = labRow{l: make([]int32, s.w), ab: make([]int16, 2*s.w), hl: make([]int16, s.w), alpha: make([]uint8, s.w)}
+		s.rows[i] = labRow{l: make([]int16, s.w+2*r), ab: make([]int16, 2*s.w), hl: make([]int16, s.w), alpha: make([]uint8, s.w)}
 	}
+	s.scratch = []labScratch{s.newScratch()}
 	s.out = image.NRGBA{Pix: make([]uint8, s.n*4*s.w), Stride: 4 * s.w}
 	return s, nil
 }
@@ -93,10 +94,11 @@ func gaussMask(sigma, minAmpl float64) ([]int32, int) {
 	return m, r
 }
 
-// labRow is a row in LabS: its lightness, a* and b*, the lightness blurred
+// labRow is a row in LabS: its lightness, the first and last repeated as
+// far as the mask reaches beyond the ends, a* and b*, the lightness blurred
 // across, and the alpha.
 type labRow struct {
-	l     []int32
+	l     []int16
 	ab    []int16
 	hl    []int16
 	alpha []uint8
@@ -115,7 +117,8 @@ type sharpenLab struct {
 	have     int      // rows read
 	strip    *image.NRGBA
 	sy       int
-	scratch  [][]int32
+	scratch  []labScratch
+	pre      []uint8 // a row premultiplied
 	out      image.NRGBA
 	n, y     int
 	reserved int64
@@ -138,6 +141,60 @@ func premul(v, a uint8) uint8 {
 	return uint8(float32(v) * float32(float64(a)/255))
 }
 
+// premultiplied is px with its colours multiplied by alpha.
+func (s *sharpenLab) premultiplied(px []uint8) []uint8 {
+	if s.pre == nil {
+		s.pre = make([]uint8, len(px))
+	}
+	for i := 0; i+3 < len(px); i += 4 {
+		p, d := px[i:i+4:i+4], s.pre[i:i+4:i+4]
+		if a := p[3]; a == 255 {
+			copy(d, p)
+		} else {
+			d[0], d[1], d[2] = premul(p[0], a), premul(p[1], a), premul(p[2], a)
+		}
+	}
+	return s.pre
+}
+
+// labScratch is what blurring and sharpening a row needs beside it.
+type labScratch struct {
+	rows  [][]int16 // that blur is to sum
+	at    []*int16
+	hl, l []int16
+}
+
+func (s *sharpenLab) newScratch() labScratch {
+	return labScratch{rows: make([][]int16, len(s.mask)), at: make([]*int16, len(s.mask)),
+		hl: make([]int16, s.w), l: make([]int16, s.w)}
+}
+
+// blur makes dst the sums of the rows of t times the mask over its scale,
+// rounded.
+func (s *sharpenLab) blur(dst []int16, t *labScratch) {
+	from := 0
+	if useLabSIMD && s.w >= 16 {
+		run := func(x, n int) {
+			for k, row := range t.rows {
+				t.at[k] = &row[x]
+			}
+			blurSIMD(&dst[x], &t.at[0], &s.mask[0], len(s.mask), n, float64(s.scale), s.scale/2)
+		}
+		run(0, s.w&^15)
+		if s.w&15 != 0 {
+			run(s.w-16, 16)
+		}
+		from = s.w
+	}
+	for x := from; x < s.w; x++ {
+		var sum int32
+		for k, wt := range s.mask {
+			sum += wt * int32(t.rows[k][x])
+		}
+		dst[x] = int16(min(max((sum+s.scale/2)/s.scale, -32768), 32767))
+	}
+}
+
 // load reads rows into the ring up to row y.
 func (s *sharpenLab) load(y int) error {
 	for s.have <= y {
@@ -153,23 +210,23 @@ func (s *sharpenLab) load(y int) error {
 		}
 		px := s.strip.Pix[(s.have-s.sy)*s.strip.Stride:][:4*s.w]
 		row := &s.rows[s.have%len(s.rows)]
-		for x := range s.w {
-			p := px[4*x : 4*x+4 : 4*x+4]
-			r, g, b, a := p[0], p[1], p[2], p[3]
-			if !s.opaque && a != 255 {
-				r, g, b = premul(r, a), premul(g, a), premul(b, a)
-			}
-			L, A, B := s.t.toLabS(r, g, b)
-			row.l[x], row.ab[2*x], row.ab[2*x+1], row.alpha[x] = L, int16(A), int16(B), a
+		for x := range row.alpha {
+			row.alpha[x] = px[4*x+3]
 		}
-		// Across: the edge pixels repeated beyond the ends.
-		for x := range s.w {
-			var sum int32
-			for k, wt := range s.mask {
-				sum += wt * row.l[min(max(x+k-s.r, 0), s.w-1)]
-			}
-			row.hl[x] = int16(min(max((sum+s.scale/2)/s.scale, -32768), 32767))
+		if !s.opaque {
+			px = s.premultiplied(px)
 		}
+		l := row.l[s.r : s.r+s.w]
+		s.t.toLabSRow(l, row.ab, px)
+		for x := range s.r {
+			row.l[x], row.l[s.r+s.w+x] = l[0], l[s.w-1]
+		}
+		// Across.
+		t := &s.scratch[0]
+		for k := range t.rows {
+			t.rows[k] = row.l[k : k+s.w]
+		}
+		s.blur(row.hl, t)
 		s.have++
 	}
 	return nil
@@ -192,11 +249,11 @@ func (s *sharpenLab) Next() (image.Image, error) {
 	n := y1 - y0
 	parts := max(1, min(s.env.Helpers()+1, n))
 	for len(s.scratch) < parts {
-		s.scratch = append(s.scratch, make([]int32, s.w))
+		s.scratch = append(s.scratch, s.newScratch())
 	}
 	s.env.Parallel(parts, func(p int) {
 		for y := y0 + p*n/parts; y < y0+(p+1)*n/parts; y++ {
-			s.row(y, y0, s.scratch[p], &div)
+			s.row(y, y0, &s.scratch[p], &div)
 		}
 	})
 	out := s.out
@@ -217,31 +274,35 @@ func (s *sharpenLab) Next() (image.Image, error) {
 	return &out, nil
 }
 
-// row works out row y of the strip that starts at y0, with tmp as scratch.
-func (s *sharpenLab) row(y, y0 int, tmp []int32, div *[256]float32) {
-	{
-		// Down.
-		clear(tmp)
-		for k, wt := range s.mask {
-			hl := s.rows[min(max(y+k-s.r, 0), s.h-1)%len(s.rows)].hl
-			for x, v := range hl {
-				tmp[x] += wt * int32(v)
-			}
+// row works out row y of the strip that starts at y0, with t as scratch.
+func (s *sharpenLab) row(y, y0 int, t *labScratch, div *[256]float32) {
+	// Down.
+	for k := range s.mask {
+		t.rows[k] = s.rows[min(max(y+k-s.r, 0), s.h-1)%len(s.rows)].hl
+	}
+	s.blur(t.hl, t)
+	row := &s.rows[y%len(s.rows)]
+	l, n := row.l[s.r:s.r+s.w], 0
+	if useLabSIMD {
+		if n = s.w &^ 7; n > 0 {
+			curveSIMD(&t.l[0], &l[0], &t.hl[0], n, &s.lut[0])
 		}
-		row := &s.rows[y%len(s.rows)]
-		dst := s.out.Pix[(y-y0)*s.out.Stride:][:4*s.w]
-		for x := range s.w {
-			bl := min(max((tmp[x]+s.scale/2)/s.scale, -32768), 32767)
-			v1 := row.l[x]
-			L := min(max(v1+s.lut[(v1&0x7fff)-(bl&0x7fff)+32768], 0), 32767)
-			r, g, b := s.t.fromLabS(L, int32(row.ab[2*x]), int32(row.ab[2*x+1]))
-			d := dst[4*x : 4*x+4 : 4*x+4]
-			a := row.alpha[x]
-			if !s.opaque && a != 255 {
-				f := div[a]
-				r, g, b = uint8(min(float32(r)*f, 255)), uint8(min(float32(g)*f, 255)), uint8(min(float32(b)*f, 255))
+	}
+	for x := n; x < s.w; x++ {
+		v := int32(l[x])
+		t.l[x] = int16(min(max(v+s.lut[v-int32(t.hl[x])+32768], 0), 32767))
+	}
+	dst := s.out.Pix[(y-y0)*s.out.Stride:][:4*s.w]
+	s.t.fromLabSRow(dst, t.l, row.ab, row.alpha)
+	if s.opaque {
+		return
+	}
+	for x, a := range row.alpha {
+		if a != 255 {
+			f, d := div[a], dst[4*x:4*x+3:4*x+3]
+			for c, v := range d {
+				d[c] = uint8(min(float32(v)*f, 255))
 			}
-			d[0], d[1], d[2], d[3] = r, g, b, a
 		}
 	}
 }

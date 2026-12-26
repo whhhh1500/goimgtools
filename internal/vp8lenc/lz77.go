@@ -4,6 +4,8 @@ import (
 	"errors"
 	"io"
 	"math"
+	"math/bits"
+	"slices"
 )
 
 const (
@@ -24,8 +26,10 @@ type cacheCand struct {
 	bits  uint
 	shift uint
 	tab   []uint32
-	hit   []uint32       // hits per cache index
-	hitCh [4][256]uint32 // channel histograms of the pixels that hit
+	hit   []uint32 // hits per cache index
+	// The channel histograms of the pixels that hit this cache and none of
+	// the smaller ones: see stats.hits.
+	hitCh [4][256]uint32
 }
 
 // stats collects the symbol histograms of a token stream.
@@ -36,18 +40,51 @@ type stats struct {
 	extraBits int64
 	nLit      int64
 	nCopy     int64
-	cands     []cacheCand
+	cands     []cacheCand // from the smallest cache to the largest, their bits as far apart
+	// The tables and the hits of all of them: entry k of the one of b bits is
+	// at 1<<b + k, so that a pixel's entry in a cache of a bit less is at half
+	// its place.
+	tab, hit *[cacheHeap]uint32
+	low      int  // the first entry of the smallest
+	top      int  // and of the largest
+	topShift uint // what a hash is shifted by for the largest
+	step     uint // how many bits a cache has less than the next
 }
+
+// cacheHeap is the entries of caches of 1 to 10 bits.
+const cacheHeap = 1 << 11
 
 func newStats(cacheBits []uint) *stats {
 	s := &stats{}
+	if len(cacheBits) == 0 {
+		return s
+	}
+	s.tab, s.hit = new([cacheHeap]uint32), new([cacheHeap]uint32)
 	for _, b := range cacheBits {
 		s.cands = append(s.cands, cacheCand{
 			bits: b, shift: 32 - b,
-			tab: make([]uint32, 1<<b), hit: make([]uint32, 1<<b),
+			tab: s.tab[1<<b : 2<<b : 2<<b], hit: s.hit[1<<b : 2<<b : 2<<b],
 		})
 	}
+	first, last := cacheBits[0], cacheBits[len(cacheBits)-1]
+	s.low, s.top, s.topShift = 1<<first, 1<<last, 32-last
+	s.step = 31 // past the only one
+	if len(cacheBits) > 1 {
+		s.step = cacheBits[1] - first
+	}
 	return s
+}
+
+// hits is the channel histograms of the pixels that hit cache ci.
+func (s *stats) hits(ci int) (sum [4][256]uint32) {
+	for i := range s.cands[:ci+1] {
+		for ch := range sum {
+			for v, n := range s.cands[i].hitCh[ch] {
+				sum[ch][v] += n
+			}
+		}
+	}
+	return sum
 }
 
 func (s *stats) addLit(p uint32) {
@@ -62,23 +99,22 @@ func (s *stats) addLit(p uint32) {
 	// From the largest cache down: the last pixel of a smaller cache's entry
 	// is the last of all those of the larger ones that make it up, so that a
 	// pixel a cache does not have no smaller one has.
-	h := p * cacheMult
-	i := len(s.cands) - 1
-	for ; i >= 0; i-- {
-		c := &s.cands[i]
-		k := h >> c.shift
-		if c.tab[k] != p {
-			break
+	k := int(p*cacheMult>>(s.topShift&31)) + s.top
+	tab, step := s.tab, s.step&31
+	if tab[k&(cacheHeap-1)] == p {
+		hit, i := s.hit, len(s.cands)
+		for ; k >= s.low && tab[k&(cacheHeap-1)] == p; k >>= step {
+			hit[k&(cacheHeap-1)]++
+			i--
 		}
-		c.hit[k]++
+		c := &s.cands[i]
 		c.hitCh[0][p>>8&0xff]++
 		c.hitCh[1][p>>16&0xff]++
 		c.hitCh[2][p&0xff]++
 		c.hitCh[3][p>>24]++
 	}
-	for ; i >= 0; i-- {
-		c := &s.cands[i]
-		c.tab[h>>c.shift] = p
+	for ; k >= s.low; k >>= step {
+		tab[k&(cacheHeap-1)] = p
 	}
 }
 
@@ -125,14 +161,14 @@ func (s *stats) histograms(ci int) *histSet {
 	copy(h.green[numLiteral:], s.length[:])
 	copy(h.dist, s.dist[:])
 	if ci >= 0 {
-		c := &s.cands[ci]
+		hits := s.hits(ci)
 		for v := 0; v < 256; v++ {
-			h.green[v] -= c.hitCh[0][v]
-			h.red[v] -= c.hitCh[1][v]
-			h.blue[v] -= c.hitCh[2][v]
-			h.alpha[v] -= c.hitCh[3][v]
+			h.green[v] -= hits[0][v]
+			h.red[v] -= hits[1][v]
+			h.blue[v] -= hits[2][v]
+			h.alpha[v] -= hits[3][v]
 		}
-		copy(h.green[numLiteral+numLength:], c.hit)
+		copy(h.green[numLiteral+numLength:], s.cands[ci].hit)
 	}
 	return h
 }
@@ -308,6 +344,10 @@ type tokenizer struct {
 	// box lists the distances to the nearest pixels above and to the left
 	// whose codes are the cheapest (but 1 and width), cheapest first.
 	box []int
+	// boxOff is box for boxSIMD: how far from a pixel they are (the rest 0),
+	// and boxFar the furthest; 0 when box does not fit.
+	boxOff [16]int32
+	boxFar int
 	// With par, the optimal parse enters a whole stretch into the hash
 	// chains first and searches its pixels on several cores, each part by
 	// one of searchers: a copy of the tokenizer with matchEnds of its own.
@@ -432,6 +472,21 @@ func (t *tokenizer) insertTo(pos int) {
 
 func matchLen(buf []uint32, a, b, limit int) int {
 	x, y := buf[a:a+limit], buf[b:b+limit]
+	if useSIMD && limit >= 12 {
+		for i, v := range y[:4] {
+			if x[i] != v {
+				return i
+			}
+		}
+		n := (limit - 4) &^ 7
+		k := 4 + matchSIMD(&x[4], &y[4], n)
+		if k < 4+n {
+			return k
+		}
+		for ; k < limit && x[k] == y[k]; k++ {
+		}
+		return k
+	}
 	for i := range x {
 		if x[i] != y[i] {
 			return i
@@ -534,6 +589,24 @@ func (t *tokenizer) boxMatch(pos int) (bestLen, bestDist int) {
 	if limit < minMatch {
 		return 0, 0
 	}
+	if useSIMD && t.boxFar != 0 && t.boxFar <= min(p, t.maxDist) {
+		// Those where the first pixel is the same: most often none.
+		for set := boxSIMD(&buf[p], &t.boxOff) & (1<<len(t.box) - 1); set != 0; set &= set - 1 {
+			d := t.box[bits.TrailingZeros32(set)]
+			if chk := max(bestLen, 1) - 1; buf[p-d+chk] == buf[p+chk] {
+				if l := t.matchAt(p, d, limit); l > bestLen {
+					bestLen, bestDist = l, d
+					if l == limit {
+						break
+					}
+				}
+			}
+		}
+		if bestLen < minMatch {
+			return 0, 0
+		}
+		return
+	}
 	for _, d := range t.box {
 		if d > p || d > t.maxDist {
 			continue
@@ -552,6 +625,18 @@ func (t *tokenizer) boxMatch(pos int) (bestLen, bestDist int) {
 		return 0, 0
 	}
 	return
+}
+
+// setBox has the matches at the distances of box looked for as well.
+func (t *tokenizer) setBox(box []int) {
+	t.box, t.boxFar = box, 0
+	if len(box) == 0 || len(box) > len(t.boxOff) || slices.Min(box) < 1 || slices.Max(box) > math.MaxInt32/2 {
+		return
+	}
+	for i, d := range box {
+		t.boxOff[i] = int32(-d)
+	}
+	t.boxFar = slices.Max(box)
 }
 
 // boxDistances lists the distances whose codes are 3 to k, cheapest code

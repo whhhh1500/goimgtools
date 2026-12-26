@@ -18,6 +18,7 @@ import (
 	"math"
 
 	"github.com/whhhh1500/goimgtools"
+	"github.com/whhhh1500/goimgtools/internal/metric"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
@@ -152,28 +153,14 @@ func Compare(a, b *goimgtools.Image) (d Difference, err error) {
 		ia, ib := pa.(*image.NRGBA), pb.(*image.NRGBA)
 		rowA := ia.Pix[ia.PixOffset(ba.Min.X, ba.Min.Y+y):][:n]
 		rowB := ib.Pix[ib.PixOffset(bb.Min.X, bb.Min.Y+y):][:n]
-		var rowSum uint64
-		for x := 0; x < n; x += 4 {
-			p, q := rowA[x:x+4:x+4], rowB[x:x+4:x+4]
-			if p[0] == q[0] && p[1] == q[1] && p[2] == q[2] && p[3] == q[3] {
-				continue
-			}
-			if p[3] == 0 && q[3] == 0 {
-				continue // both invisible
-			}
-			d.DifferentPixels++
-			for c := 0; c < 4; c++ {
-				diff := int(p[c]) - int(q[c])
-				if diff < 0 {
-					diff = -diff
-				}
-				d.MaxDiff = max(d.MaxDiff, diff)
-				if c < 3 || alpha {
-					rowSum += uint64(diff * diff)
-				}
-			}
+		// (Pixels invisible in both count as the same.)
+		row := metric.DifferencesOf(rowA, rowB)
+		d.DifferentPixels += int64(row.Pixels)
+		d.MaxDiff = max(d.MaxDiff, int(row.Most))
+		if alpha {
+			row.Color += row.Alpha
 		}
-		sum += float64(rowSum)
+		sum += float64(row.Color)
 	}
 	// Let both decoders finish checking their files.
 	if err := ra.Drain(); err != nil {

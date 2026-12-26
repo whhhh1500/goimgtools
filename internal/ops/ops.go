@@ -10,6 +10,7 @@ import (
 	"image/draw"
 	"io"
 
+	"github.com/whhhh1500/goimgtools/internal/pixels"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
@@ -67,7 +68,8 @@ type crop struct {
 	rect     image.Rectangle
 	last     image.Image
 	reserved int64
-	done     bool
+	done     bool // the last strip is out
+	drained  bool // and the source at its end
 }
 
 // Crop keeps rect, given relative to the top-left corner of src. The result
@@ -96,6 +98,11 @@ func (c *crop) Close() error {
 
 func (c *crop) Next() (image.Image, error) {
 	if c.done {
+		if !c.drained {
+			if err := c.drain(); err != nil {
+				return nil, err
+			}
+		}
 		return nil, io.EOF
 	}
 	for {
@@ -116,7 +123,8 @@ func (c *crop) Next() (image.Image, error) {
 			SubImage(image.Rectangle) image.Image
 		})
 		var out image.Image
-		if ok && !(final && sb.Max.Y < c.src.Bounds().Max.Y) {
+		early := final && sb.Max.Y < c.src.Bounds().Max.Y
+		if ok && !early {
 			out = sub.SubImage(in)
 		} else {
 			// The strip must outlive the Next calls that drain the source.
@@ -130,20 +138,28 @@ func (c *crop) Next() (image.Image, error) {
 			out = pipeline.NewBand(s, in)
 			pipeline.CopyRows(out, s, in.Min.Y, in.Max.Y)
 		}
-		if final {
-			// Let the decoder verify the rest of its input.
-			for {
-				_, err := c.src.Next()
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					return nil, err
-				}
+		if early {
+			// Let the decoder verify the rest of its input. (After its last
+			// strip it has, and out, a part of that, is only valid until
+			// the source is called again.)
+			if err := c.drain(); err != nil {
+				return nil, err
 			}
-			c.done = true
 		}
+		c.done = final
 		return out, nil
+	}
+}
+
+// drain reads the source to its end.
+func (c *crop) drain() error {
+	for {
+		if _, err := c.src.Next(); err == io.EOF {
+			c.drained = true
+			return nil
+		} else if err != nil {
+			return err
+		}
 	}
 }
 
@@ -153,7 +169,7 @@ type flatten struct {
 	src  pipeline.Source
 	env  *pipeline.Env
 	bg   *image.Uniform
-	ink  [3]int // the background in 8 bits
+	ink  [3]uint8 // the background in 8 bits
 	band rgbaBand
 }
 
@@ -171,7 +187,7 @@ func Flatten(src pipeline.Source, bg color.Color) pipeline.Source {
 	r, g, b, _ := bg.RGBA()
 	opaque := color.RGBA64{uint16(r), uint16(g), uint16(b), 0xffff}
 	return &flatten{src: src, env: env, bg: image.NewUniform(opaque), band: rgbaBand{env: env},
-		ink: [3]int{int(r >> 8), int(g >> 8), int(b >> 8)}}
+		ink: [3]uint8{uint8(r >> 8), uint8(g >> 8), uint8(b >> 8)}}
 }
 
 func (f *flatten) Env() *pipeline.Env      { return f.env }
@@ -193,14 +209,7 @@ func (f *flatten) Next() (image.Image, error) {
 	if n, ok := s.(*image.NRGBA); ok {
 		for y := r.Min.Y; y < r.Max.Y; y++ {
 			p := n.Pix[(y-r.Min.Y)*n.Stride : (y-r.Min.Y)*n.Stride+4*r.Dx()]
-			q := out.Pix[(y-r.Min.Y)*out.Stride:]
-			for i := 0; i < len(p); i += 4 {
-				a := int(p[i+3])
-				for c := range 3 {
-					q[i+c] = uint8((int(p[i+c])*a + f.ink[c]*(255-a)) / 255)
-				}
-				q[i+3] = 255
-			}
+			pixels.Flatten(out.Pix[(y-r.Min.Y)*out.Stride:], p, f.ink)
 		}
 		return out, nil
 	}
@@ -275,7 +284,15 @@ func (o *overlay) put(out, base *image.RGBA, in, at image.Rectangle) error {
 		}
 		sp := part.Min.Add(off)
 		if o.mode == BlendOver {
-			draw.Draw(out, part, m, sp, draw.Over)
+			t, ok := m.(*image.RGBA)
+			if !ok {
+				draw.Draw(out, part, m, sp, draw.Over)
+				return nil
+			}
+			for y := range part.Dy() {
+				i, j := out.PixOffset(part.Min.X, part.Min.Y+y), t.PixOffset(sp.X, sp.Y+y)
+				pixels.Over(out.Pix[i:i+4*part.Dx()], t.Pix[j:j+4*part.Dx()])
+			}
 			return nil
 		}
 		drawBlend(out, base, part, m.(*image.NRGBA), sp, o.mode)

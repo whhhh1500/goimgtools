@@ -49,8 +49,7 @@ type pillowMap struct {
 	kind   int
 	a      [8]float64
 	filter int
-	bands  int // 3 without transparency (alpha stays 255), 4 with
-	premul bool
+	premul bool // stored and worked out with the colours multiplied by alpha
 	fill   [4]uint8
 	// fixed: the nearest of affine_fixed, a2 and a5 the start of row 0;
 	// scale: that of ImagingScaleAffine, xin the column of each output
@@ -92,10 +91,7 @@ func TransformPillow(src pipeline.Source, kind int, a [8]float64, ow, oh, filter
 		filter = PillowNearest // as Pillow does for P images
 	}
 	opaque := pipeline.IsOpaque(src)
-	m := &pillowMap{kind: kind, a: a, filter: filter, bands: 4}
-	if opaque {
-		m.bands = 3
-	}
+	m := &pillowMap{kind: kind, a: a, filter: filter}
 	m.premul = !opaque && filter != PillowNearest
 	if fill != nil {
 		n := color.NRGBAModel.Convert(fill).(color.NRGBA)
@@ -150,9 +146,9 @@ func TransformPillow(src pipeline.Source, kind int, a [8]float64, ow, oh, filter
 	// How far the source point moves for each output column, for the size
 	// of the tile caches: the most it does at the ends of the top, middle
 	// and bottom rows.
-	span := math.Abs(a[0]) + math.Abs(a[3])
+	span, least := math.Abs(a[0])+math.Abs(a[3]), lean(a[0], a[3])
 	if kind != PillowAffine {
-		span = 0
+		span, least = 0, 1
 		for _, y := range []int{0, oh / 2, oh - 1} {
 			for _, x := range []int{0, max(0, ow-2)} {
 				x0, y0 := m.at(x, y)
@@ -160,6 +156,7 @@ func TransformPillow(src pipeline.Source, kind int, a [8]float64, ow, oh, filter
 				if d := math.Abs(x1-x0) + math.Abs(y1-y0); d > span {
 					span = d
 				}
+				least = min(least, lean(x1-x0, y1-y0))
 			}
 		}
 		span = min(span, 1<<20)
@@ -171,6 +168,7 @@ func TransformPillow(src pipeline.Source, kind int, a [8]float64, ow, oh, filter
 		band:     rgbaBand{env: env},
 		pil:      m,
 		span:     max(span, 1e-9),
+		lean:     least,
 	}, nil
 }
 
@@ -231,28 +229,33 @@ func (m *pillowMap) startRows(y0, y1 int) {
 	}
 }
 
-// pilPremul is Pillow's RGBA to RGBa: colour times alpha over 255,
-// rounded as MULDIV255 (alpha 0 makes the colour 0).
-func pilPremul(p []uint8) [4]uint8 {
-	a := uint32(p[3])
-	if a == 255 {
-		return [4]uint8{p[0], p[1], p[2], p[3]}
+// pilPremul is Pillow's RGBA to RGBa of the pixels of px: colour times
+// alpha over 255, rounded as MULDIV255 (alpha 0 makes the colour 0).
+func pilPremul(px []uint8) {
+	for i := 0; i+3 < len(px); i += 4 {
+		p := px[i : i+4 : i+4]
+		a := uint32(p[3])
+		if a == 255 {
+			continue
+		}
+		for c, v := range p[:3] {
+			t := uint32(v)*a + 128
+			p[c] = uint8((t + t>>8) >> 8)
+		}
 	}
-	mul := func(c uint32) uint8 {
-		t := c*a + 128
-		return uint8((t + t>>8) >> 8)
-	}
-	return [4]uint8{mul(uint32(p[0])), mul(uint32(p[1])), mul(uint32(p[2])), p[3]}
 }
 
 // pilUnpremul is Pillow's RGBa to RGBA.
-func pilUnpremul(d []uint8) {
-	a := uint32(d[3])
-	if a == 0 || a == 255 {
-		return
-	}
-	for i := 0; i < 3; i++ {
-		d[i] = uint8(min(255, 255*uint32(d[i])/a))
+func pilUnpremul(px []uint8) {
+	for i := 0; i+3 < len(px); i += 4 {
+		p := px[i : i+4 : i+4]
+		a := uint32(p[3])
+		if a == 0 || a == 255 {
+			continue
+		}
+		for c, v := range p[:3] {
+			p[c] = uint8(min(255, 255*uint32(v)/a))
+		}
 	}
 }
 
@@ -261,16 +264,29 @@ func pilUnpremul(d []uint8) {
 func (t *rotated) renderPillow(out *image.RGBA, x0, x1 int, c *tileCache) error {
 	m := t.pil
 	r := out.Rect
-	sample := func(x, y int) ([4]uint8, error) {
-		x, y = max(0, min(x, t.sw-1)), max(0, min(y, t.sh-1))
-		p, err := t.pixel(c, x, y)
-		if err != nil {
-			return [4]uint8{}, err
+	if m.filter != PillowNearest {
+		s := &sampleBilinear
+		if m.filter == PillowBicubic {
+			s = &sampleBicubic
 		}
-		if m.premul {
-			return pilPremul(p), nil
+		in := &within{0, float64(t.sw), float64(t.sh)}
+		xs, ys := c.xs[:], c.ys[:]
+		for y := r.Min.Y; y < r.Max.Y; y++ {
+			row := out.Pix[(y-r.Min.Y)*out.Stride:][4*x0 : 4*x1]
+			for x := x0; x < x1; x += len(xs) {
+				n := min(len(xs), x1-x)
+				for i := range n {
+					xs[i], ys[i] = m.at(x+i, y)
+				}
+				if err := t.sample(row[4*(x-x0):4*(x-x0+n)], xs[:n], ys[:n], s, c, in, m.fill, nil); err != nil {
+					return err
+				}
+			}
+			if m.premul {
+				pilUnpremul(row)
+			}
 		}
-		return [4]uint8{p[0], p[1], p[2], p[3]}, nil
+		return nil
 	}
 	for y := r.Min.Y; y < r.Max.Y; y++ {
 		row := out.Pix[(y-r.Min.Y)*out.Stride:]
@@ -332,278 +348,12 @@ func (t *rotated) renderPillow(out *image.RGBA, x0, x1 int, c *tileCache) error 
 				}
 				xx += m.a[0]
 				yy += m.a[3]
-			default:
-				xin, yin := m.at(x, y)
-				var err error
-				if m.filter == PillowBilinear {
-					v, ok, err = t.pillowBilinear(xin, yin, sample, c)
-				} else {
-					v, ok, err = t.pillowBicubic(xin, yin, sample, c)
-				}
-				if err != nil {
-					return err
-				}
 			}
 			if !ok {
 				v = m.fill
 			}
-			if m.bands == 3 {
-				v[3] = 255
-			}
 			copy(d, v[:])
-			if m.premul {
-				pilUnpremul(d)
-			}
 		}
 	}
 	return nil
-}
-
-// inside reports whether a source point is within the image, as the
-// filters of Pillow check it (NaN is not).
-func (t *rotated) inside(xin, yin float64) bool {
-	return xin >= 0 && xin < float64(t.sw) && yin >= 0 && yin < float64(t.sh)
-}
-
-// c, when not nil, is the cache at reads through, as for pillowBicubic.
-func (t *rotated) pillowBilinear(xin, yin float64, at func(x, y int) ([4]uint8, error), c *tileCache) ([4]uint8, bool, error) {
-	if !t.inside(xin, yin) {
-		return [4]uint8{}, false, nil
-	}
-	xin -= 0.5
-	yin -= 0.5
-	x, y := pfloor(xin), pfloor(yin)
-	dx, dy := xin-float64(x), yin-float64(y)
-	lerp := func(a, b, d float64) float64 { return a + float64((b-a)*d) }
-	if c != nil && x >= 0 && y >= 0 && x+1 < t.sw && y+1 < t.sh && x/tileSide == (x+1)/tileSide && y/tileSide == (y+1)/tileSide {
-		// The 2 x 2 pixels within one tile, read from it at once.
-		tl, err := c.tile(t.sc, (y/tileSide)*t.tilesX+x/tileSide)
-		if err != nil {
-			return [4]uint8{}, false, err
-		}
-		o := ((y%tileSide)*tileSide + x%tileSide) * 4
-		px := func(o int) [4]uint8 {
-			p := tl[o : o+4 : o+4]
-			if t.pil.premul {
-				return pilPremul(p)
-			}
-			return [4]uint8{p[0], p[1], p[2], p[3]}
-		}
-		p00, p01, p10, p11 := px(o), px(o+4), px(o+4*tileSide), px(o+4*tileSide+4)
-		var v [4]uint8
-		for b := 0; b < t.pil.bands; b++ {
-			v1 := lerp(float64(p00[b]), float64(p01[b]), dx)
-			v2 := lerp(float64(p10[b]), float64(p11[b]), dx)
-			v[b] = uint8(lerp(v1, v2, dy))
-		}
-		return v, true, nil
-	}
-	if c != nil {
-		// Each pixel at gives, the tile of the one before used again when
-		// it is the same.
-		last := -1
-		var tl []uint8
-		at = func(xx, yy int) ([4]uint8, error) {
-			xx, yy = max(0, min(xx, t.sw-1)), max(0, min(yy, t.sh-1))
-			if ti := (yy/tileSide)*t.tilesX + xx/tileSide; ti != last {
-				var err error
-				if tl, err = c.tile(t.sc, ti); err != nil {
-					return [4]uint8{}, err
-				}
-				last = ti
-			}
-			o := ((yy%tileSide)*tileSide + xx%tileSide) * 4
-			p := tl[o : o+4 : o+4]
-			if t.pil.premul {
-				return pilPremul(p), nil
-			}
-			return [4]uint8{p[0], p[1], p[2], p[3]}, nil
-		}
-	}
-	p00, err := at(x, y)
-	if err != nil {
-		return [4]uint8{}, false, err
-	}
-	p01, err := at(x+1, y)
-	if err != nil {
-		return [4]uint8{}, false, err
-	}
-	second := y+1 >= 0 && y+1 < t.sh
-	var p10, p11 [4]uint8
-	if second {
-		if p10, err = at(x, y+1); err != nil {
-			return [4]uint8{}, false, err
-		}
-		if p11, err = at(x+1, y+1); err != nil {
-			return [4]uint8{}, false, err
-		}
-	}
-	var v [4]uint8
-	for b := 0; b < t.pil.bands; b++ {
-		v1 := lerp(float64(p00[b]), float64(p01[b]), dx)
-		v2 := v1
-		if second {
-			v2 = lerp(float64(p10[b]), float64(p11[b]), dx)
-		}
-		v[b] = uint8(lerp(v1, v2, dy))
-	}
-	return v, true, nil
-}
-
-// c, when not nil, is the cache at reads through: a window of 4 x 4 within
-// the image and within one of its tiles is read from the tile at once (the
-// same pixels at gives).
-func (t *rotated) pillowBicubic(xin, yin float64, at func(x, y int) ([4]uint8, error), c *tileCache) ([4]uint8, bool, error) {
-	if !t.inside(xin, yin) {
-		return [4]uint8{}, false, nil
-	}
-	xin -= 0.5
-	yin -= 0.5
-	x, y := pfloor(xin)-1, pfloor(yin)-1
-	dx, dy := xin-float64(x+1), yin-float64(y+1)
-	cubic := func(v1, v2, v3, v4, d float64) float64 {
-		p1 := v2
-		p2 := -v1 + v3
-		p3 := float64(2*(v1-v2)) + v3 - v4
-		p4 := -v1 + v2 - v3 + v4
-		return p1 + float64(d*(p2+float64(d*(p3+float64(d*p4)))))
-	}
-	var rows [4][4][4]uint8
-	have := [4]bool{true}
-	if c != nil && x >= 0 && y >= 0 && x+3 < t.sw && y+3 < t.sh && x/tileSide == (x+3)/tileSide && y/tileSide == (y+3)/tileSide {
-		tl, err := c.tile(t.sc, (y/tileSide)*t.tilesX+x/tileSide)
-		if err != nil {
-			return [4]uint8{}, false, err
-		}
-		if !t.pil.premul {
-			return bicubic16(tl[((y%tileSide)*tileSide+x%tileSide)*4:], 4*tileSide, t.pil.bands, dx, dy), true, nil
-		}
-		for j := 0; j < 4; j++ {
-			o := (((y+j)%tileSide)*tileSide + x%tileSide) * 4
-			for i := 0; i < 4; i++ {
-				p := tl[o+4*i : o+4*i+4 : o+4*i+4]
-				if t.pil.premul {
-					rows[j][i] = pilPremul(p)
-				} else {
-					rows[j][i] = [4]uint8{p[0], p[1], p[2], p[3]}
-				}
-			}
-		}
-		have = [4]bool{true, true, true, true}
-	}
-	if c != nil && !have[3] && !t.pil.premul && x >= 0 && y >= 0 && x+3 < t.sw && y+3 < t.sh {
-		// A window within the image that two or four tiles share, put
-		// together from them.
-		var win [64]uint8
-		nx, ny := min(4, tileSide-x%tileSide), min(4, tileSide-y%tileSide)
-		for j := 0; j < 4; j += ny {
-			rows := ny
-			if j > 0 {
-				rows = 4 - j
-			}
-			for i := 0; i < 4; i += nx {
-				cols := nx
-				if i > 0 {
-					cols = 4 - i
-				}
-				tl, err := c.tile(t.sc, ((y+j)/tileSide)*t.tilesX+(x+i)/tileSide)
-				if err != nil {
-					return [4]uint8{}, false, err
-				}
-				for k := range rows {
-					q := tl[(((y+j+k)%tileSide)*tileSide+(x+i)%tileSide)*4:]
-					for l := range cols {
-						copy(win[16*(j+k)+4*(i+l):][:4], q[4*l:][:4])
-					}
-				}
-			}
-		}
-		return bicubic16(win[:], 16, t.pil.bands, dx, dy), true, nil
-	}
-	// Otherwise each pixel at gives, the tile of the one before used again
-	// when it is the same.
-	if c != nil && !have[3] {
-		last := -1
-		var tl []uint8
-		at = func(xx, yy int) ([4]uint8, error) {
-			xx, yy = max(0, min(xx, t.sw-1)), max(0, min(yy, t.sh-1))
-			if ti := (yy/tileSide)*t.tilesX + xx/tileSide; ti != last {
-				var err error
-				if tl, err = c.tile(t.sc, ti); err != nil {
-					return [4]uint8{}, err
-				}
-				last = ti
-			}
-			o := ((yy%tileSide)*tileSide + xx%tileSide) * 4
-			p := tl[o : o+4 : o+4]
-			if t.pil.premul {
-				return pilPremul(p), nil
-			}
-			return [4]uint8{p[0], p[1], p[2], p[3]}, nil
-		}
-	}
-	for j := 0; j < 4 && !have[3]; j++ {
-		if j > 0 {
-			have[j] = y+j >= 0 && y+j < t.sh
-			if !have[j] {
-				continue
-			}
-		}
-		for i := 0; i < 4; i++ {
-			p, err := at(x+i, y+j)
-			if err != nil {
-				return [4]uint8{}, false, err
-			}
-			rows[j][i] = p
-		}
-	}
-	var v [4]uint8
-	for b := 0; b < t.pil.bands; b++ {
-		var r [4]float64
-		for j := 0; j < 4; j++ {
-			if !have[j] {
-				r[j] = r[j-1]
-				continue
-			}
-			q := rows[j]
-			r[j] = cubic(float64(q[0][b]), float64(q[1][b]), float64(q[2][b]), float64(q[3][b]), dx)
-		}
-		s := cubic(r[0], r[1], r[2], r[3], dy)
-		switch {
-		case s <= 0:
-			v[b] = 0
-		case s >= 255:
-			v[b] = 255
-		default:
-			v[b] = uint8(s)
-		}
-	}
-	return v, true, nil
-}
-
-// levels are the levels as float64: a load where a conversion takes
-// longer.
-var levels = func() (v [256]float64) {
-	for i := range v {
-		v[i] = float64(i)
-	}
-	return v
-}()
-
-// bicubic16 is what pillowBicubic makes of the 4 x 4 pixels at the start of
-// p, whose rows are step bytes apart: the same sums in the same order.
-func bicubic16(p []uint8, step, bands int, dx, dy float64) (v [4]uint8) {
-	p = p[:3*step+16]
-	for b := 0; b < bands; b++ {
-		var r [4]float64
-		for j := range r {
-			q := p[j*step+b:][:13]
-			v1, v2, v3, v4 := levels[q[0]], levels[q[4]], levels[q[8]], levels[q[12]]
-			r[j] = v2 + float64(dx*((v3-v1)+float64(dx*(float64(2*(v1-v2))+v3-v4+float64(dx*(v2-v1-v3+v4))))))
-		}
-		v1, v2, v3, v4 := r[0], r[1], r[2], r[3]
-		s := v2 + float64(dy*((v3-v1)+float64(dy*(float64(2*(v1-v2))+v3-v4+float64(dy*(v2-v1-v3+v4))))))
-		v[b] = uint8(max(0, min(255, s)))
-	}
-	return v
 }

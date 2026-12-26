@@ -107,21 +107,16 @@ func TestExtendWithRows(t *testing.T) {
 						default:
 							kept, held = whole, true
 						}
-						// In a file (never with the default limit, which has room
-						// for the image), the store of the rows kept is asked for
-						// as one too large for memory; only those rows are written.
+						// In a file never with the default limit, which has room
+						// for the image.
 						share := env.Budget.Limit() / pipeline.StagingShare
-						size := kept
-						if kept >= 0 && e.sc != nil && e.sc.OnDisk() && !e.held {
-							size = max(kept, share+1)
-						}
 						switch {
 						case kept < 0 && e.sc != nil:
 							t.Errorf("way %d, %d above, %d below: a store of %d bytes for rows that come in order", how, top, bottom, e.sc.Size())
 						case kept >= 0 && e.sc == nil:
 							t.Errorf("%s, way %d, %d above, %d below: no store, want one of %d bytes", name, how, top, bottom, kept)
-						case kept >= 0 && e.sc.Size() != size:
-							t.Errorf("%s, way %d, %d above, %d below, limit %d: a store of %d bytes, want one of %d (the image is %d)", name, how, top, bottom, limit, e.sc.Size(), size, whole)
+						case kept >= 0 && e.sc.Size() != kept:
+							t.Errorf("%s, way %d, %d above, %d below, limit %d: a store of %d bytes, want one of %d (the image is %d)", name, how, top, bottom, limit, e.sc.Size(), kept, whole)
 						case kept >= 0 && e.sc.OnDisk() && limit == 0, kept > share && !e.sc.OnDisk():
 							t.Errorf("%s, way %d, %d above, %d below, limit %d: %d bytes kept, in a file %v", name, how, top, bottom, limit, kept, e.sc.OnDisk())
 						case e.held != held:
@@ -157,7 +152,7 @@ func TestExtendWithRows(t *testing.T) {
 // image they are in memory, only they.
 func TestExtendWithStoreWhere(t *testing.T) {
 	const sw, sh, top, bottom = 1500, 1400, 3, 5
-	m := image.NewNRGBA(image.Rect(0, 0, sw, sh)) // 8.4MB: over an eighth of the default limit
+	m := image.NewNRGBA(image.Rect(0, 0, sw, sh)) // 8.4MB: over the share of the default limit that is staged in memory
 	for y := 0; y < sh; y++ {
 		for x := 0; x < sw; x++ {
 			p := m.Pix[m.PixOffset(x, y):][:4]
@@ -165,7 +160,7 @@ func TestExtendWithStoreWhere(t *testing.T) {
 		}
 	}
 	rows := int64(top+bottom) * sw * 4
-	for _, limit := range []int64{0, 256 << 20} {
+	for _, limit := range []int64{0, 512 << 20} {
 		dir := t.TempDir()
 		env := pipeline.NewEnv(limit, dir)
 		out, err := ExtendWith(pipeline.FromImage(m, env), 0, top, 0, bottom, ExtendMirror)
@@ -191,10 +186,9 @@ func TestExtendWithStoreWhere(t *testing.T) {
 			}
 			if y == r.Max.Y && r.Min.Y == 0 {
 				// While it works: where the store is, and how large.
-				share := env.Budget.Limit() / pipeline.StagingShare
 				switch file, size := e.sc.OnDisk(), e.sc.Size(); {
-				case limit == 0 && (!file || size != share+1):
-					t.Errorf("the default limit: the store in a file %v, of %d bytes; want a file asked for as %d", file, size, share+1)
+				case limit == 0 && (!file || size != rows):
+					t.Errorf("the default limit: the store in a file %v, of %d bytes; want a file of %d", file, size, rows)
 				case limit != 0 && (file || size != rows):
 					t.Errorf("limit %d: the store in a file %v, of %d bytes; want %d in memory", limit, file, size, rows)
 				}

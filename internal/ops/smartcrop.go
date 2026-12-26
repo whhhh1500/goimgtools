@@ -33,9 +33,9 @@ const (
 //     above 5; it blurs the scores over about a tenth of the crop and
 //     centres the crop on the best.
 //
-// The whole of src is held in memory (charged to the budget) while the
-// place is chosen; colours are scored multiplied by alpha, as libvips
-// does, so that what is hidden does not count.
+// The whole of src is kept (in a temporary file beyond its share of the
+// memory limit) while the place is chosen; colours are scored multiplied by
+// alpha, as libvips does, so that what is hidden does not count.
 func SmartCrop(src pipeline.Source, w, h, mode int) (pipeline.Source, error) {
 	b := src.Bounds()
 	if w < 1 || h < 1 || w > b.Dx() || h > b.Dy() {
@@ -44,108 +44,128 @@ func SmartCrop(src pipeline.Source, w, h, mode int) (pipeline.Source, error) {
 	if mode != InterestingEntropy && mode != InterestingAttention {
 		return nil, errors.New("goimgtools: unknown smart crop")
 	}
-	env := pipeline.EnvOf(src)
-	var img image.Image
-	var reserved int64
-	for {
-		s, err := src.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			env.Budget.Release(reserved)
-			return nil, err
-		}
-		if img == nil {
-			reserved = pipeline.BandBytes(s, b)
-			if err := env.Budget.Reserve(reserved, "smart crop image"); err != nil {
-				return nil, err
-			}
-			img = pipeline.NewBand(s, b)
-		}
-		pipeline.CopyRows(img, s, s.Bounds().Min.Y, s.Bounds().Max.Y)
-	}
-	if img == nil {
-		return nil, io.ErrUnexpectedEOF
-	}
-	sc := scorer{img: img, b: b, row: image.NewRGBA(image.Rect(0, 0, b.Dx(), 1)), channels: 4}
+	sc := &scorer{b: b, row: image.NewRGBA(image.Rect(0, 0, b.Dx(), 1)), channels: 4}
 	switch {
-	case img.ColorModel() == color.GrayModel:
+	case src.ColorModel() == color.GrayModel:
 		sc.channels = 1
 	case pipeline.IsOpaque(src):
 		sc.channels = 3
 	}
+	in := src
+	var shrunk *blockMeans
+	if mode == InterestingAttention {
+		// The image is shrunk as it goes by.
+		shrunk = newBlockMeans(sc)
+		in = &watched{Source: src, see: shrunk.add}
+	}
+	rec, err := pipeline.Record(in)
+	if err != nil {
+		return nil, err
+	}
 	var left, top int
 	if mode == InterestingEntropy {
-		left, top = sc.entropyCrop(w, h)
+		sc.rec = rec
+		left, top, err = sc.entropyCrop(w, h)
 	} else {
-		left, top = sc.attentionCrop(w, h)
+		left, top = attentionCrop(shrunk.blocks, b.Dx(), b.Dy(), w, h)
 	}
-	r := image.Rect(b.Min.X+left, b.Min.Y+top, b.Min.X+left+w, b.Min.Y+top+h)
-	sub := img.(interface {
-		SubImage(image.Rectangle) image.Image
-	}).SubImage(r)
-	return &cropped{Source: pipeline.FromImage(sub, env), src: src, env: env, reserved: reserved, opaque: pipeline.IsOpaque(src)}, nil
+	var again, out pipeline.Source
+	if err == nil {
+		again, err = rec.Source()
+	}
+	if err == nil {
+		if out, err = Crop(again, left, top, w, h); err != nil {
+			again.Close()
+		}
+	}
+	if err != nil {
+		rec.Close()
+		return nil, err
+	}
+	return &cropped{Source: out, src: src, rec: rec}, nil
 }
 
-// cropped is the part of the held image a smart crop keeps.
+// watched is a source whose strips see is shown as they are read.
+type watched struct {
+	pipeline.Source
+	see func(strip image.Image)
+}
+
+func (w *watched) Opaque() bool { return pipeline.IsOpaque(w.Source) }
+
+func (w *watched) Next() (image.Image, error) {
+	m, err := w.Source.Next()
+	if err == nil {
+		w.see(m)
+	}
+	return m, err
+}
+
+// cropped is the part of the recorded image a smart crop keeps.
 type cropped struct {
 	pipeline.Source
-	src      pipeline.Source
-	env      *pipeline.Env
-	reserved int64
-	opaque   bool
+	src pipeline.Source
+	rec *pipeline.Recording
 }
 
-func (c *cropped) Opaque() bool { return c.opaque }
+func (c *cropped) Opaque() bool { return pipeline.IsOpaque(c.Source) }
 
 func (c *cropped) Close() error {
-	c.env.Budget.Release(c.reserved)
-	c.reserved = 0
 	c.Source.Close()
+	c.rec.Close()
 	return c.src.Close()
 }
 
-// scorer reads the held image for a smart crop, a row at a time, as
-// 8-bit colours multiplied by alpha.
+// scorer reads the image for a smart crop, a row at a time, as 8-bit
+// colours multiplied by alpha.
 type scorer struct {
-	img      image.Image
+	rec      *pipeline.Recording
 	b        image.Rectangle
 	row      *image.RGBA
 	channels int // counted: 1 grey, 3 colour, 4 colour and alpha
 }
 
-// rgba returns the pixels x0..x1 of row y (from the image's corner).
-func (s *scorer) rgba(y, x0, x1 int) []uint8 {
+// rgba returns the pixels x0..x1 of row y (from the image's corner) of
+// strip m, which holds it.
+func (s *scorer) rgba(m image.Image, y, x0, x1 int) []uint8 {
 	r := image.Rect(x0, 0, x1, 1)
-	draw.Draw(s.row, r, s.img, s.b.Min.Add(image.Pt(x0, y)), draw.Src)
+	draw.Draw(s.row, r, m, s.b.Min.Add(image.Pt(x0, y)), draw.Src)
 	return s.row.Pix[4*x0 : 4*x1]
 }
 
-// entropy is libvips' vips_hist_entropy of the histogram of the area
-// (x, y, w, h): -sum p*log2(p) over the levels of all channels, p each
-// count over the count of all.
-func (s *scorer) entropy(x, y, w, h int) float64 {
-	var hist [4][256]int
-	for j := y; j < y+h; j++ {
-		p := s.rgba(j, x, x+w)
+// levelCounts counts the levels of each channel.
+type levelCounts [4][256]int
+
+func (l *levelCounts) add(p []uint8, channels int) {
+	switch channels {
+	case 1:
 		for i := 0; i+3 < len(p); i += 4 {
-			if s.channels == 1 {
-				hist[0][p[i]]++
-				continue
-			}
-			hist[0][p[i]]++
-			hist[1][p[i+1]]++
-			hist[2][p[i+2]]++
-			if s.channels == 4 {
-				hist[3][p[i+3]]++
-			}
+			l[0][p[i]]++
+		}
+	case 3:
+		for i := 0; i+3 < len(p); i += 4 {
+			l[0][p[i]]++
+			l[1][p[i+1]]++
+			l[2][p[i+2]]++
+		}
+	default:
+		for i := 0; i+3 < len(p); i += 4 {
+			l[0][p[i]]++
+			l[1][p[i+1]]++
+			l[2][p[i+2]]++
+			l[3][p[i+3]]++
 		}
 	}
-	total := float64(w * h * s.channels)
+}
+
+// entropy is libvips' vips_hist_entropy of the histogram of an area:
+// -sum p*log2(p) over the levels of all channels, p each count over the
+// count of all.
+func (l *levelCounts) entropy(area, channels int) float64 {
+	total := float64(area * channels)
 	e := 0.0
-	for c := 0; c < s.channels; c++ {
-		for _, n := range hist[c] {
+	for c := range channels {
+		for _, n := range l[c] {
 			if n > 0 {
 				p := float64(n) / total
 				e -= float64(p * math.Log2(p))
@@ -155,64 +175,132 @@ func (s *scorer) entropy(x, y, w, h int) float64 {
 	return e
 }
 
+// entropies are those of two areas as large as each other, given from the
+// image's corner, in one pass over it.
+func (s *scorer) entropies(a, b image.Rectangle) (ea, eb float64, err error) {
+	src, err := s.rec.Source()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer src.Close()
+	var la, lb levelCounts
+	for end := max(a.Max.Y, b.Max.Y); ; {
+		m, err := src.Next()
+		if err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return 0, 0, err
+		}
+		sb := m.Bounds().Sub(s.b.Min)
+		for y := sb.Min.Y; y < sb.Max.Y; y++ {
+			if y >= a.Min.Y && y < a.Max.Y {
+				la.add(s.rgba(m, y, a.Min.X, a.Max.X), s.channels)
+			}
+			if y >= b.Min.Y && y < b.Max.Y {
+				lb.add(s.rgba(m, y, b.Min.X, b.Max.X), s.channels)
+			}
+		}
+		if sb.Max.Y >= end {
+			break
+		}
+	}
+	area := a.Dx() * a.Dy()
+	return la.entropy(area, s.channels), lb.entropy(area, s.channels), nil
+}
+
 // entropyCrop is libvips' vips_smartcrop_entropy.
-func (s *scorer) entropyCrop(tw, th int) (left, top int) {
+func (s *scorer) entropyCrop(tw, th int) (left, top int, err error) {
 	W, H := s.b.Dx(), s.b.Dy()
 	maxSlice := max(int(math.Ceil(float64(W-tw)/8)), int(math.Ceil(float64(H-th)/8)))
 	for W > tw || H > th {
 		if sw := min(W-tw, maxSlice); sw > 0 {
-			l := s.entropy(left, top, sw, H)
-			r := s.entropy(left+W-sw, top, sw, H)
+			l, r, err := s.entropies(image.Rect(left, top, left+sw, top+H), image.Rect(left+W-sw, top, left+W, top+H))
+			if err != nil {
+				return 0, 0, err
+			}
 			W -= sw
 			if l < r {
 				left += sw
 			}
 		}
 		if sh := min(H-th, maxSlice); sh > 0 {
-			t := s.entropy(left, top, W, sh)
-			bo := s.entropy(left, top+H-sh, W, sh)
+			t, bo, err := s.entropies(image.Rect(left, top, left+W, top+sh), image.Rect(left, top+H-sh, left+W, top+H))
+			if err != nil {
+				return 0, 0, err
+			}
 			H -= sh
 			if t < bo {
 				top += sh
 			}
 		}
 	}
-	return left, top
+	return left, top, nil
 }
 
-// attentionCrop is libvips' vips_smartcrop_attention, the image shrunk to
-// 32 x 32 by averaging.
-func (s *scorer) attentionCrop(tw, th int) (left, top int) {
-	const n = 32
+// smartGrid is the side attentionCrop scores the image at.
+const smartGrid = 32
+
+// blockMeans averages an image over blocks of a whole number of pixels, the
+// first step of shrinking it to smartGrid a side as libvips' resize does it
+// (half the scale or less), from strips in order.
+type blockMeans struct {
+	s      *scorer
+	sx, sy int
+	blocks *image.NRGBA
+	acc    []uint64
+}
+
+func newBlockMeans(s *scorer) *blockMeans {
+	const n = smartGrid
 	W, H := s.b.Dx(), s.b.Dy()
-	// The image shrunk to n x n as libvips' resize does it: averaged over
-	// blocks of a whole number of pixels (half the scale or less), then
-	// reduced the rest of the way with Lanczos3, 8 bits throughout.
 	sx, sy := max(1, W/(2*n)), max(1, H/(2*n))
 	bw, bh := max(1, int(math.Round(float64(W)/float64(sx)))), max(1, int(math.Round(float64(H)/float64(sy))))
-	blocks := image.NewNRGBA(image.Rect(0, 0, bw, bh))
-	var acc []float64
-	for by := 0; by < bh; by++ {
-		acc = append(acc[:0], make([]float64, 3*bw)...)
-		for y := by * sy; y < (by+1)*sy; y++ {
-			p := s.rgba(min(y, H-1), 0, W)
-			for bx := 0; bx < bw; bx++ {
-				for x := bx * sx; x < (bx+1)*sx; x++ {
-					q := p[4*min(x, W-1):]
-					acc[3*bx] += float64(q[0])
-					acc[3*bx+1] += float64(q[1])
-					acc[3*bx+2] += float64(q[2])
-				}
-			}
+	return &blockMeans{s: s, sx: sx, sy: sy, blocks: image.NewNRGBA(image.Rect(0, 0, bw, bh)), acc: make([]uint64, 3*bw)}
+}
+
+func (m *blockMeans) add(strip image.Image) {
+	W, H := m.s.b.Dx(), m.s.b.Dy()
+	bw, bh := m.blocks.Rect.Dx(), m.blocks.Rect.Dy()
+	sb := strip.Bounds().Sub(m.s.b.Min)
+	for y := sb.Min.Y; y < min(sb.Max.Y, bh*m.sy); y++ {
+		// The last row stands for those the last blocks want beyond it.
+		times := 1
+		if y == H-1 {
+			times = max(1, bh*m.sy-y)
 		}
-		for bx := 0; bx < bw; bx++ {
-			d := blocks.Pix[blocks.PixOffset(bx, by):]
-			for c := 0; c < 3; c++ {
-				d[c] = uint8(math.Round(acc[3*bx+c] / float64(sx*sy)))
+		p := m.s.rgba(strip, y, 0, W)
+		for bx := range bw {
+			var r, g, b uint64
+			x1 := (bx + 1) * m.sx
+			for x := bx * m.sx; x < x1; x++ {
+				q := p[4*min(x, W-1):][:4]
+				r, g, b = r+uint64(q[0]), g+uint64(q[1]), b+uint64(q[2])
 			}
-			d[3] = 255
+			a := m.acc[3*bx:][:3]
+			a[0] += r * uint64(times)
+			a[1] += g * uint64(times)
+			a[2] += b * uint64(times)
+		}
+		if done := y + times; done%m.sy == 0 {
+			for bx := range bw {
+				d := m.blocks.Pix[m.blocks.PixOffset(bx, done/m.sy-1):][:4]
+				for c := range 3 {
+					d[c] = uint8(math.Round(float64(m.acc[3*bx+c]) / float64(m.sx*m.sy)))
+				}
+				d[3] = 255
+			}
+			clear(m.acc)
 		}
 	}
+}
+
+// attentionCrop is libvips' vips_smartcrop_attention, of a W x H image
+// averaged into blocks, shrunk to 32 x 32.
+func attentionCrop(blocks *image.NRGBA, W, H, tw, th int) (left, top int) {
+	const n = smartGrid
+	bw, bh := blocks.Rect.Dx(), blocks.Rect.Dy()
+	// Reduced the rest of the way with Lanczos3, 8 bits throughout.
 	var grid image.Image = blocks
 	if bw != n || bh != n {
 		small, err := resize.Scale(pipeline.FromImage(blocks, nil), n, n, resize.Lanczos3)

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/whhhh1500/goimgtools/internal/gifstream"
+	"github.com/whhhh1500/goimgtools/internal/picstore"
 	"github.com/whhhh1500/goimgtools/internal/pngstream"
 	"github.com/whhhh1500/goimgtools/internal/webpanim"
 	"github.com/whhhh1500/goimgtools/internal/webpstream"
@@ -390,7 +391,7 @@ func (r webpReader) nextFrame() (pipeline.Source, animFrame, error) {
 // NRGBA (nrgba) for a WebP, whose frames are blended as libwebp blends them.
 type canvas struct {
 	env      *pipeline.Env
-	sc       *pipeline.Scratch
+	sc       *picstore.Store
 	w, h     int
 	row      []uint8
 	reserved int64
@@ -406,7 +407,7 @@ func newCanvas(env *pipeline.Env, w, h int) (*canvas, error) {
 	if err := env.Budget.Reserve(need, "animation row"); err != nil {
 		return nil, err
 	}
-	sc, err := pipeline.NewScratch(env, int64(w)*int64(h)*4)
+	sc, err := picstore.New(env, int64(w)*int64(h)*4)
 	if err != nil {
 		env.Budget.Release(need)
 		return nil, err

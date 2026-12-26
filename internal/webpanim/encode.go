@@ -27,6 +27,7 @@ import (
 	"io"
 	"math"
 
+	"github.com/whhhh1500/goimgtools/internal/picstore"
 	"github.com/whhhh1500/goimgtools/internal/vp8enc"
 	"github.com/whhhh1500/goimgtools/internal/vp8lenc"
 	"github.com/whhhh1500/goimgtools/pipeline"
@@ -84,7 +85,7 @@ type encoder struct {
 	// The picture the frames are compared with and the frame just read
 	// (NRGBA): the frame before, or with lossy frames what each pixel was
 	// when it was last coded (lossy.go).
-	prev, cur *pipeline.Scratch
+	prev, cur *picstore.Store
 	data      *pipeline.Spill // the image chunks of the frames
 	frames    []frame
 	alpha     bool // some frame has transparent pixels
@@ -132,11 +133,11 @@ func Encode(w io.Writer, env *pipeline.Env, o Options, next func() (pipeline.Sou
 	}
 	defer e.close()
 	size := int64(e.w) * int64(e.h) * 4
-	if e.prev, err = pipeline.NewScratch(env, size); err != nil {
+	if e.prev, err = picstore.New(env, size); err != nil {
 		src.Close()
 		return err
 	}
-	if e.cur, err = pipeline.NewScratch(env, size); err != nil {
+	if e.cur, err = picstore.New(env, size); err != nil {
 		src.Close()
 		return err
 	}
@@ -157,7 +158,7 @@ func Encode(w io.Writer, env *pipeline.Env, o Options, next func() (pipeline.Sou
 }
 
 func (e *encoder) close() {
-	for _, s := range []*pipeline.Scratch{e.prev, e.cur} {
+	for _, s := range []*picstore.Store{e.prev, e.cur} {
 		if s != nil {
 			s.Close()
 		}

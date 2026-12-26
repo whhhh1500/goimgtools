@@ -20,6 +20,29 @@ func (m *mapping) at(y, x float64) (float64, float64) {
 	return a / c, b / c
 }
 
+// places is where in a tile of ns x ns samples n = len(at) pixels of row y
+// fall, from column x on: a row's number times ns plus the column, or less
+// than 0 where the mapping has gone wild (not a number).
+func (m *mapping) places(at []int32, y, x int) {
+	i := 0
+	if n := len(at) &^ 3; useSIMD && n > 0 {
+		placesSIMD(&at[0], m, float64(y)+0.5, float64(x)+0.5, n, m[2] == [3]float64{0, 0, 1})
+		i = n
+	}
+	for ; i < len(at); i++ {
+		a, b := m.at(float64(y)+0.5, float64(x+i)+0.5)
+		ia := min(int((a-math.Floor(a))*ns), ns-1)
+		ib := min(int((b-math.Floor(b))*ns), ns-1)
+		at[i] = int32(ia*ns + ib)
+		if ia < 0 || ib < 0 {
+			at[i] = -1
+		}
+	}
+}
+
+// placesLen is how many pixels are placed at a time.
+const placesLen = 128
+
 // rect is a region of the picture, [y0, y1) x [x0, x1).
 type rect struct{ y0, x0, y1, x1 int }
 
@@ -28,40 +51,42 @@ type rect struct{ y0, x0, y1, x1 int }
 // next fold.
 func (d *detector) fold(m *mapping, g rect) []float64 {
 	if d.foldAcc == nil {
-		d.foldAcc = make([]float64, ns*ns)
+		d.foldAcc, d.foldSum = make([]float64, ns*ns), make([][2]float64, ns*ns)
 	}
-	acc := d.foldAcc
-	clear(acc)
-	if d.foldCnt == nil {
-		d.foldCnt = make([]float64, ns*ns)
-	}
-	cnt := d.foldCnt
-	clear(cnt)
+	sum := d.foldSum
+	clear(sum)
+	var places [placesLen]int32
 	for y := g.y0; y < g.y1; y++ {
 		row := d.r[y*d.w : y*d.w+d.w]
-		for x := g.x0; x < g.x1; x++ {
-			a, b := m.at(float64(y)+0.5, float64(x)+0.5)
-			ia := int((a - math.Floor(a)) * ns)
-			ib := int((b - math.Floor(b)) * ns)
-			if ia >= ns {
-				ia = ns - 1
-			}
-			if ib >= ns {
-				ib = ns - 1
-			}
-			if ia < 0 || ib < 0 {
-				continue // not a number: a mapping gone wild
-			}
-			acc[ia*ns+ib] += row[x]
-			cnt[ia*ns+ib]++
+		for x := g.x0; x < g.x1; x += placesLen {
+			run := row[x:min(x+placesLen, g.x1)]
+			m.places(places[:len(run)], y, x)
+			foldRun(sum, places[:len(run)], run)
 		}
 	}
-	for i := range acc {
-		if cnt[i] > 0 {
-			acc[i] /= cnt[i]
+	acc := d.foldAcc
+	for i, s := range sum {
+		if acc[i] = s[0]; s[1] > 0 {
+			acc[i] /= s[1]
 		}
 	}
 	return acc
+}
+
+// foldRun adds each v to the sum at its place and one to its count; none
+// where the place is less than 0.
+func foldRun(sum [][2]float64, at []int32, v []float64) {
+	if useSIMD && len(at) > 0 {
+		foldSIMD(&sum[0], &at[0], &v[0], len(at))
+		return
+	}
+	for i, k := range at {
+		if k >= 0 {
+			s := &sum[k]
+			s[0] += v[i]
+			s[1]++
+		}
+	}
 }
 
 func (d *detector) all() rect { return rect{0, 0, d.h, d.w} }
@@ -90,18 +115,21 @@ func (d *detector) classOfWith(scratch []float32) []uint8 {
 		e[i] = float32(v * v)
 	}
 	boxClampInPlace(e, d.w, d.h, 8)
-	s := make([]float32, 0, len(e)/7+1)
-	for i := 0; i < len(e); i += 7 {
-		s = append(s, e[i])
-	}
-	slices.Sort(s)
+	const step = 7 // the edges are those of every seventh place
 	var edges [classes - 1]float32
-	for c := range edges {
-		edges[c] = s[(c+1)*len(s)/classes]
+	var at [classes - 1]int
+	for c := range at {
+		at[c] = (c + 1) * ((len(e) + step - 1) / step) / classes
 	}
+	ranked(edges[:], e, step, at[:])
 	d.class = make([]uint8, len(e))
-	for i, v := range e {
-		c, _ := slices.BinarySearch(edges[:], v)
+	i := 0
+	if n := len(e) &^ 7; useSIMD && n > 0 && edges[0] == edges[0] {
+		aboveSIMD(&d.class[0], &e[0], &edges[0], len(edges), n)
+		i = n
+	}
+	for ; i < len(e); i++ {
+		c, _ := slices.BinarySearch(edges[:], e[i])
 		d.class[i] = uint8(c)
 	}
 	return d.class
@@ -119,30 +147,23 @@ func (d *detector) foldWeighed(m *mapping) ([]float64, []float64) {
 	class := d.classOf()
 	const nn = ns * ns
 	if d.wSum == nil {
-		d.wSum, d.wCnt = make([]float64, classes*nn), make([]float64, classes*nn)
+		d.wSum = make([][2]float64, classes*nn)
 	}
-	sum, cnt := d.wSum, d.wCnt
+	sum := d.wSum
 	clear(sum)
-	clear(cnt)
+	var places [placesLen]int32
 	for y := range d.h {
 		row := d.r[y*d.w : y*d.w+d.w]
 		cl := class[y*d.w : y*d.w+d.w]
-		for x := range d.w {
-			a, b := m.at(float64(y)+0.5, float64(x)+0.5)
-			ia := int((a - math.Floor(a)) * ns)
-			ib := int((b - math.Floor(b)) * ns)
-			if ia >= ns {
-				ia = ns - 1
+		for x := 0; x < d.w; x += placesLen {
+			run := row[x:min(x+placesLen, d.w)]
+			m.places(places[:len(run)], y, x)
+			for i, c := range cl[x : x+len(run)] {
+				if at := &places[i]; *at >= 0 {
+					*at += int32(c) * nn
+				}
 			}
-			if ib >= ns {
-				ib = ns - 1
-			}
-			if ia < 0 || ib < 0 {
-				continue
-			}
-			i := int(cl[x])*nn + ia*ns + ib
-			sum[i] += row[x]
-			cnt[i]++
+			foldRun(sum, places[:len(run)], run)
 		}
 	}
 	// What every tile has, as the fold samples it.
@@ -165,11 +186,11 @@ func (d *detector) foldWeighed(m *mapping) ([]float64, []float64) {
 	// without, 3.3 dB with; on the attacks measured otherwise the same.)
 	var gain, noise, weight [classes]float64
 	for c := range classes {
-		s, n := sum[c*nn:][:nn], cnt[c*nn:][:nn]
+		s := sum[c*nn:][:nn]
 		var mk, kk float64
 		for i := range nn {
-			if n[i] > 0 {
-				mk += float64(s[i] / n[i] * kn[i])
+			if s[i][1] > 0 {
+				mk += float64(s[i][0] / s[i][1] * kn[i])
 				kk += float64(kn[i] * kn[i])
 			}
 		}
@@ -180,9 +201,9 @@ func (d *detector) foldWeighed(m *mapping) ([]float64, []float64) {
 		var v float64
 		var used int
 		for i := range nn {
-			if n[i] > 0 {
-				e := s[i]/n[i] - float64(g*kn[i])
-				v += float64(float64(e*e) * n[i])
+			if s[i][1] > 0 {
+				e := s[i][0]/s[i][1] - float64(g*kn[i])
+				v += float64(float64(e*e) * s[i][1])
 				used++
 			}
 		}
@@ -210,8 +231,8 @@ func (d *detector) foldWeighed(m *mapping) ([]float64, []float64) {
 	for i := range nn {
 		var s, n float64
 		for c := range classes {
-			s += float64(weight[c] * sum[c*nn+i])
-			n += float64(weight[c] * cnt[c*nn+i])
+			s += float64(weight[c] * sum[c*nn+i][0])
+			n += float64(weight[c] * sum[c*nn+i][1])
 		}
 		if n > 0 {
 			f[i] = s / n
@@ -302,9 +323,13 @@ func (d *detector) corr(f []float64, o int) []float64 {
 		a[i] = complex(float32(v), 0)
 	}
 	d.fft2(a, ns, ns, false)
-	s := d.syncFFT(o)
-	for i := range a {
-		a[i] = cmul(a[i], s[i])
+	s := d.syncFFT(o)[:len(a)]
+	if useSIMD {
+		cmulSIMD(&a[0], &s[0], len(a))
+	} else {
+		for i := range a {
+			a[i] = cmul(a[i], s[i])
+		}
 	}
 	d.fft2(a, ns, ns, true)
 	d.corrNext ^= 1
@@ -333,13 +358,23 @@ func (d *detector) corr(f []float64, o int) []float64 {
 // (ny, nx) when radius > 0.
 func peak(c []float64, ny, nx, radius int) (float64, int, int) {
 	best, by, bx := math.Inf(-1), 0, 0
+	if radius <= 0 {
+		at := 0
+		for i, v := range c[:ns*ns] {
+			if v > best {
+				best, at = v, i
+			}
+		}
+		return best, at / ns, at % ns
+	}
 	for y := range ns {
+		dy := mod(y-ny+ns/2, ns) - ns/2
+		if dy*dy > radius*radius {
+			continue
+		}
 		for x := range ns {
-			if radius > 0 {
-				dy, dx := mod(y-ny+ns/2, ns)-ns/2, mod(x-nx+ns/2, ns)-ns/2
-				if dy*dy+dx*dx > radius*radius {
-					continue
-				}
+			if dx := mod(x-nx+ns/2, ns) - ns/2; dy*dy+dx*dx > radius*radius {
+				continue
 			}
 			if v := c[y*ns+x]; v > best {
 				best, by, bx = v, y, x

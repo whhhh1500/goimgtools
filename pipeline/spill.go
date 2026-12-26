@@ -42,13 +42,30 @@ func (s *Spill) Expect(total int64) {
 		return
 	}
 	need := (total + spillChunk - 1) / spillChunk * spillChunk
-	if s.env.Budget.TryReserve(need) {
+	if s.reserve(need) {
 		s.env.Budget.Release(need)
 		return
 	}
+	// Where no file can be made, memory will do while the limit has room (see
+	// Write): the image would fail otherwise.
 	if err := s.toDisk(); err != nil {
-		s.err = err
+		if s.f != nil || s.env.Budget.Reserve(need, "staged data") != nil {
+			s.err = err
+			return
+		}
+		s.env.Budget.Release(need)
 	}
+}
+
+// reserve takes n bytes of memory for chunks, if there is room. A spill that
+// is to hold no more than its write buffer to a file would take may go
+// beyond StagingShare, to an eighth of the limit: a file spares no memory.
+func (s *Spill) reserve(n int64) bool {
+	b := s.env.Budget
+	if n > spillChunk || s.hint <= 0 || s.hint > spillBufIO || len(s.chunks) != 0 {
+		return b.TryReserve(n)
+	}
+	return b.TryReserveWork(n)
 }
 
 // Size is the number of bytes written so far.
@@ -71,12 +88,16 @@ func (s *Spill) Write(p []byte) (int, error) {
 			break
 		}
 		if len(s.chunks) == 0 || len(s.chunks[len(s.chunks)-1]) == spillChunk {
-			if !s.env.Budget.TryReserve(spillChunk) {
-				if err := s.toDisk(); err != nil {
+			if !s.reserve(spillChunk) {
+				err := s.toDisk()
+				if err == nil {
+					continue
+				}
+				// With no place for a file, memory while there is room.
+				if s.f != nil || s.env.Budget.Reserve(spillChunk, "staged data") != nil {
 					s.err = err
 					return 0, err
 				}
-				continue
 			}
 			s.reserved += spillChunk
 			// The first chunk only as large as the data expected: a small
@@ -107,7 +128,14 @@ func (s *Spill) toDisk() error {
 		return fmt.Errorf("goimgtools: create temp file: %w", err)
 	}
 	s.f = f
-	s.bw = bufio.NewWriterSize(f, spillBufIO)
+	if s.env.spare != nil {
+		s.bw = s.env.spare.Swap(nil)
+	}
+	if s.bw != nil {
+		s.bw.Reset(f)
+	} else {
+		s.bw = bufio.NewWriterSize(f, spillBufIO)
+	}
 	for _, c := range s.chunks {
 		if _, err := s.bw.Write(c); err != nil {
 			return err
@@ -170,6 +198,10 @@ func (s *Spill) Close() error {
 		err = s.f.Close()
 		if rerr := os.Remove(name); err == nil {
 			err = rerr
+		}
+		if s.env.spare != nil {
+			s.bw.Reset(nil)
+			s.env.spare.Store(s.bw)
 		}
 		s.f, s.bw = nil, nil
 		s.env.Budget.Release(spillBufIO)

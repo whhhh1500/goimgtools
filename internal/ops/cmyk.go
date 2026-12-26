@@ -67,18 +67,7 @@ func (c *cmykToSRGB) Next() (image.Image, error) {
 	c.env.Parallel(parts, func(k int) {
 		for y := k * rows / parts; y < (k+1)*rows/parts; y++ {
 			in := m.Pix[y*m.Stride:][:4*w]
-			d := out.Pix[y*out.Stride:][:4*w]
-			var last [4]uint8
-			var lr, lg, lb uint8
-			have := false
-			for x := 0; x < 4*w; x += 4 {
-				p := [4]uint8{in[x], in[x+1], in[x+2], in[x+3]}
-				if !have || p != last {
-					lr, lg, lb = c.t.ConvertCMYK(p[0], p[1], p[2], p[3])
-					last, have = p, true
-				}
-				d[x], d[x+1], d[x+2], d[x+3] = lr, lg, lb, 0xff
-			}
+			c.t.ConvertCMYKRow(out.Pix[y*out.Stride:][:4*w], in)
 		}
 	})
 	return out, nil

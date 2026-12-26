@@ -591,6 +591,35 @@ func toYCbCr(m image.Image, p image.Point, yBlock, cbBlock, crBlock *block) {
 	b := m.Bounds()
 	xmax := b.Max.X - 1
 	ymax := b.Max.Y - 1
+	if m, ok := m.(image.RGBA64Image); ok { // without a color.Color for each
+		// Of a sample of 16 bits only the high byte counts.
+		var pix []uint8
+		var off, step, size int
+		switch s := m.(type) {
+		case *image.Gray16:
+			pix, off, step, size = s.Pix, s.PixOffset(p.X, p.Y), s.Stride, 2
+		case *image.RGBA64:
+			pix, off, step, size = s.Pix, s.PixOffset(p.X, p.Y), s.Stride, 8
+		}
+		for j := 0; j < 8; j++ {
+			for i := 0; i < 8; i++ {
+				var r, g, b int32
+				if pix != nil {
+					v := pix[off+min(p.Y+j, ymax)*step-p.Y*step+min(i, xmax-p.X)*size:]
+					if r = int32(v[0]); size == 2 {
+						g, b = r, r
+					} else {
+						g, b = int32(v[2]), int32(v[4])
+					}
+				} else {
+					c := m.RGBA64At(min(p.X+i, xmax), min(p.Y+j, ymax))
+					r, g, b = int32(c.R>>8), int32(c.G>>8), int32(c.B>>8)
+				}
+				yBlock[8*j+i], cbBlock[8*j+i], crBlock[8*j+i] = ycc(r, g, b)
+			}
+		}
+		return
+	}
 	for j := 0; j < 8; j++ {
 		for i := 0; i < 8; i++ {
 			r, g, b, _ := m.At(min(p.X+i, xmax), min(p.Y+j, ymax)).RGBA()

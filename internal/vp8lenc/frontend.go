@@ -214,11 +214,11 @@ func (f *frontend) init(palette []uint32, sg int, share int64) error {
 				r := rowsFor(b)
 				return (2*r + 1 + (r+1<<b-1)>>b) * sw * 4
 			}
-			for bits > 2 && bandMem(bits) > e.avail()/(4*share) {
+			for bits > 2 && bandMem(bits) > e.room()/(4*share) {
 				bits--
 			}
 			// Pass two holds the modes as pixels while it codes them.
-			for bits < 9 && tiles(bits)*4+subImageMem(tiles(bits), true) > e.avail()/(4*share) {
+			for bits < 9 && tiles(bits)*4+subImageMem(tiles(bits), true) > e.room()/(4*share) {
 				bits++
 			}
 			f.bits = bits
@@ -301,7 +301,7 @@ func (f *frontend) init(palette []uint32, sg int, share int64) error {
 	}
 	for window > 4096 {
 		b, hs := mem(window)
-		if b+hs <= e.avail()/(2*share) {
+		if b+hs <= e.room()/(2*share) {
 			break
 		}
 		window /= 2
@@ -332,7 +332,7 @@ func (f *frontend) init(palette []uint32, sg int, share int64) error {
 			e.opt = newOptimal()
 		}
 		f.tok.opt, f.tok.weigh = e.opt, !raw
-		f.tok.box = boxDistances(f.sw, boxCodes)
+		f.tok.setBox(boxDistances(f.sw, boxCodes))
 	}
 	f.tok.lit1 = litBytes == 1
 	if e.p.rleAlt && !f.pred && int64(e.w)*int64(e.h) <= smallMaxPixels {
@@ -346,7 +346,7 @@ func (f *frontend) init(palette []uint32, sg int, share int64) error {
 		}
 		rw = min(rw, window)
 		nbuf, nhead, nprev := tokenizerSizes(f.total, rw)
-		if need := int64(nbuf+nhead+nprev)*4 + tokenFlush + 1024 + matchEndBytes; need <= e.avail()/(4*share) {
+		if need := int64(nbuf+nhead+nprev)*4 + tokenFlush + 1024 + matchEndBytes; need <= e.room()/(4*share) {
 			if err := f.reserve(need, "webp LZ77 window"); err != nil {
 				return err
 			}
@@ -484,16 +484,18 @@ const modeBias = 16 * 3
 func (f *frontend) chooseModes(r0, r1 int, cm *costModel, tmp []uint32) {
 	w := f.sw
 	row := ((f.y0 + r0 - 1) >> f.bits) * f.tw
-	left := uint8(255)
+	left, order := uint8(255), newModeOrder()
 	for tx := 0; tx < f.tw; tx++ {
 		x0, x1 := max(tx<<f.bits, 1), min(w, (tx+1)<<f.bits)
-		best, bestCost := f.modeSet[0], uint32(math.MaxUint32)
-		for _, m := range f.modeSet {
+		best, bestCost := 0, uint32(math.MaxUint32)
+		for k, i := range order[:len(f.modeSet)] {
+			m := f.modeSet[i]
+			limit := modeLimit(k, i, best, bestCost)
 			var c uint32
 			if m != left {
 				c = modeBias
 			}
-			for r := r0; r < r1 && c < bestCost; r++ {
+			for r := r0; r < r1 && c < limit; r++ {
 				if f.y0+r-1 == 0 {
 					continue
 				}
@@ -502,13 +504,45 @@ func (f *frontend) chooseModes(r0, r1 int, cm *costModel, tmp []uint32) {
 					c += cm.pixel(d)
 				}
 			}
-			if c < bestCost {
-				best, bestCost = m, c
+			if c < limit {
+				best, bestCost = i, c
 			}
 		}
-		f.modes[row+tx] = best
-		left = best
+		left = f.modeSet[best]
+		order.chosen(best)
+		f.modes[row+tx] = left
 	}
+}
+
+// modeOrder is the order the modes of modeSet (their indices) are tried in:
+// the last chosen first, so that the cost of the others soon passes its.
+type modeOrder [16]int
+
+func newModeOrder() (o modeOrder) {
+	for i := range o {
+		o[i] = i
+	}
+	return o
+}
+
+// chosen moves mode i to the front.
+func (o *modeOrder) chosen(i int) {
+	k := 0
+	for o[k] != i {
+		k++
+	}
+	copy(o[1:k+1], o[:k])
+	o[0] = i
+}
+
+// modeLimit is what the cost of the k-th mode tried, i in modeSet, has to be
+// below to take the place of the best so far: of two that cost the same the
+// one earlier in modeSet is chosen, whichever was tried first.
+func modeLimit(k, i, best int, bestCost uint32) uint32 {
+	if k > 0 && i < best && bestCost < math.MaxUint32 {
+		return bestCost + 1
+	}
+	return bestCost
 }
 
 // flush transforms the rows in the band and sends them on.

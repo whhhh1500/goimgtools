@@ -25,6 +25,7 @@ import (
 	"golang.org/x/image/ccitt"
 
 	"github.com/whhhh1500/goimgtools/internal/jpegstream"
+	"github.com/whhhh1500/goimgtools/internal/pixels"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
@@ -464,32 +465,24 @@ func (d *decoder) decode(dst image.Image, xmin, ymin, xmax, ymax int) error {
 	if d.firstVal(tPredictor) == prHorizontal {
 		switch d.bpp {
 		case 16:
-			var off int
 			n := 2 * len(d.features[tBitsPerSample]) // bytes per sample times samples per pixel
-			for y := ymin; y < ymax; y++ {
-				off += n
-				for x := 0; x < (xmax-xmin-1)*n; x += 2 {
-					if off+2 > len(d.buf) {
-						return errNoPixels
-					}
-					v0 := d.byteOrder.Uint16(d.buf[off-n : off-n+2])
-					v1 := d.byteOrder.Uint16(d.buf[off : off+2])
-					d.byteOrder.PutUint16(d.buf[off:off+2], v1+v0)
-					off += 2
+			row := (xmax - xmin) * n
+			for y := ymin; y < ymax && row > n; y++ {
+				off := (y - ymin) * row
+				if off+row > len(d.buf) {
+					return errNoPixels
 				}
+				undelta16(d.buf[off:off+row], n, d.byteOrder == binary.LittleEndian)
 			}
 		case 8:
-			var off int
 			n := 1 * len(d.features[tBitsPerSample]) // bytes per sample times samples per pixel
-			for y := ymin; y < ymax; y++ {
-				off += n
-				for x := 0; x < (xmax-xmin-1)*n; x++ {
-					if off >= len(d.buf) {
-						return errNoPixels
-					}
-					d.buf[off] += d.buf[off-n]
-					off++
+			row := (xmax - xmin) * n
+			for y := ymin; y < ymax && row > n; y++ {
+				off := (y - ymin) * row
+				if off+row > len(d.buf) {
+					return errNoPixels
 				}
+				pixels.Undelta(d.buf[off:off+row], n)
 			}
 		case 1:
 			return UnsupportedError("horizontal predictor with 1 BitsPerSample")
@@ -541,16 +534,23 @@ func (d *decoder) decode(dst image.Image, xmin, ymin, xmax, ymax int) error {
 			img := dst.(*image.Gray16)
 			for y := ymin; y < rMaxY; y++ {
 				d.off = calcRowOff(y, ymin, rowBytes)
-				for x := xmin; x < rMaxX; x++ {
-					if d.off+2 > len(d.buf) {
-						return errNoPixels
+				n := 2 * (rMaxX - xmin)
+				if d.off+n > len(d.buf) {
+					return errNoPixels
+				}
+				in, out := d.buf[d.off:d.off+n], img.Pix[img.PixOffset(xmin, y):][:n]
+				d.off += n
+				if d.byteOrder == binary.BigEndian {
+					copy(out, in)
+				} else {
+					for i := 0; i+1 < n; i += 2 {
+						out[i], out[i+1] = in[i+1], in[i]
 					}
-					v := d.byteOrder.Uint16(d.buf[d.off : d.off+2])
-					d.off += 2
-					if d.mode == mGrayInvert {
-						v = 0xffff - v
+				}
+				if d.mode == mGrayInvert {
+					for i := range out {
+						out[i] = ^out[i]
 					}
-					img.SetGray16(x, y, color.Gray16{v})
 				}
 			}
 		} else {
@@ -596,16 +596,11 @@ func (d *decoder) decode(dst image.Image, xmin, ymin, xmax, ymax int) error {
 		if d.bpp == 16 {
 			img := dst.(*image.RGBA64)
 			for y := ymin; y < rMaxY; y++ {
-				d.off = calcRowOff(y, ymin, rowBytes)
-				for x := xmin; x < rMaxX; x++ {
-					if d.off+6 > len(d.buf) {
+				if off, n := calcRowOff(y, ymin, rowBytes), rMaxX-xmin; n > 0 {
+					if off+6*n > len(d.buf) {
 						return errNoPixels
 					}
-					r := d.byteOrder.Uint16(d.buf[d.off+0 : d.off+2])
-					g := d.byteOrder.Uint16(d.buf[d.off+2 : d.off+4])
-					b := d.byteOrder.Uint16(d.buf[d.off+4 : d.off+6])
-					d.off += 6
-					img.SetRGBA64(x, y, color.RGBA64{r, g, b, 0xffff})
+					wide(img.Pix[img.PixOffset(xmin, y):][:8*n], d.buf[off:], 3, d.byteOrder == binary.LittleEndian)
 				}
 			}
 		} else {
@@ -615,16 +610,13 @@ func (d *decoder) decode(dst image.Image, xmin, ymin, xmax, ymax int) error {
 				min := img.PixOffset(xmin, y)
 				max := img.PixOffset(rMaxX, y)
 				off := (y - ymin) * (xmax - xmin) * 3
-				for i := min; i < max; i += 4 {
-					if off+3 > len(d.buf) {
-						return errNoPixels
-					}
-					img.Pix[i+0] = d.buf[off+0]
-					img.Pix[i+1] = d.buf[off+1]
-					img.Pix[i+2] = d.buf[off+2]
-					img.Pix[i+3] = 0xff
-					off += 3
+				if min >= max {
+					continue
 				}
+				if off+(max-min)/4*3 > len(d.buf) {
+					return errNoPixels
+				}
+				pixels.FromRGB(img.Pix[min:max], d.buf[off:])
 			}
 		}
 	case mNRGBA:
@@ -632,17 +624,11 @@ func (d *decoder) decode(dst image.Image, xmin, ymin, xmax, ymax int) error {
 		if d.bpp == 16 {
 			img := dst.(*image.NRGBA64)
 			for y := ymin; y < rMaxY; y++ {
-				d.off = calcRowOff(y, ymin, rowBytes)
-				for x := xmin; x < rMaxX; x++ {
-					if d.off+8 > len(d.buf) {
+				if off, n := calcRowOff(y, ymin, rowBytes), rMaxX-xmin; n > 0 {
+					if off+8*n > len(d.buf) {
 						return errNoPixels
 					}
-					r := d.byteOrder.Uint16(d.buf[d.off+0 : d.off+2])
-					g := d.byteOrder.Uint16(d.buf[d.off+2 : d.off+4])
-					b := d.byteOrder.Uint16(d.buf[d.off+4 : d.off+6])
-					a := d.byteOrder.Uint16(d.buf[d.off+6 : d.off+8])
-					d.off += 8
-					img.SetNRGBA64(x, y, color.NRGBA64{r, g, b, a})
+					wide(img.Pix[img.PixOffset(xmin, y):][:8*n], d.buf[off:], 4, d.byteOrder == binary.LittleEndian)
 				}
 			}
 		} else {
@@ -662,17 +648,11 @@ func (d *decoder) decode(dst image.Image, xmin, ymin, xmax, ymax int) error {
 		if d.bpp == 16 {
 			img := dst.(*image.RGBA64)
 			for y := ymin; y < rMaxY; y++ {
-				d.off = calcRowOff(y, ymin, rowBytes)
-				for x := xmin; x < rMaxX; x++ {
-					if d.off+8 > len(d.buf) {
+				if off, n := calcRowOff(y, ymin, rowBytes), rMaxX-xmin; n > 0 {
+					if off+8*n > len(d.buf) {
 						return errNoPixels
 					}
-					r := d.byteOrder.Uint16(d.buf[d.off+0 : d.off+2])
-					g := d.byteOrder.Uint16(d.buf[d.off+2 : d.off+4])
-					b := d.byteOrder.Uint16(d.buf[d.off+4 : d.off+6])
-					a := d.byteOrder.Uint16(d.buf[d.off+6 : d.off+8])
-					d.off += 8
-					img.SetRGBA64(x, y, color.RGBA64{r, g, b, a})
+					wide(img.Pix[img.PixOffset(xmin, y):][:8*n], d.buf[off:], 4, d.byteOrder == binary.LittleEndian)
 				}
 			}
 		} else {
@@ -690,6 +670,40 @@ func (d *decoder) decode(dst image.Image, xmin, ymin, xmax, ymax int) error {
 	}
 
 	return nil
+}
+
+// undelta16 adds to each 16-bit sample of row the one n bytes before it.
+func undelta16(row []byte, n int, little bool) {
+	if little {
+		for i := n; i+2 <= len(row); i += 2 {
+			binary.LittleEndian.PutUint16(row[i:], binary.LittleEndian.Uint16(row[i:])+binary.LittleEndian.Uint16(row[i-n:]))
+		}
+		return
+	}
+	for i := n; i+2 <= len(row); i += 2 {
+		binary.BigEndian.PutUint16(row[i:], binary.BigEndian.Uint16(row[i:])+binary.BigEndian.Uint16(row[i-n:]))
+	}
+}
+
+// wide makes the pixels of src, of spp 16-bit samples (3 or 4, the fourth
+// opaque when there are 3), those of dst, of four, big-endian.
+func wide(dst, src []byte, spp int, little bool) {
+	if spp == 4 && !little {
+		copy(dst, src)
+		return
+	}
+	for ; len(dst) >= 8; dst, src = dst[8:], src[2*spp:] {
+		var v uint64
+		if spp == 4 {
+			v = binary.LittleEndian.Uint64(src)
+		} else {
+			v = uint64(binary.LittleEndian.Uint32(src)) | uint64(binary.LittleEndian.Uint16(src[4:]))<<32 | 0xffff<<48
+		}
+		if little {
+			v = v>>8&0x00ff00ff00ff00ff | v<<8&0xff00ff00ff00ff00
+		}
+		binary.LittleEndian.PutUint64(dst, v)
+	}
 }
 
 // decodeGrayAlpha is decode for grey with alpha: each pixel a grey and its

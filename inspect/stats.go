@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/whhhh1500/goimgtools"
+	"github.com/whhhh1500/goimgtools/internal/metric"
 	"github.com/whhhh1500/goimgtools/internal/ops"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
@@ -123,16 +124,9 @@ func (s Statistics) String() string {
 	return b.String()
 }
 
-// The bins of the histogram behind Dominant: the top bits of each channel.
-const (
-	binBits  = 4
-	binCount = 1 << (3 * binBits)
-)
-
-type bin struct {
-	n       uint64
-	r, g, b uint64
-}
+// binBits is how many leading bits of each channel the bins of the
+// histogram behind Dominant are of (metric.Bins).
+const binBits = 4
 
 // Stats reads every pixel of the image and reports its colours: the
 // average, the dominant ones, whether it is really greyscale, really
@@ -159,10 +153,10 @@ func Stats(img *goimgtools.Image) (st Statistics, err error) {
 	st.Gray, st.Opaque = true, true
 	w := b.Dx()
 	env := pipeline.EnvOf(src)
-	if err := env.Budget.Reserve(int64(3*w), "stats rows"); err != nil {
+	if err := env.Budget.Reserve(int64(5*w), "stats rows"); err != nil {
 		return Statistics{}, err
 	}
-	defer env.Budget.Release(int64(3 * w))
+	defer env.Budget.Release(int64(5 * w))
 
 	// The channels' lowest and highest levels, where they first occur,
 	// and their sums.
@@ -174,19 +168,27 @@ func Stats(img *goimgtools.Image) (st Statistics, err error) {
 	}
 	// The grey levels: their histogram, and the last three rows for the
 	// Laplacian, whose sums are kept.
-	var greyHist [256]uint64
+	// (Two histograms by turns, so that a level like the one before it does
+	// not wait for it.)
+	var greyHists [2][256]uint64
 	greys := [3][]uint8{make([]uint8, w), make([]uint8, w), make([]uint8, w)}
 	rows := 0
 	// How many pixels have each value of the Laplacian, -1020 to 1020.
-	lapHist := make([]uint64, 2*1020+1)
+	var lapHists [2][2*1020 + 1]uint64
+	lap := make([]uint16, w)
 	laplace := func(up, mid, down []uint8) {
-		for x := range mid {
-			l := int(up[x]) + int(down[x]) + int(mid[max(x-1, 0)]) + int(mid[min(x+1, w-1)]) - 4*int(mid[x])
-			lapHist[l+1020]++
+		metric.Laplacian(lap, up, mid, down)
+		l := lap
+		for ; len(l) >= 2; l = l[2:] {
+			lapHists[0][l[0]]++
+			lapHists[1][l[1]]++
+		}
+		if len(l) > 0 {
+			lapHists[0][l[0]]++
 		}
 	}
 
-	bins := make([]bin, binCount)
+	bins := new(metric.Bins)
 	seen := map[[4]uint8]struct{}{}
 	many := false
 	var last [4]uint8 // the colour of the pixel before, once there is one
@@ -198,12 +200,18 @@ func Stats(img *goimgtools.Image) (st Statistics, err error) {
 			row := strip.Pix[strip.PixOffset(r.Min.X, y):][:r.Dx()*4]
 			gr := greys[rows%3][r.Min.X-b.Min.X:][:r.Dx()]
 			ops.GreyRow(gr, row)
-			for _, v := range gr {
-				greyHist[v]++
+			g := gr
+			for ; len(g) >= 2; g = g[2:] {
+				greyHists[0][g[0]]++
+				greyHists[1][g[1]]++
+			}
+			if len(g) > 0 {
+				greyHists[0][g[0]]++
 			}
 			// The channels: the lowest and highest levels of the row,
 			// looked for only when one is new.
-			mn, mx, s, s2 := channelRow(row)
+			levels := metric.LevelsOf(row)
+			mn, mx, s, s2 := levels.Min, levels.Max, levels.Sum, levels.Square
 			for c := range mn {
 				if int(mn[c]) < lo[c] {
 					i := firstLevel(row, c, mn[c])
@@ -223,7 +231,8 @@ func Stats(img *goimgtools.Image) (st Statistics, err error) {
 				sr, sg, sb, sa = sr+255*s[0], sg+255*s[1], sb+255*s[2], sa+255*n
 				luma += 255 * (299*s[0] + 587*s[1] + 114*s[2])
 				visible += n
-				for x := 0; x < len(row); x += 4 {
+				bins.Add(row)
+				for x := 0; x < len(row) && (st.Gray || !many); x += 4 {
 					p := row[x : x+4 : x+4]
 					if c := [4]uint8{p[0], p[1], p[2], p[3]}; !many && (!haveLast || c != last) {
 						seen[c], last, haveLast = struct{}{}, c, true
@@ -232,11 +241,6 @@ func Stats(img *goimgtools.Image) (st Statistics, err error) {
 					if st.Gray && (p[0] != p[1] || p[1] != p[2]) {
 						st.Gray = false
 					}
-					k := &bins[int(p[0])>>(8-binBits)<<(2*binBits)|int(p[1])>>(8-binBits)<<binBits|int(p[2])>>(8-binBits)]
-					k.n++
-					k.r += uint64(p[0])
-					k.g += uint64(p[1])
-					k.b += uint64(p[2])
 				}
 			} else {
 				for x := 0; x < len(row); x += 4 {
@@ -264,11 +268,7 @@ func Stats(img *goimgtools.Image) (st Statistics, err error) {
 					sa += a
 					luma += (299*uint64(p[0]) + 587*uint64(p[1]) + 114*uint64(p[2])) * a
 					visible++
-					k := &bins[int(p[0])>>(8-binBits)<<(2*binBits)|int(p[1])>>(8-binBits)<<binBits|int(p[2])>>(8-binBits)]
-					k.n++
-					k.r += uint64(p[0])
-					k.g += uint64(p[1])
-					k.b += uint64(p[2])
+					bins.One(p[0], p[1], p[2])
 				}
 			}
 			// The row before this one has both its neighbours now.
@@ -300,13 +300,17 @@ func Stats(img *goimgtools.Image) (st Statistics, err error) {
 		st.Channels[c] = ChannelStats{Min: uint8(lo[c]), Max: uint8(hi[c]), MinAt: loAt[c], MaxAt: hiAt[c],
 			Sum: sum[c], SquaresSum: sum2[c], Mean: float64(sum[c]) / n, Stdev: deviation(float64(sum[c]), float64(sum2[c]), n)}
 	}
-	st.Entropy = entropy(&greyHist)
+	greyHist := &greyHists[0]
+	for i, k := range greyHists[1] {
+		greyHist[i] += k
+	}
+	st.Entropy = entropy(greyHist)
 	if total > 1 {
 		// Each value divided by 9 in single precision, as libvips'
 		// convolution gives it.
 		var lsum, lsum2 float64
-		for i, k := range lapHist {
-			if k > 0 {
+		for i, k := range lapHists[0] {
+			if k += lapHists[1][i]; k > 0 {
 				v := float64(float32(float64(i-1020) / 9))
 				lsum += float64(float64(k) * v)
 				lsum2 += float64(float64(k) * float64(v*v))
@@ -330,12 +334,12 @@ func Stats(img *goimgtools.Image) (st Statistics, err error) {
 	// colour is close to one already listed is a shade of that one.
 	order := make([]int, 0, 64)
 	for i := range bins {
-		if bins[i].n > 0 {
+		if bins[i][3] > 0 {
 			order = append(order, i)
 		}
 	}
 	sort.Slice(order, func(i, j int) bool {
-		a, b := bins[order[i]].n, bins[order[j]].n
+		a, b := bins[order[i]][3], bins[order[j]][3]
 		return a > b || a == b && order[i] < order[j]
 	})
 	type shade struct {
@@ -344,18 +348,19 @@ func Stats(img *goimgtools.Image) (st Statistics, err error) {
 	}
 	var shades []shade
 	for _, i := range order {
-		k := bins[i]
-		c := color.NRGBA{uint8(k.r / k.n), uint8(k.g / k.n), uint8(k.b / k.n), 255}
+		k := &bins[i]
+		n := k[3]
+		c := color.NRGBA{uint8(k[0] / n), uint8(k[1] / n), uint8(k[2] / n), 255}
 		merged := false
 		for j := range shades {
 			if near(shades[j].c, c) {
-				shades[j].n += k.n
+				shades[j].n += n
 				merged = true
 				break
 			}
 		}
 		if !merged && len(shades) < 5 {
-			shades = append(shades, shade{c, k.n})
+			shades = append(shades, shade{c, n})
 		}
 	}
 	sort.SliceStable(shades, func(i, j int) bool { return shades[i].n > shades[j].n })
@@ -365,35 +370,6 @@ func Stats(img *goimgtools.Image) (st Statistics, err error) {
 		}
 	}
 	return st, nil
-}
-
-// channelRow returns the lowest and highest level of each channel of a
-// row of NRGBA pixels, the sums of its levels and of their squares.
-func channelRow(row []uint8) (mn, mx [4]uint8, s, s2 [4]uint64) {
-	// (Comparing uint32 values compiles without branches.)
-	mn0, mn1, mn2, mn3 := uint32(255), uint32(255), uint32(255), uint32(255)
-	var mx0, mx1, mx2, mx3, s0, s1, s2a, s3 uint32
-	var q0, q1, q2, q3 uint64
-	for len(row) > 0 {
-		// At most 65793 pixels a run, whose sums fit 32 bits.
-		n := min(len(row), 4*65793)
-		var p0, p1, p2, p3 uint64
-		for i := 0; i+3 < n; i += 4 {
-			p := row[i : i+4 : i+4]
-			r, g, b, a := uint32(p[0]), uint32(p[1]), uint32(p[2]), uint32(p[3])
-			mn0, mn1, mn2, mn3 = min(mn0, r), min(mn1, g), min(mn2, b), min(mn3, a)
-			mx0, mx1, mx2, mx3 = max(mx0, r), max(mx1, g), max(mx2, b), max(mx3, a)
-			s0, s1, s2a, s3 = s0+r, s1+g, s2a+b, s3+a
-			p0, p1, p2, p3 = p0+uint64(r*r), p1+uint64(g*g), p2+uint64(b*b), p3+uint64(a*a)
-		}
-		s[0], s[1], s[2], s[3] = s[0]+uint64(s0), s[1]+uint64(s1), s[2]+uint64(s2a), s[3]+uint64(s3)
-		s0, s1, s2a, s3 = 0, 0, 0, 0
-		q0, q1, q2, q3 = q0+p0, q1+p1, q2+p2, q3+p3
-		row = row[n:]
-	}
-	mn = [4]uint8{uint8(mn0), uint8(mn1), uint8(mn2), uint8(mn3)}
-	mx = [4]uint8{uint8(mx0), uint8(mx1), uint8(mx2), uint8(mx3)}
-	return mn, mx, s, [4]uint64{q0, q1, q2, q3}
 }
 
 // firstLevel returns the first pixel of a row of NRGBA pixels whose

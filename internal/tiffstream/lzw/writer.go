@@ -1,6 +1,9 @@
 package lzw
 
-import "io"
+import (
+	"encoding/binary"
+	"io"
+)
 
 // goimgtools addition: the encoder of TIFF's LZW, as libtiff's (tif_lzw.c)
 // writes it: codes most significant bit first, 256 the clear code and 257
@@ -14,29 +17,34 @@ const (
 	codeEOI   = 257
 	codeFirst = 258
 	codeMax   = 4095
-	// The hash table: open addressing, keys of 20 bits (a code and a
-	// byte), as in compress/lzw.
-	tableSize = 4 * 4096
+	// The hash table: open addressing, keys of 20 bits (a code and a byte)
+	// above the code they have, 0 for none (no key with a code is 0: the
+	// codes start at 258).
+	tableBits = 14
+	tableSize = 1 << tableBits
 	tableMask = tableSize - 1
 	invalid   = 0xffffffff
 )
 
+func hash(key uint32) uint32 { return key * 0x9e3779b1 >> (32 - tableBits) }
+
 // Writer is an LZW encoder of TIFF's kind.
 type Writer struct {
 	w     io.Writer
-	bits  uint32
+	bits  uint64
 	nBits uint
 	width uint
 	next  uint32 // the next code to assign
 	prev  uint32 // the code of the bytes so far, or invalid
 	table [tableSize]uint32
-	out   []byte
+	n     int // the bytes in out
+	out   [4096]byte
 	err   error
 }
 
 // NewWriter returns an encoder writing to w. Close writes the end.
 func NewWriter(w io.Writer) *Writer {
-	e := &Writer{out: make([]byte, 0, 4096)}
+	e := new(Writer)
 	e.Reset(w)
 	return e
 }
@@ -44,31 +52,33 @@ func NewWriter(w io.Writer) *Writer {
 // Reset starts a new stream to w, as NewWriter, reusing e's memory.
 func (e *Writer) Reset(w io.Writer) {
 	e.w, e.prev, e.err = w, invalid, nil
-	e.bits, e.nBits, e.out = 0, 0, e.out[:0]
+	e.bits, e.nBits, e.n = 0, 0, 0
 	e.reset()
 	e.emit(codeClear)
 }
 
 func (e *Writer) reset() {
-	for i := range e.table {
-		e.table[i] = invalid
-	}
+	clear(e.table[:])
 	e.width, e.next = 9, codeFirst
 }
 
 // emit writes a code of the current width.
 func (e *Writer) emit(c uint32) {
-	e.bits = e.bits<<e.width | c
-	e.nBits += e.width
-	for e.nBits >= 8 {
-		e.nBits -= 8
-		e.out = append(e.out, byte(e.bits>>e.nBits))
+	e.bits = e.bits<<(e.width&63) | uint64(c)
+	if e.nBits += e.width; e.nBits >= 32 {
+		e.nBits -= 32
+		binary.BigEndian.PutUint32(e.out[e.n:], uint32(e.bits>>e.nBits))
+		if e.n += 4; e.n == len(e.out) {
+			e.flush()
+		}
 	}
-	e.bits &= 1<<e.nBits - 1
-	if len(e.out) >= 4096 && e.err == nil {
-		_, e.err = e.w.Write(e.out)
-		e.out = e.out[:0]
+}
+
+func (e *Writer) flush() {
+	if e.err == nil && e.n > 0 {
+		_, e.err = e.w.Write(e.out[:e.n])
 	}
+	e.n = 0
 }
 
 // grow takes the code just assigned into account: the table cleared when
@@ -97,19 +107,24 @@ func (e *Writer) Write(p []byte) (int, error) {
 	if prev == invalid {
 		prev, i = uint32(p[0]), 1
 	}
+	table := &e.table
 loop:
 	for _, b := range p[i:] {
 		key := prev<<8 | uint32(b)
-		h := (key>>12 ^ key) & tableMask
-		for t := e.table[h]; t != invalid; t = e.table[h] {
-			if t>>12 == key {
+		h := hash(key)
+		for {
+			t := table[h&tableMask]
+			if t>>12 == key && t != 0 {
 				prev = t & 0xfff
 				continue loop
 			}
-			h = (h + 1) & tableMask
+			if t == 0 {
+				break
+			}
+			h++
 		}
 		e.emit(prev)
-		e.table[h] = key<<12 | e.next
+		table[h&tableMask] = key<<12 | e.next
 		e.grow()
 		prev = uint32(b)
 	}
@@ -136,13 +151,12 @@ func (e *Writer) Close() error {
 		}
 	}
 	e.emit(codeEOI)
-	if e.nBits > 0 {
-		e.out = append(e.out, byte(e.bits<<(8-e.nBits)))
-		e.nBits, e.bits = 0, 0
+	e.flush()
+	// The last bits, padded with zeros to a byte.
+	for e.bits <<= 8; e.nBits > 0; e.nBits -= min(e.nBits, 8) {
+		e.out[e.n] = byte(e.bits >> e.nBits)
+		e.n++
 	}
-	if e.err == nil && len(e.out) > 0 {
-		_, e.err = e.w.Write(e.out)
-		e.out = e.out[:0]
-	}
+	e.flush()
 	return e.err
 }

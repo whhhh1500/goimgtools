@@ -2,70 +2,39 @@ package resize
 
 import (
 	"image"
-	"image/color"
-	"reflect"
+	"math/rand/v2"
 	"testing"
-
-	"golang.org/x/image/draw"
-
-	"github.com/whhhh1500/goimgtools/internal/testutil"
-	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
-// TestScaleDeep: a source of 16-bit samples (with and without alpha, and
-// grey) is scaled to 16-bit strips holding what x/image's Scale gives an
-// RGBA64 (or Gray16) destination, with helpers too.
-func TestScaleDeep(t *testing.T) {
-	w, h := 97, 61
-	n64 := image.NewNRGBA64(image.Rect(0, 0, w, h))
-	g16 := image.NewGray16(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			n64.SetNRGBA64(x, y, color.NRGBA64{uint16(x * 677), uint16(y * 1031), uint16((x*y)*97 + 5), uint16(0xffff - x*301)})
-			g16.SetGray16(x, y, color.Gray16{uint16(x*601 + y*77)})
+// TestReadRowDeep: rows of 16-bit pixels are read as image.RGBA64Image
+// gives them, whatever part of a larger image they are.
+func TestReadRowDeep(t *testing.T) {
+	r := rand.New(rand.NewPCG(5, 6))
+	rect := image.Rect(-3, 2, 60, 9)
+	c, n, g := image.NewRGBA64(rect), image.NewNRGBA64(rect), image.NewGray16(rect)
+	for _, pix := range [][]uint8{c.Pix, n.Pix, g.Pix} {
+		for i := range pix {
+			pix[i] = uint8(r.Uint32())
 		}
 	}
-	opaque := image.NewRGBA64(image.Rect(0, 0, w, h))
-	draw.Draw(opaque, opaque.Rect, n64, image.Point{}, draw.Src)
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			c := opaque.RGBA64At(x, y)
-			c.A = 0xffff
-			opaque.SetRGBA64(x, y, c)
+	for i := 0; i < len(n.Pix); i += 8 {
+		if a := r.IntN(4); a < 2 { // clear and opaque ones
+			n.Pix[i+6], n.Pix[i+7] = uint8(-a), uint8(-a)
 		}
 	}
-	for name, src := range map[string]image.Image{"nrgba64": n64, "rgba64": opaque, "gray16": g16} {
-		for _, sz := range [][2]int{{40, 25}, {150, 90}, {97, 30}} {
-			var want draw.Image = image.NewRGBA64(image.Rect(0, 0, sz[0], sz[1]))
-			if name == "gray16" {
-				want = image.NewGray16(image.Rect(0, 0, sz[0], sz[1]))
-			}
-			draw.CatmullRom.Scale(want, want.Bounds(), src, src.Bounds(), draw.Src, nil)
-			for _, helpers := range []int{0, 3} {
-				env := pipeline.NewEnv(0, "")
-				env.SetHelpers(helpers)
-				sc, err := Scale(testutil.ChoppedEnv(src, 7, env), sz[0], sz[1], draw.CatmullRom)
-				if err != nil {
-					t.Fatal(err)
-				}
-				got, err := pipeline.Collect(sc)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if reflect.TypeOf(got) != reflect.TypeOf(want) || !reflect.DeepEqual(pix(got), pix(want)) {
-					t.Errorf("%s to %v, %d helpers: %T differs from x/image's %T", name, sz, helpers, got, want)
+	part := image.Rect(1, 3, 50, 8)
+	for _, m := range []image.RGBA64Image{c, n, g, c.SubImage(part).(*image.RGBA64), n.SubImage(part).(*image.NRGBA64), g.SubImage(part).(*image.Gray16)} {
+		b := m.Bounds()
+		out, grey := make([][4]float64, b.Dx()), make([]float64, b.Dx())
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			readRow(m, y, out)
+			readRowGray(m, y, grey)
+			for x := range out {
+				p := m.RGBA64At(b.Min.X+x, y)
+				if want := [4]float64{float64(p.R), float64(p.G), float64(p.B), float64(p.A)}; out[x] != want || grey[x] != want[0] {
+					t.Fatalf("%T at %d, %d: %v and %v, want %v", m, x, y, out[x], grey[x], want)
 				}
 			}
 		}
 	}
-}
-
-func pix(m image.Image) []uint8 {
-	switch p := m.(type) {
-	case *image.RGBA64:
-		return p.Pix
-	case *image.Gray16:
-		return p.Pix
-	}
-	return nil
 }

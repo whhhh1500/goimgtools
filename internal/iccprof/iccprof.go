@@ -474,15 +474,19 @@ type Transform struct {
 	grid  *lutGrid
 	lin   [3][256]float64
 	m     [3][3]float64
-	gamma [gammaSteps + 1]uint8
+	gamma encoding
 	// enc, for a conversion into a profile (Between): each channel's
 	// value of its light, in place of gamma's sRGB.
-	enc *[3][gammaSteps + 1]uint8
+	enc *[3]encoding
 	// ident is set when the conversion changes no value.
 	ident bool
 }
 
 const gammaSteps = 1 << 14
+
+// encoding is a channel's value of each light i/gammaSteps, and room for a
+// word to be read at the last (see matrixSIMD).
+type encoding [gammaSteps + 4]uint8
 
 // ToSRGB returns the conversion from p to sRGB.
 func (p *Profile) ToSRGB() *Transform {
@@ -528,8 +532,8 @@ func (t *Transform) Convert(r, g, b uint8) (uint8, uint8, uint8) {
 		if t.grid.in != 3 {
 			return r, g, b // not an RGB profile
 		}
-		dev := [3]uint8{r, g, b}
-		return t.grid.convert(dev[:])
+		o := t.grid.at(uint32(r)<<8 | uint32(g)<<16 | uint32(b)<<24)
+		return uint8(o), uint8(o >> 8), uint8(o >> 16)
 	}
 	lr, lg, lb := t.lin[0][r], t.lin[1][g], t.lin[2][b]
 	var out [3]uint8
@@ -549,6 +553,37 @@ func (t *Transform) Convert(r, g, b uint8) (uint8, uint8, uint8) {
 	return out[0], out[1], out[2]
 }
 
+// ConvertRow converts the NRGBA pixels pix, but for those of alpha 0.
+func (t *Transform) ConvertRow(pix []uint8) {
+	if t.grid != nil && t.grid.in == 3 {
+		t.grid.rowRGB(pix[:len(pix)&^3])
+		return
+	}
+	if n := len(pix) / 16 * 16; useSIMD && n > 0 && t.gray == nil && t.grid == nil {
+		e := [3]*encoding{&t.gamma, &t.gamma, &t.gamma}
+		if t.enc != nil {
+			e = [3]*encoding{&t.enc[0], &t.enc[1], &t.enc[2]}
+		}
+		matrixSIMD(&pix[0], n/4, &t.lin, &t.m, e[0], e[1], e[2])
+		pix = pix[n:]
+	}
+	var lastIn, lastOut [3]uint8
+	have := false
+	for i := 0; i+3 < len(pix); i += 4 {
+		p := pix[i : i+4 : i+4]
+		if p[3] == 0 {
+			continue
+		}
+		in := [3]uint8{p[0], p[1], p[2]}
+		if have && in == lastIn {
+			p[0], p[1], p[2] = lastOut[0], lastOut[1], lastOut[2]
+			continue
+		}
+		p[0], p[1], p[2] = t.Convert(p[0], p[1], p[2])
+		lastIn, lastOut, have = in, [3]uint8{p[0], p[1], p[2]}, true
+	}
+}
+
 // ConvertCMYK converts one pixel of a CMYK profile (values of ink: 0 none,
 // 255 full).
 func (t *Transform) ConvertCMYK(c, m, y, k uint8) (uint8, uint8, uint8) {
@@ -557,8 +592,21 @@ func (t *Transform) ConvertCMYK(c, m, y, k uint8) (uint8, uint8, uint8) {
 		r, g, b := color.CMYKToRGB(c, m, y, k)
 		return r, g, b
 	}
-	dev := [4]uint8{c, m, y, k}
-	return t.grid.convert(dev[:])
+	o := t.grid.at(uint32(c) | uint32(m)<<8 | uint32(y)<<16 | uint32(k)<<24)
+	return uint8(o), uint8(o >> 8), uint8(o >> 16)
+}
+
+// ConvertCMYKRow converts the CMYK pixels src to the NRGBA pixels dst.
+func (t *Transform) ConvertCMYKRow(dst, src []uint8) {
+	if t.grid != nil && t.grid.in == 4 {
+		t.grid.row(dst, src[:len(src)&^3])
+		return
+	}
+	for i := 0; i+3 < len(src); i += 4 {
+		p, d := src[i:i+4:i+4], dst[i:i+4:i+4]
+		d[0], d[1], d[2] = t.ConvertCMYK(p[0], p[1], p[2], p[3])
+		d[3] = 0xff
+	}
 }
 
 // The conversions of the profiles of lookup tables used last, since

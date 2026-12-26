@@ -973,6 +973,24 @@ func (s *stream) applyBlack(img3 *image.YCbCr) image.Image {
 		{img3.Cr, img3.CStride},
 		{d.blackPix, d.blackStride},
 	}
+	if c := &d.comp; c[1].h == c[0].h && c[1].v == c[0].v && c[2].h == c[0].h && c[2].v == c[0].v && c[3].h == c[0].h && c[3].v == c[0].v {
+		w := bounds.Dx()
+		for y := range bounds.Dy() {
+			var p [4][]byte
+			for t := range p {
+				p[t] = translations[t].src[y*translations[t].stride:][:w]
+			}
+			c, m, ye, k, o := p[0], p[1][:len(p[0])], p[2][:len(p[0])], p[3][:len(p[0])], out.Pix[y*out.Stride:][:4*w]
+			for x := range c {
+				if len(o) < 4 {
+					break
+				}
+				binary.LittleEndian.PutUint32(o, ^(uint32(c[x]) | uint32(m[x])<<8 | uint32(ye[x])<<16 | uint32(k[x])<<24))
+				o = o[4:]
+			}
+		}
+		return out
+	}
 	for t, translation := range translations {
 		subsample := d.comp[t].h != d.comp[0].h || d.comp[t].v != d.comp[0].v
 		for iBase, y := 0, bounds.Min.Y; y < bounds.Max.Y; iBase, y = iBase+out.Stride, y+1 {

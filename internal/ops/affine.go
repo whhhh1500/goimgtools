@@ -7,7 +7,6 @@ import (
 	"math"
 	"math/big"
 
-	"github.com/whhhh1500/goimgtools/internal/resize"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
@@ -116,6 +115,7 @@ func Affine(src pipeline.Source, a, b, c, d, idx, idy, odx, ody float64, bg colo
 		band:     rgbaBand{env: env},
 		aff:      m,
 		span:     math.Abs(m.ia) + math.Abs(m.ic),
+		lean:     lean(m.ia, m.ic),
 	}, nil
 }
 
@@ -123,209 +123,85 @@ func Affine(src pipeline.Source, a, b, c, d, idx, idy, odx, ody float64, bg colo
 // cache c (see affineMap).
 func (t *rotated) renderAffine(out *image.RGBA, x0, x1 int, c *tileCache) error {
 	m := t.aff
-	ow := t.rect.Dx()
-	fw, fh := float64(t.sw), float64(t.sh)
 	tile := affineTile
 	if m.scaleOnly {
-		tile = ow
+		tile = t.rect.Dx()
 	}
-	var nal [256]float32
-	for a := range nal {
-		nal[a] = float32(float64(a) / 255)
-	}
-	// The window offset: pixels the window reaches before the point.
+	// Bicubic's window starts a pixel further from the point (wo).
 	wo := 0
-	if m.interp == AffineBicubic {
-		wo = 1
+	fill := [4]uint8{m.bg[0], m.bg[1], m.bg[2], 255}
+	var s *sampler
+	switch {
+	case m.interp == AffineBicubic && m.float:
+		wo, s = 1, &sampleBicubicF
+	case m.interp == AffineBicubic:
+		wo, s = 1, &sampleBicubic12
+	case m.float:
+		s = &sampleBilinearF
+	default:
+		s = &sampleBilinear12
 	}
-	// The pixel at (x, y) of the source with its border, or the
-	// background's (t.pixel, with the tile last read kept at hand: the
-	// samples of neighbouring output pixels mostly come from it).
-	lastTi := -1
-	var lastTile []uint8
-	at := func(x, y int) ([4]uint8, error) {
-		sx, sy := x-wo-1, y-wo-1
-		if sx < 0 || sy < 0 || sx >= t.sw || sy >= t.sh {
-			return m.bg, nil
-		}
-		if ti := (sy/tileSide)*t.tilesX + sx/tileSide; ti != lastTi {
-			tl, err := c.tile(t.sc, ti)
-			if err != nil {
-				return m.bg, err
-			}
-			lastTi, lastTile = ti, tl
-		}
-		o := ((sy%tileSide)*tileSide + sx%tileSide) * 4
-		p := lastTile[o : o+4 : o+4]
-		return [4]uint8{p[0], p[1], p[2], p[3]}, nil
+	if m.float {
+		unpremultiply(fill[:], [4]float32{float32(m.bg[0]), float32(m.bg[1]), float32(m.bg[2]), float32(m.bg[3])})
 	}
-	// window sets q to the 4 x 4 pixels from (x, y) on (at's coordinates),
-	// read together when they are in one tile.
-	window := func(x, y int, q *[4][4][4]uint8) error {
-		if sx, sy := x-wo-1, y-wo-1; sx >= 0 && sy >= 0 && sx+3 < t.sw && sy+3 < t.sh &&
-			sx%tileSide <= tileSide-4 && sy%tileSide <= tileSide-4 {
-			if ti := (sy/tileSide)*t.tilesX + sx/tileSide; ti != lastTi {
-				tl, err := c.tile(t.sc, ti)
-				if err != nil {
-					return err
-				}
-				lastTi, lastTile = ti, tl
-			}
-			o := ((sy%tileSide)*tileSide + sx%tileSide) * 4
-			for j := range q {
-				p := lastTile[o+4*tileSide*j : o+4*tileSide*j+16]
-				q[j] = [4][4]uint8{[4]uint8(p[0:4]), [4]uint8(p[4:8]), [4]uint8(p[8:12]), [4]uint8(p[12:16])}
-			}
-			return nil
-		}
-		for j := range q {
-			for i := range q[j] {
-				var err error
-				if q[j][i], err = at(x+i, y+j); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	// pre is a channel of a pixel premultiplied in single precision.
-	pre := func(q [4]uint8, ch int) float32 {
-		if ch == 3 {
-			return float32(q[3])
-		}
-		return float32(float32(q[ch]) * nal[q[3]])
-	}
+	// The whole parts of a point, less wo, from 0 to the source's size.
+	in := &within{float64(wo), float64(t.sw + wo + 1), float64(t.sh + wo + 1)}
+	xs, ys := c.xs[:], c.ys[:]
 	for oy := out.Rect.Min.Y; oy < out.Rect.Max.Y; oy++ {
-		dst := out.Pix[(oy-out.Rect.Min.Y)*out.Stride:][:4*ow]
+		dst := out.Pix[(oy-out.Rect.Min.Y)*out.Stride:]
 		oyc := float64(oy+m.top) - m.ody
 		for le := x0 / tile * tile; le < x1; le += tile {
 			oxc := float64(le+m.left) - m.odx
 			ix := float64(m.ia*oxc) + float64(m.ib*oyc) - m.idx + float64(wo)
 			iy := float64(m.ic*oxc) + float64(m.id*oyc) - m.idy + float64(wo)
-			for ox := le; ox < min(le+tile, ow); ox, ix, iy = ox+1, ix+m.ia, iy+m.ic {
-				if ox < x0 || ox >= x1 {
-					continue
+			ox := le
+			for ; ox < x0; ox++ {
+				ix, iy = ix+m.ia, iy+m.ic
+			}
+			for end := min(le+tile, x1); ox < end; {
+				n := min(end-ox, len(xs))
+				for i := range n {
+					xs[i], ys[i] = ix, iy
+					ix, iy = ix+m.ia, iy+m.ic
 				}
-				d := dst[4*ox : 4*ox+4 : 4*ox+4]
-				if fx, fy := math.Floor(ix)-float64(wo), math.Floor(iy)-float64(wo); !(fx >= 0 && fx <= fw && fy >= 0 && fy <= fh) {
-					if m.float {
-						t.unpremultiply(d, [4]float32{float32(m.bg[0]), float32(m.bg[1]), float32(m.bg[2]), float32(m.bg[3])})
-					} else {
-						d[0], d[1], d[2], d[3] = m.bg[0], m.bg[1], m.bg[2], 255
+				d := dst[4*ox : 4*(ox+n)]
+				ox += n
+				if m.interp != AffineNearest {
+					if err := t.sample(d, xs[:n], ys[:n], s, c, in, fill, &m.bg); err != nil {
+						return err
 					}
 					continue
 				}
-				xi, yi := int(ix), int(iy)
-				switch m.interp {
-				case AffineNearest:
-					q, err := at(xi, yi)
+				for i := range n {
+					q := d[4*i : 4*i+4 : 4*i+4]
+					if !in.has(xs[i], ys[i]) {
+						copy(q, fill[:])
+						continue
+					}
+					p, err := t.pixel(c, int(xs[i])-1, int(ys[i])-1)
 					if err != nil {
 						return err
 					}
+					if p == nil {
+						p = m.bg[:]
+					}
 					if !m.float {
-						d[0], d[1], d[2], d[3] = q[0], q[1], q[2], 255
+						q[0], q[1], q[2], q[3] = p[0], p[1], p[2], 255
 						continue
 					}
-					t.unpremultiply(d, [4]float32{pre(q, 0), pre(q, 1), pre(q, 2), pre(q, 3)})
-					continue
-				case AffineBicubic:
-					if err := t.bicubic(d, ix, iy, xi, yi, window, pre); err != nil {
-						return err
-					}
-					continue
+					v := premulF(p)
+					unpremultiply(q, [4]float32{float32(v[0]), float32(v[1]), float32(v[2]), float32(v[3])})
 				}
-				var q [4][4]uint8
-				if sx, sy := xi-wo-1, yi-wo-1; sx >= 0 && sy >= 0 && sx+1 < t.sw && sy+1 < t.sh &&
-					(sx+1)%tileSide != 0 && (sy+1)%tileSide != 0 {
-					// The four in one tile: read together.
-					if ti := (sy/tileSide)*t.tilesX + sx/tileSide; ti != lastTi {
-						tl, err := c.tile(t.sc, ti)
-						if err != nil {
-							return err
-						}
-						lastTi, lastTile = ti, tl
-					}
-					o := ((sy%tileSide)*tileSide + sx%tileSide) * 4
-					p := lastTile[o : o+4*tileSide+8]
-					q[0], q[1] = [4]uint8(p[0:4]), [4]uint8(p[4:8])
-					q[2], q[3] = [4]uint8(p[4*tileSide:4*tileSide+4]), [4]uint8(p[4*tileSide+4:4*tileSide+8])
-				} else {
-					for k := range q {
-						var err error
-						if q[k], err = at(xi+k%2, yi+k/2); err != nil {
-							return err
-						}
-					}
-				}
-				if !m.float {
-					X, Y := int(float64(ix-float64(xi))*4096), int(float64(iy-float64(yi))*4096)
-					Yd := 4096 - Y
-					c4, c2 := Y*X>>12, Yd*X>>12
-					c3, c1 := Y-c4, Yd-c2
-					for ch := 0; ch < 3; ch++ {
-						d[ch] = uint8((c1*int(q[0][ch]) + c2*int(q[1][ch]) + c3*int(q[2][ch]) + c4*int(q[3][ch]) + 2048) >> 12)
-					}
-					d[3] = 255
-					continue
-				}
-				X, Y := ix-float64(xi), iy-float64(yi)
-				Xd, Yd := 1-X, 1-Y
-				w := [4]float64{float64(Xd * Yd), float64(X * Yd), float64(Xd * Y), float64(X * Y)}
-				var v [4]float32
-				for ch := 0; ch < 4; ch++ {
-					var s float64
-					for k := range q {
-						s += float64(w[k] * float64(pre(q[k], ch)))
-					}
-					v[ch] = float32(s)
-				}
-				t.unpremultiply(d, v)
 			}
 		}
 	}
-	return nil
-}
-
-// bicubic interpolates the 4 x 4 pixels about (ix, iy), whose whole parts
-// are xi, yi, into d, as libvips' bicubic does (see affineMap).
-func (t *rotated) bicubic(d []uint8, ix, iy float64, xi, yi int, window func(x, y int, q *[4][4][4]uint8) error, pre func([4]uint8, int) float32) error {
-	tx := (int(float64(ix*64)*2)&127 + 1) >> 1
-	ty := (int(float64(iy*64)*2)&127 + 1) >> 1
-	var q [4][4][4]uint8 // rows, columns, channels
-	if err := window(xi-1, yi-1, &q); err != nil {
-		return err
-	}
-	if !t.aff.float {
-		cx, cy := resize.Catmull.I[tx], resize.Catmull.I[ty]
-		for ch := 0; ch < 3; ch++ {
-			var r [4]int
-			for j := range q {
-				r[j] = (cx[0]*int(q[j][0][ch]) + cx[1]*int(q[j][1][ch]) + cx[2]*int(q[j][2][ch]) + cx[3]*int(q[j][3][ch]) + 2048) >> 12
-			}
-			v := (cy[0]*r[0] + cy[1]*r[1] + cy[2]*r[2] + cy[3]*r[3] + 2048) >> 12
-			d[ch] = uint8(max(0, min(v, 255)))
-		}
-		d[3] = 255
-		return nil
-	}
-	cx, cy := resize.Catmull.F[tx], resize.Catmull.F[ty]
-	var v [4]float32
-	for ch := 0; ch < 4; ch++ {
-		var r [4]float32
-		for j := range q {
-			r[j] = float32(float64(cx[0]*float64(pre(q[j][0], ch))) + float64(cx[1]*float64(pre(q[j][1], ch))) +
-				float64(cx[2]*float64(pre(q[j][2], ch))) + float64(cx[3]*float64(pre(q[j][3], ch))))
-		}
-		v[ch] = float32(float64(cy[0]*float64(r[0])) + float64(cy[1]*float64(r[1])) + float64(cy[2]*float64(r[2])) + float64(cy[3]*float64(r[3])))
-	}
-	t.unpremultiply(d, v)
 	return nil
 }
 
 // unpremultiply puts the single-precision premultiplied v into d as libvips
 // gives it back: divided by alpha (nothing below 0.01) and dropped to whole
 // numbers.
-func (t *rotated) unpremultiply(d []uint8, v [4]float32) {
+func unpremultiply(d []uint8, v [4]float32) {
 	a := float64(v[3])
 	var f float32
 	if math.Abs(a) >= 0.01 {

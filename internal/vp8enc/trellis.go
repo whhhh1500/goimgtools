@@ -48,21 +48,20 @@ func (c *mbCoder) trellis(in *[16]int16, first, ctx0, plane int, z *quantizer, l
 	levels := &t.level[plane]
 	eobs := &t.eob[plane]
 	// Coding nothing.
-	bestRate := int32(eobs[bands[first]][ctx0])
-	bestScore := int64(bestRate) * lambda
-	bestN, bestPath := -1, uint32(0)
+	best := int64(eobs[bands[first]][ctx0])
+	bestScore := best * lambda
+	bestN := -1
 	// The start: the "not end of block" bit, which a context above 0
 	// counts with the first level.
 	start := int32(0)
 	if ctx0 == 0 {
 		start = int32(t.notEOB[plane][bands[first]][0])
 	}
-	// The scores of the two nodes before, the contexts they leave, their
-	// paths and their bits.
+	// The scores of the two nodes before, the contexts they leave, and
+	// their paths, above 32 bits of what they cost.
 	s0, s1 := int64(start)*lambda, int64(start)*lambda
 	x0, x1 := ctx0, ctx0
-	var p0, p1 uint32
-	r0, r1 := start, start
+	p0, p1 := int64(start), int64(start)
 	var level0s [16]int32
 	for n := first; n <= last; n++ {
 		j := zigzag[n]
@@ -78,6 +77,17 @@ func (c *mbCoder) trellis(in *[16]int16, first, ctx0, plane int, z *quantizer, l
 		level0s[n&15] = level0
 		band := &levels[bands[n]]
 		tab0, tab1 := &band[x0], &band[x1]
+		if threshLevel == 0 {
+			// Zero, whatever it was: nothing to choose but the node before.
+			b0, b1 := int64(tab0[0]), int64(tab1[0])
+			a0, a1 := s0+b0*lambda, s1+b1*lambda
+			p0, p1 = p0+b0, p1+b1
+			if a1 < a0 {
+				a0, p0 = a1, p1
+			}
+			s0, s1, x0, x1 = a0, maxCost, 0, 0
+			continue
+		}
 		w := 256 * kWeightTrellis[j]
 		vv := int64(v) * int64(v)
 		var eob *[nContext]uint16
@@ -89,61 +99,62 @@ func (c *mbCoder) trellis(in *[16]int16, first, ctx0, plane int, z *quantizer, l
 		l := level0
 		e := int64(v - l*q)
 		vl := min(l, maxVarLevel)
-		b0, b1 := int32(tab0[vl]), int32(tab1[vl])
-		a0 := s0 + int64(b0)*lambda
-		a1 := s1 + int64(b1)*lambda
-		path, rate := p0, r0+b0
+		b0, b1 := int64(tab0[vl]), int64(tab1[vl])
+		a0 := s0 + b0*lambda
+		a1 := s1 + b1*lambda
+		path, other := p0+b0, p1+b1
 		if a1 < a0 {
-			a0, path, rate = a1, p1, r1+b1
+			a0, path = a1, other
 		}
-		fixed := int32(fixedCost[l])
+		fixed := int64(fixedCost[l])
 		n0 := maxCost
 		if a0 < maxCost {
-			n0 = a0 + int64(fixed)*lambda + w*(e*e-vv)
+			n0 = a0 + fixed*lambda + w*(e*e-vv)
 		}
-		q0, t0 := path, rate+fixed
+		q0 := path + fixed
 		c0 := int(min(l, 2))
 		if l != 0 {
-			s, sr := n0, t0
+			s, sq := n0, q0
 			if eob != nil {
 				s += int64(eob[c0]) * lambda
-				sr += int32(eob[c0])
+				sq += int64(eob[c0])
 			}
 			if s < bestScore {
-				bestScore, bestN, bestPath, bestRate = s, n, q0, sr
+				bestScore, bestN, best = s, n, sq
 			}
 		}
 
 		// One more, when that is not beyond rounding to nearest.
-		n1, q1, t1, c1 := maxCost, uint32(0), int32(0), c0
+		n1, q1, c1 := maxCost, int64(0), c0
 		if level0 < threshLevel {
 			l++
 			e -= int64(q)
 			vl = min(l, maxVarLevel)
-			b0, b1 = int32(tab0[vl]), int32(tab1[vl])
-			a0 = s0 + int64(b0)*lambda
-			a1 = s1 + int64(b1)*lambda
-			path, rate = p0, r0+b0
+			b0, b1 = int64(tab0[vl]), int64(tab1[vl])
+			a0 = s0 + b0*lambda
+			a1 = s1 + b1*lambda
+			path, other = p0+b0, p1+b1
 			if a1 < a0 {
-				a0, path, rate = a1, p1, r1+b1
+				a0, path = a1, other
 			}
-			fixed = int32(fixedCost[l])
+			fixed = int64(fixedCost[l])
 			if a0 < maxCost {
-				n1 = a0 + int64(fixed)*lambda + w*(e*e-vv)
+				n1 = a0 + fixed*lambda + w*(e*e-vv)
 			}
-			q1, t1 = path|1<<uint(n), rate+fixed
+			q1 = path + fixed + 1<<(32+uint(n))
 			c1 = int(min(l, 2))
-			s, sr := n1, t1
+			s, sq := n1, q1
 			if eob != nil {
 				s += int64(eob[c1]) * lambda
-				sr += int32(eob[c1])
+				sq += int64(eob[c1])
 			}
 			if s < bestScore {
-				bestScore, bestN, bestPath, bestRate = s, n, q1, sr
+				bestScore, bestN, best = s, n, sq
 			}
 		}
-		s0, s1, x0, x1, p0, p1, r0, r1 = n0, n1, c0, c1, q0, q1, t0, t1
+		s0, s1, x0, x1, p0, p1 = n0, n1, c0, c1, q0, q1
 	}
+	bestPath, bestRate := uint32(best>>32), int32(best)
 	if first == 0 {
 		*lv, *deq = [16]int16{}, [16]int16{}
 	} else {

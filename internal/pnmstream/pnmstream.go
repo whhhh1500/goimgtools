@@ -16,6 +16,7 @@ import (
 	"math"
 	"strconv"
 
+	"github.com/whhhh1500/goimgtools/internal/pixels"
 	"github.com/whhhh1500/goimgtools/internal/trig"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
@@ -552,10 +553,7 @@ func (s *stream) direct(raw []byte, n int) {
 					d[0], d[1], d[2], d[3] = g, g, g, src[2*x+1]
 				}
 			case 3:
-				for x := 0; x < w; x++ {
-					p, d := src[3*x:3*x+3:3*x+3], dst[4*x:4*x+4:4*x+4]
-					d[0], d[1], d[2], d[3] = p[0], p[1], p[2], 255
-				}
+				pixels.FromRGB(dst, src)
 			default:
 				copy(dst, src)
 			}
@@ -648,10 +646,7 @@ func Encode(w io.Writer, src pipeline.Source) error {
 				fill(row, s, r.Min.X, yy, grey, wide)
 			case *image.NRGBA:
 				if !grey && !wide {
-					px := p.Pix[p.PixOffset(r.Min.X, yy):]
-					for x := 0; x < r.Dx(); x++ {
-						copy(row[3*x:3*x+3], px[4*x:4*x+3])
-					}
+					pixels.ToRGB(row, p.Pix[p.PixOffset(r.Min.X, yy):][:4*r.Dx()])
 					break
 				}
 				fill(row, s, r.Min.X, yy, grey, wide)
@@ -678,6 +673,27 @@ func fill(row []byte, m image.Image, x0, y int, grey, wide bool) {
 	}
 	if wide {
 		n /= 2
+	}
+	if !grey && wide {
+		var pix []uint8 // where the colour is as it is stored
+		switch p := m.(type) {
+		case *image.NRGBA64:
+			pix = p.Pix[p.PixOffset(x0, y):][:8*n]
+		case *image.RGBA64:
+			pix = p.Pix[p.PixOffset(x0, y):][:8*n]
+			for x := 0; x < n; x++ {
+				if pix[8*x+6]&pix[8*x+7] != 0xff {
+					pix = nil
+					break
+				}
+			}
+		}
+		if pix != nil {
+			for ; len(pix) >= 8 && len(row) >= 6; pix, row = pix[8:], row[6:] {
+				copy(row[:6], pix[:6])
+			}
+			return
+		}
 	}
 	for x := 0; x < n; x++ {
 		c := m.At(x0+x, y)

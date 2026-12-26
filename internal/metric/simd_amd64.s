@@ -1,0 +1,438 @@
+// The passes of SSIM (ssim.go) with AVX: each lane multiplies and adds in
+// the order of the Go code, in the same precision and without fusing, so
+// that every sum is the same.
+
+//go:build amd64 && !purego
+
+#include "go_asm.h"
+#include "textflag.h"
+
+// func acrossSIMD(dst, src, wt *float64, n int)
+TEXT ·acrossSIMD(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ wt+16(FP), DX
+	MOVQ n+24(FP), CX
+	// The window is the same from both ends: six weights.
+	VBROADCASTSD 0(DX), Y10
+	VBROADCASTSD 8(DX), Y11
+	VBROADCASTSD 16(DX), Y12
+	VBROADCASTSD 24(DX), Y13
+	VBROADCASTSD 32(DX), Y14
+	VBROADCASTSD 40(DX), Y15
+aloop:
+	VMULPD 0(SI), Y10, Y0
+	VMULPD 8(SI), Y11, Y1
+	VADDPD Y1, Y0, Y0
+	VMULPD 16(SI), Y12, Y1
+	VADDPD Y1, Y0, Y0
+	VMULPD 24(SI), Y13, Y1
+	VADDPD Y1, Y0, Y0
+	VMULPD 32(SI), Y14, Y1
+	VADDPD Y1, Y0, Y0
+	VMULPD 40(SI), Y15, Y1
+	VADDPD Y1, Y0, Y0
+	VMULPD 48(SI), Y14, Y1
+	VADDPD Y1, Y0, Y0
+	VMULPD 56(SI), Y13, Y1
+	VADDPD Y1, Y0, Y0
+	VMULPD 64(SI), Y12, Y1
+	VADDPD Y1, Y0, Y0
+	VMULPD 72(SI), Y11, Y1
+	VADDPD Y1, Y0, Y0
+	VMULPD 80(SI), Y10, Y1
+	VADDPD Y1, Y0, Y0
+	VMOVUPD Y0, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	SUBQ $4, CX
+	JNZ aloop
+	VZEROUPPER
+	RET
+
+// func downwardSIMD(dst *float64, rows **float64, wt *float64, n int)
+TEXT ·downwardSIMD(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ rows+8(FP), SI
+	MOVQ wt+16(FP), DX
+	MOVQ n+24(FP), CX
+	VBROADCASTSD 0(DX), Y10
+	VBROADCASTSD 8(DX), Y11
+	VBROADCASTSD 16(DX), Y12
+	VBROADCASTSD 24(DX), Y13
+	VBROADCASTSD 32(DX), Y14
+	VBROADCASTSD 40(DX), Y15
+	XORQ BX, BX
+dloop:
+	MOVQ 0(SI), AX
+	VMULPD (AX)(BX*1), Y10, Y0
+	MOVQ 8(SI), AX
+	VMULPD (AX)(BX*1), Y11, Y1
+	VADDPD Y1, Y0, Y0
+	MOVQ 16(SI), AX
+	VMULPD (AX)(BX*1), Y12, Y1
+	VADDPD Y1, Y0, Y0
+	MOVQ 24(SI), AX
+	VMULPD (AX)(BX*1), Y13, Y1
+	VADDPD Y1, Y0, Y0
+	MOVQ 32(SI), AX
+	VMULPD (AX)(BX*1), Y14, Y1
+	VADDPD Y1, Y0, Y0
+	MOVQ 40(SI), AX
+	VMULPD (AX)(BX*1), Y15, Y1
+	VADDPD Y1, Y0, Y0
+	MOVQ 48(SI), AX
+	VMULPD (AX)(BX*1), Y14, Y1
+	VADDPD Y1, Y0, Y0
+	MOVQ 56(SI), AX
+	VMULPD (AX)(BX*1), Y13, Y1
+	VADDPD Y1, Y0, Y0
+	MOVQ 64(SI), AX
+	VMULPD (AX)(BX*1), Y12, Y1
+	VADDPD Y1, Y0, Y0
+	MOVQ 72(SI), AX
+	VMULPD (AX)(BX*1), Y11, Y1
+	VADDPD Y1, Y0, Y0
+	MOVQ 80(SI), AX
+	VMULPD (AX)(BX*1), Y10, Y1
+	VADDPD Y1, Y0, Y0
+	VMOVUPD Y0, (DI)(BX*1)
+	ADDQ $32, BX
+	SUBQ $4, CX
+	JNZ dloop
+	VZEROUPPER
+	RET
+
+DATA lumaK<>+0(SB)/8, $0.299
+DATA lumaK<>+8(SB)/8, $0.587
+DATA lumaK<>+16(SB)/8, $0.114
+GLOBL lumaK<>(SB), RODATA|NOPTR, $24
+
+// func lumaSIMD(dst *float64, row *byte, n int)
+TEXT ·lumaSIMD(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ row+8(FP), SI
+	MOVQ n+16(FP), CX
+	VBROADCASTSD lumaK<>+0(SB), Y13
+	VBROADCASTSD lumaK<>+8(SB), Y14
+	VBROADCASTSD lumaK<>+16(SB), Y15
+	MOVL $255, AX
+	VMOVD AX, X12
+	VPBROADCASTD X12, X12
+lloop:
+	VMOVDQU (SI), X3
+	VPAND X12, X3, X0
+	VPSRLD $8, X3, X1
+	VPAND X12, X1, X1
+	VPSRLD $16, X3, X2
+	VPAND X12, X2, X2
+	VCVTDQ2PD X0, Y0
+	VCVTDQ2PD X1, Y1
+	VCVTDQ2PD X2, Y2
+	VMULPD Y13, Y0, Y0
+	VMULPD Y14, Y1, Y1
+	VMULPD Y15, Y2, Y2
+	VADDPD Y1, Y0, Y0
+	VADDPD Y2, Y0, Y0
+	VMOVUPD Y0, (DI)
+	ADDQ $16, SI
+	ADDQ $32, DI
+	SUBQ $4, CX
+	JNZ lloop
+	VZEROUPPER
+	RET
+
+// func productsSIMD(aa, bb, ab, a, b *float64, n int)
+TEXT ·productsSIMD(SB), NOSPLIT, $0-48
+	MOVQ aa+0(FP), DI
+	MOVQ bb+8(FP), R8
+	MOVQ ab+16(FP), R9
+	MOVQ a+24(FP), SI
+	MOVQ b+32(FP), DX
+	MOVQ n+40(FP), CX
+	XORQ BX, BX
+ploop:
+	VMOVUPD (SI)(BX*1), Y0
+	VMOVUPD (DX)(BX*1), Y1
+	VMULPD Y0, Y0, Y2
+	VMULPD Y1, Y1, Y3
+	VMULPD Y1, Y0, Y4
+	VMOVUPD Y2, (DI)(BX*1)
+	VMOVUPD Y3, (R8)(BX*1)
+	VMOVUPD Y4, (R9)(BX*1)
+	ADDQ $32, BX
+	SUBQ $4, CX
+	JNZ ploop
+	VZEROUPPER
+	RET
+
+// func ratiosSIMD(dst, q *float64, stride, n int, c *[2]float64)
+TEXT ·ratiosSIMD(SB), NOSPLIT, $0-40
+	MOVQ dst+0(FP), DI
+	MOVQ q+8(FP), SI
+	MOVQ stride+16(FP), DX
+	MOVQ n+24(FP), CX
+	MOVQ c+32(FP), AX
+	VBROADCASTSD 0(AX), Y14
+	VBROADCASTSD 8(AX), Y15
+	SHLQ $3, DX
+	LEAQ (SI)(DX*1), R8  // means of y
+	LEAQ (R8)(DX*1), R9  // of x squared
+	LEAQ (R9)(DX*1), R10 // of y squared
+	LEAQ (R10)(DX*1), R11 // of xy
+	XORQ BX, BX
+rloop:
+	VMOVUPD (SI)(BX*1), Y0
+	VMOVUPD (R8)(BX*1), Y1
+	VMULPD Y0, Y0, Y2 // mx mx
+	VMULPD Y1, Y1, Y3 // my my
+	VMULPD Y1, Y0, Y4 // mx my
+	VMOVUPD (R9)(BX*1), Y5
+	VSUBPD Y2, Y5, Y5 // vx
+	VMOVUPD (R10)(BX*1), Y6
+	VSUBPD Y3, Y6, Y6 // vy
+	VMOVUPD (R11)(BX*1), Y7
+	VSUBPD Y4, Y7, Y7 // cxy
+	VADDPD Y4, Y4, Y4
+	VADDPD Y14, Y4, Y4
+	VADDPD Y7, Y7, Y7
+	VADDPD Y15, Y7, Y7
+	VMULPD Y7, Y4, Y4
+	VADDPD Y3, Y2, Y2
+	VADDPD Y14, Y2, Y2
+	VADDPD Y6, Y5, Y5
+	VADDPD Y15, Y5, Y5
+	VMULPD Y5, Y2, Y2
+	VDIVPD Y2, Y4, Y4
+	VMOVUPD Y4, (DI)(BX*1)
+	ADDQ $32, BX
+	SUBQ $4, CX
+	JNZ rloop
+	VZEROUPPER
+	RET
+
+// A channel of the pixels Y2, shifted down by SH, added to S and its square
+// to Q.
+#define CHANNEL(SH, S, Q) \
+	VPSRLD $SH, Y2, Y3 \
+	VPAND Y15, Y3, Y3 \
+	VPADDD Y3, S, S \
+	VPMADDWD Y3, Y3, Y3 \
+	VPADDD Y3, Q, Q
+
+// The sum of the eight 32-bit numbers of Y, whose half is X, added to the
+// 64-bit one at off.
+#define TOTAL(X, Y, off) \
+	VEXTRACTI128 $1, Y, X3 \
+	VPMOVZXDQ X3, Y3 \
+	VPMOVZXDQ X, Y \
+	VPADDQ Y3, Y, Y \
+	VEXTRACTI128 $1, Y, X3 \
+	VPADDQ X3, X, X \
+	VPSRLDQ $8, X, X3 \
+	VPADDQ X3, X, X \
+	VMOVQ X, AX \
+	ADDQ AX, off(DI)
+// func levelsSIMD(l *Levels, row *byte, n int)
+TEXT ·levelsSIMD(SB), NOSPLIT, $0-24
+	MOVQ l+0(FP), DI
+	MOVQ row+8(FP), SI
+	MOVQ n+16(FP), CX
+	VPCMPEQD Y15, Y15, Y15
+	VPSRLD $24, Y15, Y15
+	VPBROADCASTD Levels_Min(DI), Y0
+	VPBROADCASTD Levels_Max(DI), Y1
+	VPXOR Y4, Y4, Y4
+	VPXOR Y5, Y5, Y5
+	VPXOR Y6, Y6, Y6
+	VPXOR Y7, Y7, Y7
+	VPXOR Y8, Y8, Y8
+	VPXOR Y9, Y9, Y9
+	VPXOR Y10, Y10, Y10
+	VPXOR Y11, Y11, Y11
+lvloop:
+	VMOVDQU (SI), Y2
+	VPMINUB Y2, Y0, Y0
+	VPMAXUB Y2, Y1, Y1
+	CHANNEL(0, Y4, Y8)
+	CHANNEL(8, Y5, Y9)
+	CHANNEL(16, Y6, Y10)
+	CHANNEL(24, Y7, Y11)
+	ADDQ $32, SI
+	SUBQ $8, CX
+	JNZ lvloop
+	VEXTRACTI128 $1, Y0, X2
+	VPMINUB X2, X0, X0
+	VPSRLDQ $8, X0, X2
+	VPMINUB X2, X0, X0
+	VPSRLDQ $4, X0, X2
+	VPMINUB X2, X0, X0
+	VMOVD X0, Levels_Min(DI)
+	VEXTRACTI128 $1, Y1, X2
+	VPMAXUB X2, X1, X1
+	VPSRLDQ $8, X1, X2
+	VPMAXUB X2, X1, X1
+	VPSRLDQ $4, X1, X2
+	VPMAXUB X2, X1, X1
+	VMOVD X1, Levels_Max(DI)
+	TOTAL(X4, Y4, Levels_Sum+0)
+	TOTAL(X5, Y5, Levels_Sum+8)
+	TOTAL(X6, Y6, Levels_Sum+16)
+	TOTAL(X7, Y7, Levels_Sum+24)
+	TOTAL(X8, Y8, Levels_Square+0)
+	TOTAL(X9, Y9, Levels_Square+8)
+	TOTAL(X10, Y10, Levels_Square+16)
+	TOTAL(X11, Y11, Levels_Square+24)
+	VZEROUPPER
+	RET
+
+// func differSIMD(d *Differences, a, b *byte, n int)
+TEXT ·differSIMD(SB), NOSPLIT, $0-32
+	MOVQ d+0(FP), DI
+	MOVQ a+8(FP), SI
+	MOVQ b+16(FP), DX
+	MOVQ n+24(FP), CX
+	MOVQ CX, R9 // less the pixels that are the same: those that differ
+	VPXOR Y15, Y15, Y15
+	VPXOR Y10, Y10, Y10 // the most
+	VPXOR Y11, Y11, Y11 // all squares
+	VPXOR Y12, Y12, Y12 // alpha's
+dfloop:
+	VMOVDQU (SI), Y0
+	VMOVDQU (DX), Y1
+	VPCMPEQD Y1, Y0, Y2
+	VPOR Y1, Y0, Y3
+	VPSRLD $24, Y3, Y3
+	VPCMPEQD Y15, Y3, Y3
+	VPOR Y3, Y2, Y2 // the same, or neither to be seen
+	VMOVMSKPS Y2, AX
+	CMPL AX, $255
+	JEQ dfsame
+	POPCNTL AX, AX
+	SUBQ AX, R9
+	VPSUBUSB Y1, Y0, Y3
+	VPSUBUSB Y0, Y1, Y4
+	VPOR Y4, Y3, Y3
+	VPANDN Y3, Y2, Y3
+	VPMAXUB Y3, Y10, Y10
+	VPSRLD $24, Y3, Y5
+	VPMADDWD Y5, Y5, Y5
+	VPUNPCKLBW Y15, Y3, Y4
+	VPUNPCKHBW Y15, Y3, Y3
+	VPMADDWD Y4, Y4, Y4
+	VPMADDWD Y3, Y3, Y3
+	VPADDD Y4, Y3, Y3
+	VPUNPCKLDQ Y15, Y3, Y4
+	VPUNPCKHDQ Y15, Y3, Y3
+	VPADDQ Y4, Y11, Y11
+	VPADDQ Y3, Y11, Y11
+	VPUNPCKLDQ Y15, Y5, Y4
+	VPUNPCKHDQ Y15, Y5, Y5
+	VPADDQ Y4, Y12, Y12
+	VPADDQ Y5, Y12, Y12
+dfnext:
+	ADDQ $32, SI
+	ADDQ $32, DX
+	SUBQ $8, CX
+	JNZ dfloop
+	ADDQ R9, Differences_Pixels(DI)
+	VEXTRACTI128 $1, Y11, X0
+	VPADDQ X0, X11, X11
+	VPSRLDQ $8, X11, X0
+	VPADDQ X0, X11, X11
+	VMOVQ X11, AX
+	VEXTRACTI128 $1, Y12, X0
+	VPADDQ X0, X12, X12
+	VPSRLDQ $8, X12, X0
+	VPADDQ X0, X12, X12
+	VMOVQ X12, BX
+	SUBQ BX, AX
+	ADDQ AX, Differences_Color(DI)
+	ADDQ BX, Differences_Alpha(DI)
+	VEXTRACTI128 $1, Y10, X0
+	VPMAXUB X0, X10, X10
+	VPSRLDQ $8, X10, X0
+	VPMAXUB X0, X10, X10
+	VPSRLDQ $4, X10, X0
+	VPMAXUB X0, X10, X10
+	VPSRLDQ $2, X10, X0
+	VPMAXUB X0, X10, X10
+	VPSRLDQ $1, X10, X0
+	VPMAXUB X0, X10, X10
+	VMOVD X10, AX
+	ANDQ $255, AX
+	MOVQ Differences_Most(DI), BX
+	CMPQ AX, BX
+	CMOVQHI AX, BX
+	MOVQ BX, Differences_Most(DI)
+	VZEROUPPER
+	RET
+dfsame:
+	SUBQ $8, R9
+	JMP dfnext
+
+// func laplaceSIMD(dst *uint16, up, mid, down *byte, n int)
+TEXT ·laplaceSIMD(SB), NOSPLIT, $0-40
+	MOVQ dst+0(FP), DI
+	MOVQ up+8(FP), R8
+	MOVQ mid+16(FP), SI
+	MOVQ down+24(FP), R9
+	MOVQ n+32(FP), CX
+	MOVL $1020, AX
+	VMOVD AX, X15
+	VPBROADCASTW X15, Y15
+	XORQ BX, BX
+laloop:
+	VPMOVZXBW (R8)(BX*1), Y0
+	VPMOVZXBW (R9)(BX*1), Y1
+	VPMOVZXBW -1(SI)(BX*1), Y2
+	VPMOVZXBW 1(SI)(BX*1), Y3
+	VPMOVZXBW (SI)(BX*1), Y4
+	VPADDW Y1, Y0, Y0
+	VPADDW Y3, Y2, Y2
+	VPSLLW $2, Y4, Y4
+	VPADDW Y2, Y0, Y0
+	VPSUBW Y4, Y15, Y4
+	VPADDW Y4, Y0, Y0
+	VMOVDQU Y0, (DI)(BX*2)
+	ADDQ $16, BX
+	CMPQ BX, CX
+	JLT laloop
+	VZEROUPPER
+	RET
+
+// Alpha's 255 shifted down to a count of one.
+DATA binShift<>+0(SB)/8, $0
+DATA binShift<>+8(SB)/8, $0
+DATA binShift<>+16(SB)/8, $0
+DATA binShift<>+24(SB)/8, $7
+GLOBL binShift<>(SB), RODATA|NOPTR, $32
+
+// func binsSIMD(b *Bins, row *byte, n int)
+TEXT ·binsSIMD(SB), NOSPLIT, $0-24
+	MOVQ b+0(FP), DI
+	MOVQ row+8(FP), SI
+	MOVQ n+16(FP), CX
+	VMOVDQU binShift<>(SB), Y15
+biloop:
+	MOVL (SI), AX
+	VPMOVZXBQ (SI), Y0
+	VPSRLVQ Y15, Y0, Y0
+	MOVL AX, BX
+	MOVL AX, DX
+	ANDL $0xf0, AX
+	SHLL $4, AX
+	SHRL $8, BX
+	ANDL $0xf0, BX
+	SHRL $20, DX
+	ANDL $0x0f, DX
+	ORL BX, AX
+	ORL DX, AX
+	SHLQ $5, AX
+	VPADDQ (DI)(AX*1), Y0, Y0
+	VMOVDQU Y0, (DI)(AX*1)
+	ADDQ $4, SI
+	DECQ CX
+	JNZ biloop
+	VZEROUPPER
+	RET

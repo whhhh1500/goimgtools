@@ -19,11 +19,11 @@ import (
 	"compress/flate"
 	"compress/zlib"
 	"encoding/binary"
-	"hash"
-	"hash/adler32"
 	"io"
 	mbits "math/bits"
 	"sync"
+
+	"github.com/whhhh1500/goimgtools/internal/adler"
 )
 
 const (
@@ -270,7 +270,7 @@ type Reader struct {
 	pre    [precodeEnough]uint32
 	lens   [288 + 32]uint8
 	sorted [288]uint16
-	adler  hash.Hash32
+	adler  adler.Digest
 	sum    uint32 // the checksum at the end of the stream
 }
 
@@ -280,7 +280,7 @@ type Reader struct {
 // dictionary at all).
 func NewReader(r io.Reader) (*Reader, error) {
 	fixedOnce.Do(buildFixed)
-	z := &Reader{adler: adler32.New()}
+	z := &Reader{adler: adler.New()}
 	if err := z.Reset(r); err != nil {
 		return nil, err
 	}
@@ -308,7 +308,7 @@ func (z *Reader) Reset(r io.Reader) error {
 		if !z.bytes(h[2:6]) {
 			return z.err
 		}
-		if binary.BigEndian.Uint32(h[2:]) != adler32.Checksum(nil) {
+		if binary.BigEndian.Uint32(h[2:]) != adler.Checksum(nil) {
 			z.err = zlib.ErrDictionary
 			return z.err
 		}

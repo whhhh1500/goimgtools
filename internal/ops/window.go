@@ -42,9 +42,14 @@ type windowStage struct {
 	mirror   bool // rows past the edges are mirrored, not repeated
 	// newRow makes a function that makes row y of the result from the
 	// rows of its window, one for each part of the work.
+	// It gives nil (never the first time) when the work goes sooner with
+	// the functions there are than shared with one more: enough.
 	newRow func() func(y int, win [][]uint8, dst []uint8)
+	enough bool
 	rows   []func(y int, win [][]uint8, dst []uint8)
 	wins   [][][]uint8
+	// whole, when it is not nil, makes rows y0 to y1-1 instead.
+	whole func(y0, y1 int)
 }
 
 func newWindow(src pipeline.Source, r int, newRow func() func(win [][]uint8, dst []uint8)) (*windowStage, error) {
@@ -109,17 +114,26 @@ func (w *windowStage) Next() (image.Image, error) {
 	if w.y >= w.h {
 		return nil, io.EOF
 	}
-	b := w.src.Bounds()
 	y0, y1 := w.y, min(w.y+w.n, w.h)
 	if err := w.load(min(y1-1+w.r, w.h-1)); err != nil {
 		return nil, err
 	}
+	if w.whole != nil {
+		w.whole(y0, y1)
+		return w.done(y0, y1)
+	}
 	// Parts of at least 8K pixels each.
 	parts := max(1, min(w.env.Helpers()+1, y1-y0, (y1-y0)*w.w/(8<<10)))
-	for len(w.rows) < parts {
-		w.rows = append(w.rows, w.newRow())
+	for len(w.rows) < parts && !w.enough {
+		row := w.newRow()
+		if row == nil {
+			w.enough = true
+			break
+		}
+		w.rows = append(w.rows, row)
 		w.wins = append(w.wins, make([][]uint8, 2*w.r+1))
 	}
+	parts = min(parts, len(w.rows))
 	w.env.Parallel(parts, func(k int) {
 		row, win := w.rows[k], w.wins[k]
 		for y := y0 + k*(y1-y0)/parts; y < y0+(k+1)*(y1-y0)/parts; y++ {
@@ -135,6 +149,12 @@ func (w *windowStage) Next() (image.Image, error) {
 			row(y, win, w.out.Pix[(y-y0)*w.out.Stride:][:4*w.w])
 		}
 	})
+	return w.done(y0, y1)
+}
+
+// done hands out rows y0 to y1-1, made.
+func (w *windowStage) done(y0, y1 int) (image.Image, error) {
+	b := w.src.Bounds()
 	out := w.out
 	out.Pix = out.Pix[:(y1-y0)*out.Stride]
 	out.Rect = image.Rect(b.Min.X, b.Min.Y+y0, b.Max.X, b.Min.Y+y1)
@@ -196,6 +216,19 @@ func CLAHE(src pipeline.Source, width, height, maxSlope int) (pipeline.Source, e
 		return nil, err
 	}
 	ws.mirror = true
+	if claheColumns(width, height) {
+		// Its scratch, for each part of the work: as many as there is ample
+		// room for, since what comes after has yet to take its own; without
+		// any the rows are made the plain way, the same.
+		c, parts := newClaheStrip(w, width, height, maxSlope), ws.env.Helpers()+1
+		b, size := ws.env.Budget, c.partSize()
+		parts = min(parts, int(min(b.Limit()/16, b.Limit()/2-b.Used(), b.Spare())/size))
+		if need := int64(parts) * size; parts > 0 && ws.env.Budget.Reserve(need, "histograms of columns") == nil {
+			ws.reserved += need
+			c.init(parts)
+			ws.whole = ws.claheStrips(c)
+		}
+	}
 	return ws, nil
 }
 
@@ -298,9 +331,7 @@ func Median(src pipeline.Source, size int) (pipeline.Source, error) {
 			return func(win [][]uint8, dst []uint8) { median3Row(win, dst, width) }
 		})
 	}
-	return newWindow(src, r, func() func(win [][]uint8, dst []uint8) {
-		return func(win [][]uint8, dst []uint8) { medianRow(win, dst, width, r, size*size/2, channels) }
-	})
+	return newWindow(src, r, rankMaker(width, r, size*size/2, channels))
 }
 
 // Rank gives each pixel, channel by channel, the value of the given rank
@@ -323,9 +354,7 @@ func Rank(src pipeline.Source, size, rank int) (pipeline.Source, error) {
 	if pipeline.IsOpaque(src) {
 		channels = 3
 	}
-	return newWindow(src, r, func() func(win [][]uint8, dst []uint8) {
-		return func(win [][]uint8, dst []uint8) { medianRow(win, dst, width, r, rank, channels) }
-	})
+	return newWindow(src, r, rankMaker(width, r, rank, channels))
 }
 
 // median3Row is medianRow for 3x3 windows: the median of nine is the
@@ -491,6 +520,9 @@ func Convolve(src pipeline.Source, width, height int, kernel []float64, scale, o
 	}
 	fk := append([]float64(nil), kernel...)
 	packed := whole && abs*255 < 1<<20
+	if packed && useWindowSIMD && w >= tapsAlong {
+		return newWindow(src, ry, tapsMaker(w, rx, ry, width, ik, scale, offset))
+	}
 	ws, err := newWindow(src, ry, func() func(win [][]uint8, dst []uint8) {
 		if packed {
 			sums, px := make([]int64, w), make([]int64, w+2*rx)

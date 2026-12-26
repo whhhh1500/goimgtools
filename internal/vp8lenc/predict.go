@@ -76,6 +76,14 @@ func residuals(mode uint8, cur, up []uint32, x0, x1 int, out []uint32) {
 	if mode >= 2 {
 		up = up[:x1+1]
 	}
+	if n := (x1 - x0) &^ 7; useSIMD && n > 0 && mode <= 13 {
+		var above *uint32
+		if mode >= 2 {
+			above = &up[x0]
+		}
+		residualsSIMD(int(mode), &cur[x0], above, n, &out[x0])
+		x0 += n
+	}
 	switch mode {
 	case 0:
 		for x := x0; x < x1; x++ {

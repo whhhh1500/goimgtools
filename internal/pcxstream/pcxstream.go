@@ -290,6 +290,33 @@ func (s *stream) Next() (image.Image, error) {
 func (s *stream) unpack(raw []byte) error {
 	for i := 0; i < len(raw); {
 		if s.count == 0 {
+			// What is buffered, but for its last byte, which may be a count.
+			in, _ := s.rle.Peek(s.rle.Buffered())
+			n := 0
+			for n+1 < len(in) && i < len(raw) {
+				if b := in[n]; b < 0xc0 {
+					raw[i] = b
+					i++
+					n++
+					continue
+				}
+				k := int(in[n] & 0x3f)
+				s.value = in[n+1]
+				n += 2
+				if k > len(raw)-i {
+					s.count = k
+					break
+				}
+				run := raw[i : i+k]
+				for j := range run {
+					run[j] = s.value
+				}
+				i += k
+			}
+			if n > 0 {
+				s.rle.Discard(n)
+				continue
+			}
 			b, err := s.rle.ReadByte()
 			if err != nil {
 				return err
@@ -358,12 +385,16 @@ func (s *stream) compose(n int) image.Image {
 			}
 		case *image.NRGBA:
 			dst := b.Pix[k*b.Stride : k*b.Stride+4*w]
-			for x := 0; x < w; x++ {
-				d := dst[4*x : 4*x+4]
-				d[0], d[1], d[2], d[3] = src[x], src[bpl+x], src[2*bpl+x], 255
-				if s.h.planes == 4 {
-					d[3] = src[3*bpl+x]
+			c0, c1, c2 := src[:w], src[bpl:][:w], src[2*bpl:][:w]
+			if s.h.planes == 4 {
+				c3 := src[3*bpl:][:w]
+				for x, v := range c0 {
+					binary.LittleEndian.PutUint32(dst[4*x:], uint32(v)|uint32(c1[x])<<8|uint32(c2[x])<<16|uint32(c3[x])<<24)
 				}
+				break
+			}
+			for x, v := range c0 {
+				binary.LittleEndian.PutUint32(dst[4*x:], uint32(v)|uint32(c1[x])<<8|uint32(c2[x])<<16|255<<24)
 			}
 		}
 	}

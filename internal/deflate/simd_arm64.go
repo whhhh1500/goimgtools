@@ -23,3 +23,7 @@ var dpAsm = false
 func simplePositionsAsm(cache *lzMatch, costToEnd, items *uint32, dp *dpTables, i, cp int, best, baseCost uint32) (ni, ncp int, nbest uint32) {
 	panic("unreachable")
 }
+
+func matchPositionsAsm(cache *lzMatch, costToEnd, items *uint32, dp *dpTables, i, cp int, best, baseCost uint32) (ni, ncp int, nbest uint32) {
+	panic("unreachable")
+}

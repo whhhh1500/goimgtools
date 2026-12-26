@@ -19,6 +19,7 @@ import (
 type labsTable struct {
 	v2Y  [256]float32       // sRGB level to linear light
 	y2v  [257]int32         // linear light (in 255 steps) to sRGB level
+	v100 [256]float32       // v2Y times 100
 	cbrt []float32          // f(t) of L*a*b* at i/100000
 	xyz  [3][256][3]float32 // of each channel's levels, their parts of X, Y and Z
 }
@@ -47,6 +48,7 @@ var labsOnce = sync.OnceValue(func() *labsTable {
 	for c, k := range [3][3]float32{{0.4124, 0.2126, 0.0193}, {0.3576, 0.7152, 0.1192}, {0.1805, 0.0722, 0.9505}} {
 		for i, v := range t.v2Y {
 			v = float32(float64(v) * 100)
+			t.v100[i] = v
 			t.xyz[c][i] = [3]float32{k[0] * v, k[1] * v, k[2] * v}
 		}
 	}
@@ -128,4 +130,33 @@ func (t *labsTable) level(v float32) uint8 {
 	// r is within 0 to 255: adding 2^23 rounds it to a whole number, half
 	// to even, as rintf.
 	return uint8(float32(r+0x1p23) - 0x1p23)
+}
+
+// toLabSRow is toLabS of the pixels of px, a* and b* in turns in ab.
+func (t *labsTable) toLabSRow(l, ab []int16, px []uint8) {
+	n := 0
+	if useLabSIMD {
+		if n = len(l) &^ 3; n > 0 {
+			toLabSSIMD(&l[0], &ab[0], &px[0], n, t, &t.cbrt[0])
+		}
+	}
+	for x := n; x < len(l); x++ {
+		L, A, B := t.toLabS(px[4*x], px[4*x+1], px[4*x+2])
+		l[x], ab[2*x], ab[2*x+1] = int16(L), int16(A), int16(B)
+	}
+}
+
+// fromLabSRow is fromLabS of a row, with the alpha of each pixel.
+func (t *labsTable) fromLabSRow(dst []uint8, l, ab []int16, alpha []uint8) {
+	n := 0
+	if useLabSIMD {
+		if n = len(l) &^ 3; n > 0 {
+			fromLabSSIMD(&dst[0], &l[0], &ab[0], &alpha[0], n, t)
+		}
+	}
+	for x := n; x < len(l); x++ {
+		d := dst[4*x : 4*x+4 : 4*x+4]
+		d[0], d[1], d[2] = t.fromLabS(int32(l[x]), int32(ab[2*x]), int32(ab[2*x+1]))
+		d[3] = alpha[x]
+	}
 }

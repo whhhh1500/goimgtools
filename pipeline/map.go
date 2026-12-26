@@ -1,9 +1,12 @@
 package pipeline
 
 import (
+	"encoding/binary"
 	"image"
 	"image/color"
 	"image/draw"
+
+	"github.com/whhhh1500/goimgtools/internal/pixels"
 )
 
 // Map returns src with fn applied to every strip. A strip reaches fn as
@@ -132,6 +135,26 @@ func (m *mapped) fill(s image.Image) {
 		m.opaqueFill(s)
 		return
 	}
+	if p, ok := s.(*image.RGBA64); ok {
+		for y := r.Min.Y; y < r.Max.Y; y++ {
+			d := dst.Pix[(y-r.Min.Y)*dst.Stride:][:w*4]
+			sp := p.Pix[p.PixOffset(r.Min.X, y):][:w*8]
+			for x := 0; x < w; x++ {
+				v := binary.BigEndian.Uint64(sp[8*x:])
+				switch a := uint32(v & 0xffff); a {
+				case 0xffff:
+				case 0:
+					v = 0
+				default:
+					// As color.NRGBAModel converts it.
+					cr, cg, cb := uint32(v>>48)*0xffff/a, uint32(v>>32&0xffff)*0xffff/a, uint32(v>>16&0xffff)*0xffff/a
+					v = uint64(uint16(cr))<<48 | uint64(uint16(cg))<<32 | uint64(uint16(cb))<<16 | uint64(a)
+				}
+				d[4*x], d[4*x+1], d[4*x+2], d[4*x+3] = uint8(v>>56), uint8(v>>40), uint8(v>>24), uint8(v>>8)
+			}
+		}
+		return
+	}
 	if p, ok := s.(*image.RGBA); ok {
 		for y := r.Min.Y; y < r.Max.Y; y++ {
 			d := dst.Pix[(y-r.Min.Y)*dst.Stride:][:w*4]
@@ -166,6 +189,48 @@ func (m *mapped) fill(s image.Image) {
 // opaqueFill converts an opaque strip with the fast paths of image/draw.
 func (m *mapped) opaqueFill(s image.Image) {
 	r := s.Bounds()
+	var pix []uint8
+	var stride, size int
+	switch p := s.(type) {
+	case *image.Gray16:
+		pix, stride, size = p.Pix[p.PixOffset(r.Min.X, r.Min.Y):], p.Stride, 2
+	case *image.RGBA64:
+		pix, stride, size = p.Pix[p.PixOffset(r.Min.X, r.Min.Y):], p.Stride, 8
+	}
+	if pix != nil { // the high bytes
+		w := r.Dx()
+		for y := range r.Dy() {
+			d, sp := m.out.Pix[y*m.out.Stride:][:4*w], pix[y*stride:][:size*w]
+			if size == 2 {
+				for x := range w {
+					binary.LittleEndian.PutUint32(d[4*x:], uint32(sp[2*x])*0x10101|0xff000000)
+				}
+				continue
+			}
+			for x := range w {
+				v := binary.LittleEndian.Uint64(sp[8*x:]) & 0x00ff00ff00ff00ff
+				v |= v >> 8
+				binary.LittleEndian.PutUint32(d[4*x:], uint32(v&0xffff|v>>16&0xffff0000))
+			}
+		}
+		return
+	}
+	if p, ok := s.(*image.YCbCr); ok {
+		half := p.SubsampleRatio == image.YCbCrSubsampleRatio420 || p.SubsampleRatio == image.YCbCrSubsampleRatio422
+		full := p.SubsampleRatio == image.YCbCrSubsampleRatio444 || p.SubsampleRatio == image.YCbCrSubsampleRatio440
+		if full || half && r.Min.X%2 == 0 {
+			y := r.Min.Y
+			for ; y < r.Max.Y; y++ {
+				c := p.COffset(r.Min.X, y)
+				if !pixels.YCbCr(m.out.Pix[(y-r.Min.Y)*m.out.Stride:], p.Y[p.YOffset(r.Min.X, y):][:r.Dx()], p.Cb[c:], p.Cr[c:], half) {
+					break
+				}
+			}
+			if y == r.Max.Y {
+				return
+			}
+		}
+	}
 	draw.Draw(&image.RGBA{Pix: m.out.Pix, Stride: m.out.Stride, Rect: r}, r, s, r.Min, draw.Src)
 }
 

@@ -937,6 +937,9 @@ func (s *vipsResize) Next() (image.Image, error) {
 	}
 	n := y1 - y0
 	parts := max(1, min(s.env.Helpers()+1, n))
+	if s.gray {
+		parts = min(parts, len(s.parts)) // (each has a row to work in)
+	}
 	s.env.Parallel(parts, func(i int) {
 		for y := y0 + i*n/parts; y < y0+(i+1)*n/parts; y++ {
 			if !s.gray {

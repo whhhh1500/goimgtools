@@ -272,12 +272,9 @@ func (c *rechunk) Next() (image.Image, error) {
 		}
 	}
 	if band != nil {
+		// (The source is read to its end by the Next after the last band,
+		// not here: the strip is only valid until then.)
 		c.y = y1
-		if y1 == b.Max.Y {
-			if err := c.rows.Drain(); err != nil {
-				return nil, err
-			}
-		}
 		return band, nil
 	}
 	rect := image.Rect(b.Min.X, y0, b.Max.X, y1)

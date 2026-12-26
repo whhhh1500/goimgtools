@@ -247,14 +247,25 @@ func pixKey(p []byte) uint32 {
 // addRow counts the pixels of one NRGBA row, after setting the fully
 // transparent ones to (0,0,0,0).
 func addRow(h *histogram, d *distinct, e *exactHist, row []byte) {
+	solid := uint8(255)
 	for i := 3; i < len(row); i += 4 {
+		solid &= row[i]
 		if row[i] == 0 {
 			row[i-3], row[i-2], row[i-1] = 0, 0, 0
 		}
 	}
 	bins := h.bins
+	if solid == 255 && d.over && e.over {
+		opaqueRow(bins, row)
+		return
+	}
+	const most = 128
+	var wts [most]uint8
 	prev, have := uint32(0), false
 	for i := 0; i+3 < len(row); i += 4 {
+		if x := i / 4; x%most == 0 {
+			weights(wts[:min(most, len(row)/4-x)], row, x)
+		}
 		p := row[i : i+4 : i+4]
 		r, g, b, a := p[0], p[1], p[2], p[3]
 		var k int
@@ -278,7 +289,7 @@ func addRow(h *histogram, d *distinct, e *exactHist, row []byte) {
 		if k < 0 {
 			h.transparent = true
 		} else {
-			wt := smoothWeight(row, i)
+			wt := int32(wts[i/4%most])
 			if q := &bins[k]; q.n < binCap {
 				q.n += uint32(wt)
 				q.v[0] += o[0] * wt

@@ -220,10 +220,10 @@ var typesOf = map[int][]string{
 
 // Encode writes PNG images, keyed by their side (one of Sizes), as an ICNS
 // file with a table of contents, as iconutil and Pillow write it.
-func Encode(w io.Writer, pngs map[int][]byte) error {
+func Encode(w io.Writer, pngs map[int]*io.SectionReader) error {
 	type item struct {
 		typ string
-		png []byte
+		png *io.SectionReader
 	}
 	var items []item
 	for _, s := range Sizes {
@@ -240,7 +240,7 @@ func Encode(w io.Writer, pngs map[int][]byte) error {
 	}
 	total := 8 + 8 + 8*len(items)
 	for _, it := range items {
-		total += 8 + len(it.png)
+		total += 8 + int(it.png.Size())
 	}
 	var b bytes.Buffer
 	b.WriteString("icns")
@@ -249,7 +249,7 @@ func Encode(w io.Writer, pngs map[int][]byte) error {
 	b.Write(binary.BigEndian.AppendUint32(nil, uint32(8+8*len(items))))
 	for _, it := range items {
 		b.WriteString(it.typ)
-		b.Write(binary.BigEndian.AppendUint32(nil, uint32(8+len(it.png))))
+		b.Write(binary.BigEndian.AppendUint32(nil, uint32(8+it.png.Size())))
 	}
 	if _, err := w.Write(b.Bytes()); err != nil {
 		return err
@@ -257,11 +257,12 @@ func Encode(w io.Writer, pngs map[int][]byte) error {
 	for _, it := range items {
 		var h [8]byte
 		copy(h[:], it.typ)
-		binary.BigEndian.PutUint32(h[4:], uint32(8+len(it.png)))
+		binary.BigEndian.PutUint32(h[4:], uint32(8+it.png.Size()))
 		if _, err := w.Write(h[:]); err != nil {
 			return err
 		}
-		if _, err := w.Write(it.png); err != nil {
+		// From its start: an image may be there under two names.
+		if _, err := io.Copy(w, io.NewSectionReader(it.png, 0, it.png.Size())); err != nil {
 			return err
 		}
 	}

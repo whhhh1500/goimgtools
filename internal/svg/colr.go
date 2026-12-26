@@ -193,7 +193,7 @@ func (p *colrPainter) shader(br *colorfont.Brush) *shader {
 	if !ok {
 		return nil
 	}
-	g := &gradient{inv: inv, spread: [...]int{spreadPad, spreadRepeat, spreadReflect}[br.Extend]}
+	g := &gradient{inv: inv, lut: new(lutTable), spread: [...]int{spreadPad, spreadRepeat, spreadReflect}[br.Extend]}
 	// The stops brought to 0 to 1, the geometry with them.
 	lerp := func(a, b, t float64) float64 { return a + float64((b-a)*t) }
 	switch br.Kind {

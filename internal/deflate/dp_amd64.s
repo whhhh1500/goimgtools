@@ -183,3 +183,145 @@ second:
 	SUBQ R11, CX
 	MOVQ items+16(FP), R8
 	JMP  store
+
+// func matchPositionsAsm(cache *lzMatch, costToEnd, items *uint32, dp *dpTables, i, cp int, best, baseCost uint32) (ni, ncp int, nbest uint32)
+//
+// The positions before i of findMinCostPath's other kind, as they are in Go
+// there, until one is of the kind of simplePositionsAsm or a cost needs
+// rebasing. SI is the cache and R12 the entry after the position's; R9 the
+// costs, R10 the slots of the offsets, R15 the cost to the end of the
+// position, BX the position. Of a position, R13 is the cost so far and CX
+// its item; R8 is the match, DX its length, and AX the first length whose
+// offset is this match's.
+TEXT ·matchPositionsAsm(SB), NOSPLIT, $0-76
+	MOVQ cache+0(FP), SI
+	MOVQ costToEnd+8(FP), R15
+	MOVQ dp+24(FP), R9
+	MOVQ i+32(FP), BX
+	MOVQ cp+40(FP), R12
+	MOVL best+48(FP), R13
+	MOVQ ·offsetSlotFull(SB), R10
+	LEAQ (R15)(BX*4), R15
+	LEAQ (SI)(R12*4), R12
+
+position:
+	TESTQ   BX, BX
+	JLE     end
+	MOVWLZX -4(R12), R11 // how many matches
+	LEAQ    12(SI), R14
+	CMPQ    R12, R14
+	JCS     work         // fewer than three entries left
+	TESTL   R11, R11
+	JZ      end
+	CMPL    R11, $4
+	JHI     work
+	CMPW    -8(R12), $6
+	JLS     end
+
+work:
+	SUBQ    $4, R12
+	SUBQ    $4, R15
+	DECQ    BX
+	MOVWLZX 2(R12), CX // the byte: the item, until a match costs less
+	ADDL    (R9)(CX*4), R13
+	SHLQ    $2, R11
+	MOVQ    R12, R8
+	SUBQ    R11, R8    // its first match
+	MOVL    $3, AX
+	CMPQ    R8, R12
+	JEQ     put
+
+match:
+	MOVWLZX (R8), DX
+	LEAQ    -3(DX), R14
+	CMPQ    AX, R14
+	JLE     many
+
+	// One to three lengths: the last, the first and the one before the
+	// last, some of them the same.
+	MOVL    LEN(R9)(DX*4), DI
+	ADDL    (R15)(DX*4), DI
+	MOVL    LEN(R9)(AX*4), R11
+	ADDL    (R15)(AX*4), R11
+	CMPL    R11, DI
+	CMOVLCS R11, DI
+	LEAQ    -1(DX), R14
+	CMPQ    R14, AX
+	CMOVQLT AX, R14
+	MOVL    LEN(R9)(R14*4), R11
+	ADDL    (R15)(R14*4), R11
+	CMPL    R11, DI
+	CMOVLCS R11, DI
+
+take:
+	MOVWLZX 2(R8), R11
+	MOVBLZX (R10)(R11*1), R14
+	MOVL    SLOT(R9)(R14*4), R14
+	LEAQ    1(DX), AX
+	MOVL    DI, DX
+	SHRL    $9, DX
+	ADDL    DX, R14
+	SHLL    $23, DI
+	ORL     R11, DI
+	CMPL    R14, R13
+	CMOVLCS R14, R13
+	CMOVLCS DI, CX
+	ADDQ    $4, R8
+	CMPQ    R8, R12
+	JNE     match
+
+put:
+	MOVWLZX (R12), R11
+	SHLQ    $2, R11
+	SUBQ    R11, R12
+	MOVL    R13, DX
+	ADDL    baseCost+52(FP), DX
+	SHLL    $9, DX
+	MOVL    DX, (R15)
+	MOVQ    items+16(FP), R11
+	MOVL    CX, (R11)(BX*4)
+	CMPL    R13, $(1<<22) // the cost needs rebasing
+	JCS     position
+
+end:
+	SUBQ SI, R12
+	SHRQ $2, R12
+	MOVQ BX, ni+56(FP)
+	MOVQ R12, ncp+64(FP)
+	MOVL R13, nbest+72(FP)
+	VZEROUPPER
+	RET
+
+many:
+	// Four lengths or more: the least as minPackedCostSIMD finds it.
+	SUBQ $4, R14
+	CMPQ AX, R14
+	JLE  eights
+	VMOVDQU LEN(R9)(AX*4), X0
+	VPADDD  (R15)(AX*4), X0, X0
+	VMOVDQU (LEN-12)(R9)(DX*4), X1
+	VPADDD  -12(R15)(DX*4), X1, X1
+	VPMINUD X1, X0, X0
+	JMP     least
+
+eights:
+	VMOVDQU LEN(R9)(R14*4), Y0 // the last eight
+	VPADDD  (R15)(R14*4), Y0, Y0
+
+eight:
+	VMOVDQU LEN(R9)(AX*4), Y1
+	VPADDD  (R15)(AX*4), Y1, Y1
+	VPMINUD Y1, Y0, Y0
+	ADDQ    $8, AX
+	CMPQ    AX, R14
+	JLT     eight
+	VEXTRACTI128 $1, Y0, X1
+	VPMINUD      X1, X0, X0
+
+least:
+	VPSHUFD $0x4E, X0, X1
+	VPMINUD X1, X0, X0
+	VPSHUFD $0xB1, X0, X1
+	VPMINUD X1, X0, X0
+	VMOVD   X0, DI
+	JMP     take

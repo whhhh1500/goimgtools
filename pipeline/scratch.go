@@ -23,8 +23,23 @@ func NewScratch(env *Env, size int64) (*Scratch, error) {
 		s.mem = make([]byte, size)
 		return s, nil
 	}
+	return newDiskScratch(env, size)
+}
+
+// NewDiskScratch is NewScratch for a store that costs no more time in a
+// file than in memory, such as one written and read in long runs: it is in
+// a temporary file whatever room the budget has. Only where no temporary
+// file can be made does it stay in memory, as far as the limit goes.
+func NewDiskScratch(env *Env, size int64) (*Scratch, error) { return newDiskScratch(env, size) }
+
+func newDiskScratch(env *Env, size int64) (*Scratch, error) {
+	s := &Scratch{env: env, size: size}
 	f, err := os.CreateTemp(env.TempDir, spillPrefix)
 	if err != nil {
+		if size == int64(int(size)) && env.Budget.Reserve(size, "staged data") == nil {
+			s.mem = make([]byte, size)
+			return s, nil
+		}
 		return nil, fmt.Errorf("goimgtools: create temp file: %w", err)
 	}
 	if err := f.Truncate(size); err != nil {

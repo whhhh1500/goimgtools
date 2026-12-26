@@ -10,6 +10,7 @@ import (
 	"math"
 	"sync/atomic"
 
+	"github.com/whhhh1500/goimgtools/internal/picstore"
 	"github.com/whhhh1500/goimgtools/internal/quant"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
@@ -303,8 +304,8 @@ func waysOfIndices(r image.Rectangle, ti byte, screen []byte, sw int, bufs *[3][
 
 // clearPolicies are the fractions (in 1/256) of the pixels per code when
 // the LZW dictionary filled below which deferLZW clears it (0: never);
-// policy 0 is the encoder of compress/lzw, which clears it when it fills.
-var clearPolicies = [...]uint32{0, 0, 128, 192, 224}
+// policy 0 clears it when it fills, as compress/lzw does.
+var clearPolicies = [...]uint32{clearWhenFull, 0, 128, 192, 224}
 
 // way is a way of writing a frame: its pixels, their palette and the
 // transparent index (-1 for none).
@@ -359,7 +360,7 @@ func (aw *AnimWriter) shareTrials(env *pipeline.Env) (done func()) {
 // policies is how many of clearPolicies are tried.
 func (aw *AnimWriter) policies() int {
 	if aw.e.lossy > 0 || aw.effort >= 1 && aw.effort <= 8 {
-		return 1 // compress/lzw's alone
+		return 1 // clearing when full alone
 	}
 	return len(clearPolicies)
 }
@@ -492,7 +493,7 @@ type animFrames struct {
 	k         int  // the frame in cur; -1 before the first
 	y         int  // its next row to hand out
 	diff      bool // frame k is handed out as what changed from prev
-	prev, cur *pipeline.Scratch
+	prev, cur *picstore.Store
 	rowP      []byte              // a row of prev
 	colours   map[uint32]struct{} // of the frame being read, up to 257
 	band      *image.NRGBA        // the strip handed out, and a frame's strip converted
@@ -516,7 +517,7 @@ func (a *animFrames) Close() error {
 
 // free gives back what the first pass holds.
 func (a *animFrames) free() {
-	for _, s := range []**pipeline.Scratch{&a.prev, &a.cur} {
+	for _, s := range []**picstore.Store{&a.prev, &a.cur} {
 		if *s != nil {
 			(*s).Close()
 			*s = nil
@@ -586,10 +587,10 @@ func (a *animFrames) load() error {
 		a.band = image.NewNRGBA(image.Rect(0, 0, a.w, a.rows))
 		size := int64(a.w) * int64(a.h) * 4
 		var err error
-		if a.prev, err = pipeline.NewScratch(a.env, size); err != nil {
+		if a.prev, err = picstore.New(a.env, size); err != nil {
 			return err
 		}
-		if a.cur, err = pipeline.NewScratch(a.env, size); err != nil {
+		if a.cur, err = picstore.New(a.env, size); err != nil {
 			return err
 		}
 	} else {

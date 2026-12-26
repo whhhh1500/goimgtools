@@ -571,7 +571,8 @@ func (g *grouper) literals(w *walker, b []byte) {
 		row := g.row[t*g.alpha:][:g.alpha]
 		syms := g.touched[t*g.tcap:][:g.tcap]
 		n := g.ntouch[t]
-		green, shift := g.green, (32-w.cacheBits)&31
+		green, red, blue, alpha := (*[256]uint16)(row), (*[256]uint16)(row[g.green:]), (*[256]uint16)(row[g.green+256:]), (*[256]uint16)(row[g.green+512:])
+		base, shift := uint16(g.green), (32-w.cacheBits)&31
 		cache := w.cache
 		for q := b[:4*k]; len(q) >= 4; q = q[4:] {
 			p := binary.LittleEndian.Uint32(q)
@@ -591,22 +592,25 @@ func (g *grouper) literals(w *walker, b []byte) {
 				}
 				cache[h] = p
 			}
-			s0, s1, s2, s3 := int(p>>8&0xff), green+int(p>>16&0xff), green+256+int(p&0xff), green+512+int(p>>24)
-			c0, c1, c2, c3 := row[s0], row[s1], row[s2], row[s3]
-			row[s0], row[s1], row[s2], row[s3] = c0+1, c1+1, c2+1, c3+1
+			s0, s1, s2, s3 := uint8(p>>8), uint8(p>>16), uint8(p), uint8(p>>24)
+			c0, c1, c2, c3 := green[s0], red[s1], blue[s2], alpha[s3]
+			green[s0], red[s1], blue[s2], alpha[s3] = c0+1, c1+1, c2+1, c3+1
+			if c0 != 0 && c1 != 0 && c2 != 0 && c3 != 0 {
+				continue
+			}
 			syms[n] = uint16(s0)
 			if c0 == 0 {
 				n++
 			}
-			syms[n] = uint16(s1)
+			syms[n] = base + uint16(s1)
 			if c1 == 0 {
 				n++
 			}
-			syms[n] = uint16(s2)
+			syms[n] = base + 256 + uint16(s2)
 			if c2 == 0 {
 				n++
 			}
-			syms[n] = uint16(s3)
+			syms[n] = base + 512 + uint16(s3)
 			if c3 == 0 {
 				n++
 			}

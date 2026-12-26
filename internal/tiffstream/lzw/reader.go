@@ -35,43 +35,28 @@ Go's standard package library to accommodate this "off by one" in valid TIFFs.
 import (
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
-)
-
-// Order specifies the bit ordering in an LZW data stream.
-type Order int
-
-const (
-	// LSB means Least Significant Bits first, as used in the GIF file format.
-	LSB Order = iota
-	// MSB means Most Significant Bits first, as used in the TIFF and PDF
-	// file formats.
-	MSB
 )
 
 const (
 	maxWidth           = 12
+	litWidth           = 8 // of the codes that are bytes
 	decoderInvalidCode = 0xffff
 	flushBuffer        = 1 << maxWidth
 )
 
-// decoder is the state from which the readXxx method converts a byte
-// stream into a code stream.
-type decoder struct {
+// Reader decompresses TIFF-flavoured LZW data: codes most significant bit
+// first, the first 256 of them bytes.
+type Reader struct {
 	// goimgtools: the input is buffered here, its bytes taken one at a
 	// time without a call each (bufio's ReadByte was most of the time).
 	r          io.Reader
 	in         []byte
 	inPos, inN int
 	inErr      error
-	bits       uint32 // LSB: the bits read and not used, the first lowest
-	bits64     uint64 // MSB: the bits read and not used, the first highest
+	bits       uint64 // the bits read and not used, the first highest
 	nBits      uint
 	width      uint
-	msb        bool // codes most significant bit first, else least
-	valid      bool // made with valid arguments
-	litWidth   int  // width in bits of literal codes
 	err        error
 
 	// The first 1<<litWidth codes are literal codes.
@@ -80,45 +65,46 @@ type decoder struct {
 	// with the upper bound incrementing on each code seen.
 	// overflow is the code at which hi overflows the code width. NOTE: TIFF's LZW is "off by one".
 	// last is the most recently seen code, or decoderInvalidCode.
-	clear, eof, hi, overflow, last uint16
+	hi, overflow, last uint16
 
-	// Each code c in [lo, hi] expands to two or more bytes. For c != hi:
-	//   suffix[c] is the last of these bytes.
-	//   prefix[c] is the code for all but the last byte.
-	//   This code can either be a literal code or another code in [lo, c).
-	// The c == hi case is a special case.
-	suffix [1 << maxWidth]uint8
-	prefix [1 << maxWidth]uint16
-	// goimgtools: length[c] is how many bytes code c expands to (1 for a
-	// literal), and top the end of the entries saved since the table was
-	// last cleared: a code below top has all its chain in this table, so
-	// its bytes go straight to their place. (A code from top to hi, which
-	// only a damaged stream has, keeps the standard library's path.)
+	// goimgtools: what a code stands for, as gifstream's lzwReader keeps
+	// it: its length, its first byte, its last bytes (one to eight, the
+	// earliest lowest: those past the last multiple of eight before its
+	// end) and the code of what comes before them (a string of a multiple
+	// of eight bytes, so its word is whole). The standard library's keeps
+	// the last byte alone, and writes a string from its end a byte at a
+	// time.
 	length [1 << maxWidth]uint16
-	top    uint16
+	first  [1 << maxWidth]uint8
+	chunk  [1 << maxWidth]uint64
+	before [1 << maxWidth]uint16
 
-	// output is the temporary output buffer.
-	// Literal codes are accumulated from the start of the buffer.
-	// Non-literal codes decode to a sequence of suffixes that are first
-	// written right-to-left from the end of the buffer before being copied
-	// to the start of the buffer.
-	// It is flushed when it contains >= 1<<maxWidth bytes,
-	// so that there is always room to decode an entire code.
-	output [2 * 1 << maxWidth]byte
-	o      int    // write index into output
+	// output holds what was decoded until it is read: flushBuffer bytes or
+	// more, the last code whole, its last word going past it.
+	output [2*flushBuffer + 8]byte
 	toRead []byte // bytes to return from Read
 }
 
+const (
+	clearCode = 1 << litWidth
+	eofCode   = clearCode + 1
+	// tableFull is the last code. It is never defined: the decoder stops
+	// when it comes to it, and the "off by one" makes the encoder clear
+	// the table before it could be used. A damaged stream that has it gets
+	// two zeros, as from the reader this one was made from.
+	tableFull = 1<<maxWidth - 1
+)
+
 // Size is about how much memory a Reader holds: its tables, its output
 // and its input buffer.
-const Size = 3*(1<<maxWidth) + 2*(1<<maxWidth) + inBuf
+const Size = 13*(1<<maxWidth) + 2*flushBuffer + inBuf
 
 const inBuf = 32 << 10
 
 // readByte returns the next input byte, as bufio.Reader's ReadByte does:
 // an error only when no byte is left, the reader tried again on empty
 // reads up to 100 times.
-func (d *decoder) readByte() (byte, error) {
+func (d *Reader) readByte() (byte, error) {
 	if d.inPos < d.inN {
 		b := d.in[d.inPos]
 		d.inPos++
@@ -150,37 +136,20 @@ func (d *decoder) readByte() (byte, error) {
 	return 0, io.ErrNoProgress
 }
 
-// readLSB returns the next code for "Least Significant Bits first" data.
-func (d *decoder) readLSB() (uint16, error) {
-	for d.nBits < d.width {
-		x, err := d.readByte()
-		if err != nil {
-			return 0, err
-		}
-		d.bits |= uint32(x) << d.nBits
-		d.nBits += 8
-	}
-	code := uint16(d.bits & (1<<d.width - 1))
-	d.bits >>= d.width
-	d.nBits -= d.width
-	return code, nil
-}
-
-// topUpMSB reads bytes one at a time until a code's bits are there, for
-// "Most Significant Bits first" data.
-func (d *decoder) topUpMSB() error {
+// topUp reads bytes one at a time until a code's bits are there.
+func (d *Reader) topUp() error {
 	for d.nBits < d.width {
 		x, err := d.readByte()
 		if err != nil {
 			return err
 		}
-		d.bits64 |= uint64(x) << (56 - d.nBits)
+		d.bits |= uint64(x) << (56 - d.nBits)
 		d.nBits += 8
 	}
 	return nil
 }
 
-func (d *decoder) Read(b []byte) (int, error) {
+func (d *Reader) Read(b []byte) (int, error) {
 	for {
 		if len(d.toRead) > 0 {
 			n := copy(b, d.toRead)
@@ -195,188 +164,132 @@ func (d *decoder) Read(b []byte) (int, error) {
 }
 
 // decode decompresses bytes from r and leaves them in d.toRead.
-// read specifies how to decode bytes into codes.
-// litWidth is the width in bits of literal codes.
-func (d *decoder) decode() {
-	// Loop over the code stream, converting codes into decompressed bytes.
-loop:
-	for {
-		var code uint16
-		var err error
-		if d.msb {
-			// readMSB, inline: eight bytes at a time while eight are
-			// buffered (the same bits in the same order), else one by one.
-			if d.nBits < d.width {
-				if d.inN-d.inPos >= 8 {
-					v := binary.BigEndian.Uint64(d.in[d.inPos:])
-					k := (64 - d.nBits) >> 3
-					d.bits64 |= v >> d.nBits
-					d.nBits += 8 * k
-					d.bits64 &^= 1<<(64-d.nBits) - 1
-					d.inPos += int(k)
-				} else {
-					err = d.topUpMSB()
-				}
-			}
-			if err == nil {
-				code = uint16(d.bits64 >> (64 - d.width))
-				d.bits64 <<= d.width
-				d.nBits -= d.width
-			}
-		} else {
-			code, err = d.readLSB()
-		}
-		if err != nil {
-			if err == io.EOF {
-				err = io.ErrUnexpectedEOF
-			}
-			d.err = err
-			break
-		}
-		switch {
-		case code < d.clear:
-			// We have a literal code.
-			d.output[d.o] = uint8(code)
-			d.o++
-			if d.last != decoderInvalidCode {
-				// Save what the hi code expands to.
-				d.suffix[d.hi] = uint8(code)
-				d.prefix[d.hi] = d.last
-				d.length[d.hi] = d.length[d.last] + 1
-				d.top = d.hi + 1
-			}
-		case code == d.clear:
-			d.width = 1 + uint(d.litWidth)
-			d.hi = d.eof
-			d.top = d.eof + 1
-			d.overflow = 1 << d.width
-			d.last = decoderInvalidCode
-			continue
-		case code == d.eof:
-			d.err = io.EOF
-			break loop
-		case code >= d.eof+1 && code < d.top:
-			n := int(d.length[code])
-			c, i := code, d.o+n-1
-			for c >= d.clear {
-				d.output[i] = d.suffix[c]
-				i--
-				c = d.prefix[c]
-			}
-			d.output[i] = uint8(c)
-			d.o += n
-			if d.last != decoderInvalidCode {
-				// Save what the hi code expands to.
-				d.suffix[d.hi] = uint8(c)
-				d.prefix[d.hi] = d.last
-				d.length[d.hi] = d.length[d.last] + 1
-				d.top = d.hi + 1
-			}
-		case code <= d.hi:
-			c, i := code, len(d.output)-1
-			if code == d.hi && d.last != decoderInvalidCode {
-				// code == hi is a special case which expands to the last expansion
-				// followed by the head of the last expansion. To find the head, we walk
-				// the prefix chain until we find a literal code.
-				c = d.last
-				for c >= d.clear {
-					c = d.prefix[c]
-				}
-				d.output[i] = uint8(c)
-				i--
-				c = d.last
-			}
-			// Copy the suffix chain into output and then write that to w.
-			for c >= d.clear {
-				d.output[i] = d.suffix[c]
-				i--
-				c = d.prefix[c]
-			}
-			d.output[i] = uint8(c)
-			d.o += copy(d.output[d.o:], d.output[i:])
-			if d.last != decoderInvalidCode {
-				// Save what the hi code expands to.
-				d.suffix[d.hi] = uint8(c)
-				d.prefix[d.hi] = d.last
-				d.length[d.hi] = d.length[d.last] + 1
-				d.top = d.hi + 1
-			}
-		default:
-			d.err = errors.New("lzw: invalid code")
-			break loop
-		}
-		d.last, d.hi = code, d.hi+1
-		if d.hi+1 >= d.overflow { // NOTE: the "+1" is where TIFF's LZW differs from the standard algorithm.
-			if d.width == maxWidth {
-				d.last = decoderInvalidCode
+func (d *Reader) decode() {
+	o := 0
+	bits, nBits, width := d.bits, d.nBits, d.width
+	hi, last, overflow := d.hi, d.last, d.overflow
+	out := &d.output
+	for d.err == nil && o < flushBuffer {
+		// The next code: eight bytes are taken at a time while eight are
+		// buffered, else one by one.
+		if nBits < width {
+			if d.inN-d.inPos >= 8 {
+				v := binary.BigEndian.Uint64(d.in[d.inPos:])
+				k := (64 - nBits) >> 3
+				bits |= v >> (nBits & 63)
+				nBits += 8 * k
+				bits &^= 1<<(64-nBits) - 1
+				d.inPos += int(k)
 			} else {
-				d.width++
-				d.overflow <<= 1
+				d.bits, d.nBits, d.width = bits, nBits, width
+				err := d.topUp()
+				bits, nBits = d.bits, d.nBits
+				if err != nil {
+					if err == io.EOF {
+						err = io.ErrUnexpectedEOF
+					}
+					d.err = err
+					break
+				}
 			}
 		}
-		if d.o >= flushBuffer {
-			break
+		code := uint16(bits >> ((64 - width) & 63))
+		bits <<= width & 63
+		nBits -= width
+		if code == clearCode || code == eofCode {
+			if code == eofCode {
+				d.err = io.EOF
+				break
+			}
+			width = 1 + litWidth
+			hi, overflow, last = eofCode, 1<<width, decoderInvalidCode
+			continue
 		}
+		if code >= hi && code > clearCode {
+			if code > hi {
+				d.err = errors.New("lzw: invalid code")
+				break
+			}
+			// The code being defined stands for what the last one does
+			// followed by the first byte of that. (With no last code the
+			// table is full, and this is tableFull.)
+			if last != decoderInvalidCode {
+				d.define(hi, last, d.first[last&tableFull])
+			}
+		}
+		c := code & tableFull
+		n := int(d.length[c])
+		if n <= 8 {
+			binary.LittleEndian.PutUint64(out[o:], d.chunk[c])
+		} else {
+			for at := o + (n-1)&^7; ; at -= 8 {
+				binary.LittleEndian.PutUint64(out[at:], d.chunk[c])
+				if at == o {
+					break
+				}
+				c = d.before[c] & tableFull
+			}
+		}
+		o += n
+		if last != decoderInvalidCode && code != hi {
+			d.define(hi, last, d.first[code&tableFull])
+		}
+		last = code
+		if hi+2 >= overflow { // NOTE: a "+1" of the 2 is where TIFF's LZW differs from the standard algorithm.
+			if width == maxWidth {
+				last, hi = decoderInvalidCode, tableFull
+				continue
+			}
+			width++
+			overflow <<= 1
+		}
+		hi++
 	}
+	d.bits, d.nBits, d.width = bits, nBits, width
+	d.hi, d.last, d.overflow = hi, last, overflow
 	// Flush pending output.
-	d.toRead = d.output[:d.o]
-	d.o = 0
+	d.toRead = out[:o]
+}
+
+// define makes the code hi stand for what the code last stands for,
+// followed by the byte b.
+func (d *Reader) define(hi, last uint16, b uint8) {
+	hi, last = hi&tableFull, last&tableFull
+	size := d.length[last]
+	if k := size & 7; k != 0 {
+		d.chunk[hi] = d.chunk[last] | uint64(b)<<(8*k)
+		d.before[hi] = d.before[last]
+	} else {
+		d.chunk[hi] = uint64(b)
+		d.before[hi] = last
+	}
+	d.first[hi], d.length[hi] = d.first[last], size+1
 }
 
 var errClosed = errors.New("lzw: reader/writer is closed")
 
-func (d *decoder) Close() error {
+func (d *Reader) Close() error {
 	d.err = errClosed // in case any Reads come along
 	return nil
 }
 
-// Reader decompresses TIFF-flavoured LZW data.
-type Reader = decoder
-
-// NewReader returns a Reader of the data in r. The number of bits to use for
-// literal codes, litWidth, must be in the range [2,8] and is typically 8.
-// The reader buffers its input, so it may read more from r than it needs.
-func NewReader(r io.Reader, order Order, litWidth int) *Reader {
-	d := new(decoder)
-	switch order {
-	case LSB:
-	case MSB:
-		d.msb = true
-	default:
-		d.err = errors.New("lzw: unknown order")
-		return d
+// NewReader returns a Reader of the data in r. The reader buffers its
+// input, so it may read more from r than it needs.
+func NewReader(r io.Reader) *Reader {
+	d := &Reader{in: make([]byte, inBuf)}
+	for i := range clearCode {
+		d.length[i], d.first[i], d.chunk[i] = 1, uint8(i), uint64(i)
 	}
-	if litWidth < 2 || 8 < litWidth {
-		d.err = fmt.Errorf("lzw: litWidth %d out of range", litWidth)
-		return d
-	}
-	d.r, d.in, d.valid = r, make([]byte, inBuf), true
-	d.litWidth = litWidth
-	d.init()
+	d.length[tableFull] = 2
+	d.Reset(r)
 	return d
 }
 
-func (d *decoder) init() {
-	for i := 0; i < 1<<d.litWidth; i++ {
-		d.length[i] = 1
-	}
-	d.width = 1 + uint(d.litWidth)
-	d.clear = uint16(1) << uint(d.litWidth)
-	d.eof, d.hi = d.clear+1, d.clear+1
-	d.top = d.eof + 1
-	d.overflow = uint16(1) << d.width
-	d.last = decoderInvalidCode
-}
-
-// Reset makes d read a new stream from r, as a Reader newly made with the
-// same order and litWidth would. A Reader whose NewReader arguments were
-// invalid stays invalid.
-func (d *decoder) Reset(r io.Reader) {
-	if !d.valid {
-		return
-	}
+// Reset makes d read a new stream from r, as a Reader newly made would.
+func (d *Reader) Reset(r io.Reader) {
 	d.r, d.inPos, d.inN, d.inErr = r, 0, 0, nil
-	d.bits, d.bits64, d.nBits, d.err = 0, 0, 0, nil
-	d.o, d.toRead = 0, nil
-	d.init()
+	d.bits, d.nBits, d.err, d.toRead = 0, 0, nil, nil
+	d.width = 1 + litWidth
+	d.hi, d.overflow = eofCode, 1<<d.width
+	d.last = decoderInvalidCode
 }

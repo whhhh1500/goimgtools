@@ -12,6 +12,7 @@ import (
 
 	"github.com/whhhh1500/goimgtools/internal/iccprof"
 	"github.com/whhhh1500/goimgtools/internal/ops"
+	"github.com/whhhh1500/goimgtools/internal/pngstream"
 	"github.com/whhhh1500/goimgtools/internal/resize"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
@@ -101,7 +102,11 @@ func (m *Image) newEnv() *pipeline.Env {
 		limit = DefaultMemoryLimit
 	}
 	env := pipeline.NewEnv(limit, m.tempDir)
-	env.SetHelpers(m.helperCount())
+	if n := m.threadCount(); n >= 4 {
+		// The decoder and the operations work on the helpers too, so that
+		// their cores do the encoder's work while they wait.
+		env.ShareHelpers(n - 1)
+	}
 	return env
 }
 
@@ -141,6 +146,11 @@ func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, 
 	var none pipeline.Meta
 	if env == nil {
 		env = m.newEnv()
+	}
+	if encoder == "png" {
+		if po, err := optionsOf[PNGOptions](m.options, encoder); err == nil && po.CompressionLevel == 10 {
+			env.Budget.LeaveFree(pngstream.Level10Bytes)
+		}
 	}
 	src, err := m.decode(env, f, format)
 	if err != nil {
@@ -446,6 +456,76 @@ func (k keepOpen) Close() error { return nil }
 func (k keepOpen) Env() *pipeline.Env { return pipeline.EnvOf(k.Source) }
 
 func (k keepOpen) Opaque() bool { return pipeline.IsOpaque(k.Source) }
+
+// onBlack is src laid on black where it may be transparent; done gives back
+// the memory that takes, and leaves src open.
+func onBlack(src pipeline.Source) (black pipeline.Source, done func()) {
+	if pipeline.IsOpaque(src) {
+		return src, func() {}
+	}
+	black = ops.Flatten(keepOpen{src}, color.Black)
+	return black, func() { black.Close() }
+}
+
+// readOnce is the source an encoder reads. Once its last strip has been
+// read it closes the stages it comes from: an encoder that goes on then (one
+// that keeps the whole image, to try settings on it or to go through it
+// again) does so without their buffers, and with their cores, free of them,
+// as helpers (pipeline.Env.AddHelpers).
+type readOnce struct {
+	pipeline.Source // nil once closed
+	env             *pipeline.Env
+	free            int // the cores of the stages, beyond the encoder's own
+	// What the source said, once it is closed.
+	bounds image.Rectangle
+	model  color.Model
+	opaque bool
+}
+
+func (s *readOnce) Next() (image.Image, error) {
+	if s.Source == nil {
+		return nil, io.EOF
+	}
+	m, err := s.Source.Next()
+	if err == io.EOF {
+		s.Close()
+		s.env.AddHelpers(s.free)
+	}
+	return m, err
+}
+
+func (s *readOnce) Close() error {
+	if s.Source == nil {
+		return nil
+	}
+	s.bounds, s.model, s.opaque = s.Source.Bounds(), s.Source.ColorModel(), pipeline.IsOpaque(s.Source)
+	err := s.Source.Close()
+	s.Source = nil
+	return err
+}
+
+func (s *readOnce) Env() *pipeline.Env { return s.env }
+
+func (s *readOnce) Bounds() image.Rectangle {
+	if s.Source == nil {
+		return s.bounds
+	}
+	return s.Source.Bounds()
+}
+
+func (s *readOnce) ColorModel() color.Model {
+	if s.Source == nil {
+		return s.model
+	}
+	return s.Source.ColorModel()
+}
+
+func (s *readOnce) Opaque() bool {
+	if s.Source == nil {
+		return s.opaque
+	}
+	return pipeline.IsOpaque(s.Source)
+}
 
 // cancelable is a source that ends with the context's error once the
 // context is done. Its Close closes the source under it.
