@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	gobuild "go/build"
 	"image"
 	"image/color"
 	"image/draw"
 	"io"
 	"math/rand"
 	"os"
+	"reflect"
+	"slices"
 	"sort"
 	"testing"
 
@@ -112,6 +115,29 @@ func wtCheckClean(t *testing.T, what string, env *pipeline.Env) {
 	}
 }
 
+// wtNewFlate: this Go has the compress/flate that internal/gflate is a copy
+// of. The reference compresses with the one before otherwise, and only what
+// its files decode to is the same.
+var wtNewFlate = slices.Contains(gobuild.Default.ReleaseTags, "go1.27")
+
+// wtSame reports whether got is the reference's file, want.
+func wtSame(t *testing.T, got, want []byte, o *Options) bool {
+	t.Helper()
+	if wtNewFlate || o == nil || o.Compression != Deflate {
+		return bytes.Equal(got, want)
+	}
+	m, err := tiff.Decode(bytes.NewReader(got))
+	if err != nil {
+		t.Error(err)
+		return false
+	}
+	ref, err := tiff.Decode(bytes.NewReader(want))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reflect.DeepEqual(m, ref)
+}
+
 // wtCompare encodes m in strips of n rows and compares with the reference.
 func wtCompare(t *testing.T, what string, m image.Image, n int) {
 	t.Helper()
@@ -123,7 +149,7 @@ func wtCompare(t *testing.T, what string, m image.Image, n int) {
 			t.Errorf("%s: %v", what, err)
 			continue
 		}
-		if want := wtRef(t, m, opt.ref); !bytes.Equal(got.Bytes(), want) {
+		if want := wtRef(t, m, opt.ref); !wtSame(t, got.Bytes(), want, opt.o) {
 			t.Errorf("%s: %d bytes differ from the reference's %d", what, got.Len(), len(want))
 		}
 		wtCheckClean(t, what, env)

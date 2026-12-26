@@ -96,7 +96,12 @@ func (b *Budget) Reserve(n int64, what string) error {
 	return nil
 }
 
-// StagingShare is the part of the limit that data which could also be in a
+// StagingShare is the part of the limit up to which memory is reserved for
+// what can be done without, 1/8: TryReserveWork goes that far. TryReserve
+// stops earlier (see there).
+const StagingShare = 8
+
+// stagedShare is the part of the limit that data which could also be in a
 // temporary file may take up in memory: 1/32.
 //
 // It is small on purpose. Staging on disk costs little (measured on 12 to
@@ -111,16 +116,15 @@ func (b *Budget) Reserve(n int64, what string) error {
 // watermark takes 5 times as long and a progressive JPEG twice. Images whose
 // staged data is small (half a megapixel of RGBA at the default limit) never
 // touch the disk.
-const StagingShare = 32
+const stagedShare = 32
 
 // TryReserve reserves n bytes for data that may be staged in memory but
-// does not have to be, only while everything reserved stays within
-// 1/StagingShare of the limit; callers use a temporary file when it
-// returns false.
+// does not have to be, only while everything reserved stays within 1/32 of
+// the limit; callers use a temporary file when it returns false.
 func (b *Budget) TryReserve(n int64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if n < 0 || b.used+n > min(b.limit/StagingShare, b.limit-b.later) {
+	if n < 0 || b.used+n > min(b.limit/stagedShare, b.limit-b.later) {
 		return false
 	}
 	b.used += n
@@ -130,12 +134,12 @@ func (b *Budget) TryReserve(n int64) bool {
 
 // TryReserveWork reserves n bytes for data that is kept in memory to save
 // time and would be of no use in a file (results kept for the next rows,
-// what helpers work in), only while everything reserved stays within an
-// eighth of the limit; callers do without it when it returns false.
+// what helpers work in), only while everything reserved stays within
+// 1/StagingShare of the limit; callers do without it when it returns false.
 func (b *Budget) TryReserveWork(n int64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if n < 0 || b.used+n > min(b.limit/8, b.limit-b.later) {
+	if n < 0 || b.used+n > min(b.limit/StagingShare, b.limit-b.later) {
 		return false
 	}
 	b.used += n

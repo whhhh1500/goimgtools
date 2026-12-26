@@ -309,7 +309,7 @@ func TestTiledMemory(t *testing.T) {
 	// together under twice the first; beside them a tile, the pairs and
 	// the copy buffer.
 	// (and the compressed tiles not yet written, up to their share).
-	if peak, limit := env.Budget.Peak(), int64(2*w*3*tile+1<<20)+env.Budget.Limit()/pipeline.StagingShare; peak > limit {
+	if peak, limit := env.Budget.Peak(), int64(2*w*3*tile+1<<20)+env.Budget.Limit()/32; peak > limit {
 		t.Errorf("%d bytes reserved at the peak, want under %d", peak, limit)
 	} else {
 		t.Logf("peak %dKB for an image of %dKB", peak>>10, w*h*3>>10)

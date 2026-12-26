@@ -31,7 +31,7 @@ type Store struct {
 // New returns a store of size bytes, all zero.
 func New(env *pipeline.Env, size int64) (*Store, error) {
 	// Through the window a file takes hardly more time than memory, and what
-	// is in memory counts twice in the peak (see pipeline.StagingShare):
+	// is in memory counts twice in the peak (see Budget.TryReserve):
 	// with the pictures of 768x512 on disk the animations written peak 2 to
 	// 6MB lower, in 0 to 3% more time.
 	open := pipeline.NewScratch

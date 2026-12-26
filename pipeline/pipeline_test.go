@@ -33,7 +33,7 @@ func TestBudget(t *testing.T) {
 		t.Fatalf("over the limit: err = %v, want ErrMemoryLimit", err)
 	}
 	// TryReserve only succeeds while what is reserved stays within
-	// 1/StagingShare of the limit, here 31.
+	// 1/32 of the limit, here 31.
 	if b.TryReserve(1) {
 		t.Fatal("TryReserve succeeded with 600 of 1000 in use")
 	}

@@ -3,6 +3,7 @@ package tests
 import (
 	"bytes"
 	"errors"
+	"go/build"
 	"image"
 	"image/color"
 	stddraw "image/draw"
@@ -11,6 +12,8 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,8 +29,11 @@ import (
 // TIFF of an opaque image, which is RGB where x/image writes RGBA (three
 // samples a pixel, the same pixels), and of an image with transparency in
 // its palette, which is what x/image writes for the same pixels as NRGBA
-// (of the palette it loses the transparency).
+// (of the palette it loses the transparency). With Deflate they are what
+// x/image writes with Go 1.27; before it compress/flate gives other bytes,
+// which decode to the same.
 func TestBMPAndTIFFOutput(t *testing.T) {
+	newFlate := slices.Contains(build.Default.ReleaseTags, "go1.27")
 	imgs := testutil.Images(97, 61)
 	imgs["paletted-opaque"] = opaquePalette(imgs["paletted"])
 	dir := t.TempDir()
@@ -91,7 +97,19 @@ func TestBMPAndTIFFOutput(t *testing.T) {
 				}
 				continue
 			}
-			if !bytes.Equal(got, c.want) {
+			same := bytes.Equal(got, c.want)
+			if !same && !newFlate && c.what == "TIFF(deflate)" {
+				m, err := tiff.Decode(bytes.NewReader(got))
+				if err != nil {
+					t.Fatalf("%s %s: %v", name, c.what, err)
+				}
+				ref, err := tiff.Decode(bytes.NewReader(c.want))
+				if err != nil {
+					t.Fatal(err)
+				}
+				same = reflect.DeepEqual(m, ref)
+			}
+			if !same {
 				t.Errorf("%s %s: differs from the x/image encoder", name, c.what)
 			}
 		}

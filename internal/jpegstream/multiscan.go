@@ -153,7 +153,7 @@ func (s *stream) planScans(ra io.ReaderAt, size int64) (bool, error) {
 		return false, nil
 	}
 	tables0 := d.tables
-	share := s.env.Budget.Limit() / 8 // what TryReserveWork may give
+	share := s.env.Budget.Limit() / pipeline.StagingShare // what TryReserveWork may give
 	for {
 		off := d.offset()
 		s.held = int64(len(s.cursors))*cursorBytes + int64(d.tables-tables0)*tableBytes

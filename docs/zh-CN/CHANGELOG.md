@@ -29,7 +29,7 @@
 - 小图上不随尺寸减少的开销降低，像素不变。800×533 的照片缩到 300 宽，单线程：写成 GIF 12ms（原 37ms），256 色 PNG 13ms（原 38ms）（建最近颜色表，需 AVX2）；原尺寸加描边带阴影的文字水印 3ms（原 5ms，所有处理器）。小于 64KB 的文件按文件大小开读缓冲。
 - 任意角度的 `Rotate` 与 `Affine` 在方向允许时一次多读一段源图，存源图的小块又彼此重叠边缘，一个点周围的像素总在同一块里；像素不变：30° 单线程 0.50s（原 0.63s），四线程 0.30s（原 0.41s）。临时文件因此变大 6%，双三次时变大 22%（6000×4000 为 98MB 与 112MB，原 92MB）；四线程及以上时，双三次旋转在离 90° 约 9° 以内最多慢 0.05s。
 - PNG 10 级时，其他步骤不再占用只为节省时间的内存，原来在默认上限下报 `ErrMemoryLimit` 的图现在能写出（1500×1000 旋转 20°）。
-- 供扩展使用：`pipeline` 新增 `NewDiskScratch`（供成段读写的数据使用）、`Env.AddHelpers`（运行中空出来的核）、`Env.ShareHelpers`（`Async` 的协程也用这些核），`Budget` 新增 `TryReserveWork`、`LeaveFree`、`Spare`。
+- 供扩展使用：`pipeline` 新增 `NewDiskScratch`（供成段读写的数据使用）、`Env.AddHelpers`（运行中空出来的核）、`Env.ShareHelpers`（`Async` 的协程也用这些核），`Budget` 新增 `TryReserveWork`、`LeaveFree`、`Spare`。`TryReserve` 现在到上限的 1/32 为止；`StagingShare` 仍为 8，即 `TryReserveWork` 的上限份额。
 - `inspect.Compare` 比较两张 6000×4000 的照片 0.19s（原 0.28s），`inspect.Stats` 0.20s（原 0.40s），结果不变。
 
 ### 修复

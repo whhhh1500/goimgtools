@@ -109,7 +109,7 @@ func TestExtendWithRows(t *testing.T) {
 						}
 						// In a file never with the default limit, which has room
 						// for the image.
-						share := env.Budget.Limit() / pipeline.StagingShare
+						share := env.Budget.Limit() / 32
 						switch {
 						case kept < 0 && e.sc != nil:
 							t.Errorf("way %d, %d above, %d below: a store of %d bytes for rows that come in order", how, top, bottom, e.sc.Size())

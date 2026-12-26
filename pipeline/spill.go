@@ -59,7 +59,7 @@ func (s *Spill) Expect(total int64) {
 
 // reserve takes n bytes of memory for chunks, if there is room. A spill that
 // is to hold no more than its write buffer to a file would take may go
-// beyond StagingShare, to an eighth of the limit: a file spares no memory.
+// beyond the 1/32 of TryReserve, to an eighth of the limit: a file spares no memory.
 func (s *Spill) reserve(n int64) bool {
 	b := s.env.Budget
 	if n > spillChunk || s.hint <= 0 || s.hint > spillBufIO || len(s.chunks) != 0 {

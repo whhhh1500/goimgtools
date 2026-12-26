@@ -96,7 +96,7 @@ func TestAnimationStoredOnce(t *testing.T) {
 				}
 			}
 		}
-		if peak := env.Budget.Peak(); peak > env.Budget.Limit()/pipeline.StagingShare {
+		if peak := env.Budget.Peak(); peak > env.Budget.Limit()/32 {
 			t.Errorf("%s: %d bytes reserved at the peak, the frames are %d", c.name, peak, stored)
 		} else {
 			t.Logf("%s: peak %dKB for %dKB of frames, a file of %dKB", c.name, peak>>10, stored>>10, out.Len()>>10)

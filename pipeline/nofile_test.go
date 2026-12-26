@@ -16,7 +16,7 @@ import (
 func TestNoTempDir(t *testing.T) {
 	const limit = 8 << 20
 	missing := filepath.Join(t.TempDir(), "no-such-dir")
-	for _, n := range []int{limit/pipeline.StagingShare + 1, limit, limit + 1} {
+	for _, n := range []int{limit/32 + 1, limit, limit + 1} {
 		fits := n <= limit
 		env := pipeline.NewEnv(limit, missing)
 		env.Budget.LeaveFree(limit)
