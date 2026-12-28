@@ -252,13 +252,28 @@ func (c *costModel) init() {
 	c.avg = 16 * 8
 }
 
+// logHalfSmall holds log2(h+0.5) for the counts most symbols have.
+var logHalfSmall = func() (t [1024]float64) {
+	for h := range t {
+		t[h] = math.Log2(float64(h) + 0.5)
+	}
+	return t
+}()
+
+func logHalf(h uint32) float64 {
+	if h < uint32(len(logHalfSmall)) {
+		return logHalfSmall[h]
+	}
+	return math.Log2(float64(h) + 0.5)
+}
+
 func fillCost(dst []uint16, hist []uint32, total float64) {
 	if total <= 0 {
 		return
 	}
 	lt := math.Log2(total + 1)
 	for i, h := range hist {
-		v := 16 * (lt - math.Log2(float64(h)+0.5))
+		v := 16 * (lt - logHalf(h))
 		dst[i] = uint16(max(0, min(v, costCap)))
 	}
 }

@@ -346,24 +346,24 @@ func (o *optimal) model(st *stats, cc *cacheCand) {
 	}
 	miss := float64(st.nLit) - hits
 	hitCh := st.hits(len(st.cands) - 1)
-	conv := func(h uint32, total float64) uint32 {
+	conv := func(h uint32, total, lt float64) uint32 { // lt: log2(total+1)
 		if total <= 0 {
 			return 16 * 8
 		}
-		v := 16 * (math.Log2(total+1) - math.Log2(float64(h)+0.5))
-		return uint32(max(0, min(v, costCap)))
+		return uint32(max(0, min(16*(lt-logHalf(h)), costCap)))
 	}
+	lg := math.Log2(g + 1)
 	for ch := range o.litc {
-		total := miss
-		if ch == 0 {
-			total = g
+		total, lt := g, lg
+		if ch != 0 {
+			total, lt = miss, math.Log2(max(miss, 0)+1)
 		}
 		for v := range o.litc[ch] {
-			o.litc[ch][v] = conv(st.lit[ch][v]-hitCh[ch][v], total)
+			o.litc[ch][v] = conv(st.lit[ch][v]-hitCh[ch][v], total, lt)
 		}
 	}
 	o.hitc = o.hitc[:len(cc.hit)]
 	for k, h := range cc.hit {
-		o.hitc[k] = conv(h, g)
+		o.hitc[k] = conv(h, g, lg)
 	}
 }
