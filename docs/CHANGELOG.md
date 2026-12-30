@@ -2,9 +2,11 @@ English | [中文](zh-CN/CHANGELOG.md)
 
 # Changelog
 
-## Unreleased
+## 0.4.3 (2026-12-30)
 
-Output that is not 0.4.2's: a PNG of at most 256 colours at level 7 (the default) and up (see the first change), its pixels the same; a file written with `MinSSIM` whose SSIM does not rise steadily with the quality, which may be of another quality, the SSIM asked for still reached (5 of 294 tried); the bytes of Deflate-compressed TIFF and PDF files where the program is built with Go older than 1.27, their pixels the same; lossless and near-lossless WebP under a memory limit below 32MB (see Fixed), the pixels the same but for near-lossless.
+### Upgrading from 0.4.2
+
+Added to the exported API are `WatermarkFast`, `inspect.ReadWatermarkFast` and, for extensions, what `pipeline` has new (see the end of Changes); on the command line `-mark-kind fast` and `readmark -fast`. Nothing was removed or changed: what built with 0.4.2 builds as it is. Output that is not 0.4.2's: a PNG of at most 256 colours at level 7 (the default) and up (see the first change), its pixels the same; a file written with `MinSSIM` whose SSIM does not rise steadily with the quality, which may be of another quality, the SSIM asked for still reached (5 of 294 tried); the bytes of Deflate-compressed TIFF and PDF files where the program is built with Go older than 1.27, their pixels the same; lossless and near-lossless WebP under a memory limit below 32MB (see Fixed), the pixels the same but for near-lossless; now and then, with `Threads(2)` or more, lossless WebP of an image with a watermark at the default limit too, the pixels the same.
 
 ### Added
 
