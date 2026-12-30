@@ -98,6 +98,28 @@ func Over(dst, src []byte) {
 	}
 }
 
+// OverNRGBA is Over for pixels of src whose alpha is not multiplied in, as
+// image/draw does an *image.NRGBA on an *image.RGBA.
+func OverNRGBA(dst, src []byte) {
+	n := min(len(dst), len(src)) / 4
+	dst, src = dst[:4*n], src[:4*n]
+	if k := n &^ 7; useSIMD && k > 0 {
+		overNRGBASIMD(&dst[0], &src[0], k)
+		dst, src = dst[4*k:], src[4*k:]
+	}
+	for ; len(dst) >= 4 && len(src) >= 4; dst, src = dst[4:], src[4:] {
+		sa := uint32(src[3]) * 0x101
+		if sa == 0 {
+			continue // the pixel stays
+		}
+		a := (0xffff - sa) * 0x101
+		dst[0] = uint8((uint32(dst[0])*a/0xffff + uint32(src[0])*sa/0xff) >> 8)
+		dst[1] = uint8((uint32(dst[1])*a/0xffff + uint32(src[1])*sa/0xff) >> 8)
+		dst[2] = uint8((uint32(dst[2])*a/0xffff + uint32(src[2])*sa/0xff) >> 8)
+		dst[3] = uint8((uint32(dst[3])*a/0xffff + sa) >> 8)
+	}
+}
+
 // Flatten makes dst the pixels of src, whose alpha is not multiplied in,
 // over the colour ink, opaque: each channel (p*a + ink*(255-a)) / 255.
 func Flatten(dst, src []byte, ink [3]byte) {

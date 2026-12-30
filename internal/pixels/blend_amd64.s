@@ -167,6 +167,78 @@ overnext:
 	VZEROUPPER
 	RET
 
+// TIMES257 makes the words x, at most 65025, 257*x/255: x + 2x/255 as
+// overSIMD has it, with the scratch registers q and t.
+#define TIMES257(x, q, t) \
+	VPMULHUW Y13, x, q; \
+	VPSRLW $7, q, q; \
+	VPMULLW Y14, q, t; \
+	VPSUBW t, x, t; \
+	VPCMPGTW Y15, t, t; \
+	VPADDW q, q, q; \
+	VPADDW q, x, x; \
+	VPSUBW t, x, x
+
+// func overNRGBASIMD(dst, src *byte, n int)
+//
+// As overSIMD, with s*a*257/255 for s*257; the alpha's s is 255.
+TEXT ·overNRGBASIMD(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	MOVL $0x8081, AX
+	VMOVD AX, X13
+	VPBROADCASTW X13, Y13
+	VPXOR Y12, Y12, Y12
+	VPCMPEQW Y14, Y14, Y14
+	VPSLLD $24, Y14, Y11 // the alphas
+	VPSRLW $8, Y14, Y14  // 255
+	VPSRLW $1, Y14, Y15  // 127
+	XORQ BX, BX
+	PCALIGN $32
+nover:
+	VMOVDQU (SI)(BX*4), Y0
+	VPTEST Y11, Y0
+	JZ novernext // nothing there: the pixels stay
+	JCS nopaque
+	VMOVDQU (DI)(BX*4), Y1
+	VPOR Y11, Y0, Y10
+	VPUNPCKLBW Y12, Y0, Y3
+	VPUNPCKHBW Y12, Y0, Y9
+	VPSHUFLW $0xff, Y3, Y3
+	VPSHUFHW $0xff, Y3, Y3 // a
+	VPSHUFLW $0xff, Y9, Y9
+	VPSHUFHW $0xff, Y9, Y9
+	VPUNPCKLBW Y12, Y10, Y2
+	VPUNPCKHBW Y12, Y10, Y8
+	VPMULLW Y3, Y2, Y2 // s*a
+	VPMULLW Y9, Y8, Y8
+	VPXOR Y14, Y3, Y3 // 255-a
+	VPXOR Y14, Y9, Y9
+	VPUNPCKLBW Y12, Y1, Y4
+	VPUNPCKHBW Y12, Y1, Y5
+	VPMULLW Y3, Y4, Y4 // d*(255-a)
+	VPMULLW Y9, Y5, Y5
+	TIMES257(Y2, Y6, Y7)
+	TIMES257(Y8, Y6, Y7)
+	TIMES257(Y4, Y6, Y7)
+	TIMES257(Y5, Y6, Y7)
+	VPADDW Y2, Y4, Y4
+	VPADDW Y8, Y5, Y5
+	VPSRLW $8, Y4, Y4
+	VPSRLW $8, Y5, Y5
+	VPACKUSWB Y5, Y4, Y4
+	VMOVDQU Y4, (DI)(BX*4)
+novernext:
+	ADDQ $8, BX
+	CMPQ BX, CX
+	JB nover
+	VZEROUPPER
+	RET
+nopaque:
+	VMOVDQU Y0, (DI)(BX*4)
+	JMP novernext
+
 // func flattenSIMD(dst, src *byte, n int, ink uint64)
 TEXT ·flattenSIMD(SB), NOSPLIT, $0-32
 	MOVQ dst+0(FP), DI

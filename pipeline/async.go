@@ -17,6 +17,52 @@ type asyncBuf struct {
 	band  image.Image // the allocation, rows starting at 0
 	typ   string      // the strip type it was made for
 	bytes int64
+	mem   []byte // what band is made of, for the types remake knows
+}
+
+// largestStrip is implemented by a source whose strips differ in type: the
+// bytes of the largest it mostly has, for buffers that serve them all.
+type largestStrip interface{ LargestStrip() int }
+
+// remake makes band an image like m of the rows r, counted from 0, in the
+// memory it has: strips that change between YCbCr and RGBA, as those of a
+// JPEG with an overlay do, need no new memory for each change. It returns
+// false for another type, or a corner left of 0, and else the bytes that
+// takes, more than there are when band is not made.
+func (b *asyncBuf) remake(m image.Image, r image.Rectangle) (need int, ok bool) {
+	w, h := r.Dx(), r.Dy()
+	if r.Min.X < 0 {
+		return 0, false
+	}
+	switch p := m.(type) {
+	case *image.RGBA:
+		if need = 4 * w * h; need <= len(b.mem) {
+			b.band = &image.RGBA{Pix: b.mem[:need:need], Stride: 4 * w, Rect: r}
+		}
+		return need, true
+	case *image.YCbCr:
+		// The planes one after the other, their sizes as image.NewYCbCr's.
+		cw, ch := chromaSize(p.SubsampleRatio, r)
+		n, c := w*h, cw*ch
+		if need = n + 2*c; need <= len(b.mem) {
+			b.band = &image.YCbCr{Y: b.mem[:n:n], Cb: b.mem[n : n+c : n+c], Cr: b.mem[n+c : need : need],
+				YStride: w, CStride: cw, SubsampleRatio: p.SubsampleRatio, Rect: r}
+		}
+		return need, true
+	}
+	return 0, false
+}
+
+// chromaSize is how many chroma samples an image of r with corners not
+// negative has across and down.
+func chromaSize(ratio image.YCbCrSubsampleRatio, r image.Rectangle) (w, h int) {
+	x0, x1 := chromaCols(r, ratio)
+	w, h = x1-x0, r.Dy()
+	switch ratio {
+	case image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio440, image.YCbCrSubsampleRatio410:
+		h = (r.Max.Y+1)/2 - r.Min.Y/2
+	}
+	return w, h
 }
 
 type asyncItem struct {
@@ -145,17 +191,35 @@ func (a *async) run() {
 		typ := fmt.Sprintf("%T", m)
 		if buf.band == nil || buf.typ != typ || buf.band.Bounds().Dy() < r.Dy() ||
 			buf.band.Bounds().Min.X != r.Min.X || buf.band.Bounds().Max.X != r.Max.X {
-			a.env.Budget.Release(buf.bytes)
-			a.reserved -= buf.bytes
-			buf.band, buf.bytes = nil, 0
 			full := image.Rect(r.Min.X, 0, r.Max.X, r.Dy())
-			need := BandBytes(m, full)
-			if err := a.env.Budget.Reserve(need, "strip buffer between threads"); err != nil {
-				a.send(asyncItem{err: err})
-				return
+			size, known := buf.remake(m, full)
+			if !known || size > len(buf.mem) {
+				a.env.Budget.Release(buf.bytes)
+				a.reserved -= buf.bytes
+				buf.band, buf.mem, buf.bytes = nil, nil, 0
+				need := BandBytes(m, full)
+				larger := false
+				if l, ok := a.src.(largestStrip); ok && known {
+					if n := l.LargestStrip(); int64(n) > need && a.env.Budget.TryReserveWork(int64(n)) {
+						size, need, larger = n, int64(n), true
+					}
+				}
+				if !larger {
+					if err := a.env.Budget.Reserve(need, "strip buffer between threads"); err != nil {
+						a.send(asyncItem{err: err})
+						return
+					}
+				}
+				a.reserved += need
+				buf.bytes = need
+				if known {
+					buf.mem = make([]byte, size)
+					buf.remake(m, full)
+				} else {
+					buf.band = NewBand(m, full)
+				}
 			}
-			a.reserved += need
-			buf.band, buf.typ, buf.bytes = NewBand(m, full), typ, need
+			buf.typ = typ
 		}
 		view := Relabel(buf.band, r)
 		CopyRows(view, m, r.Min.Y, r.Max.Y)

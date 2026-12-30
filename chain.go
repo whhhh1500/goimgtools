@@ -45,6 +45,12 @@ type run struct {
 	// rgbRows, when set, is a JPEG decoder that hands out as YCbCr the
 	// bands no overlay reaches: each Composite asks for its rows in RGB.
 	rgbRows interface{ ConvertRows(y0, y1 int) bool }
+	// overlaid counts the pixels of the overlays laid on as they are;
+	// overlayWork tells that the overlays take enough work to be worth a
+	// core of their own: one is repeated, turned, scaled or made otherwise,
+	// blended in another mode, or together they cover much of the image.
+	overlaid    int64
+	overlayWork bool
 }
 
 // fits holds the size of what a step makes against the limit.
@@ -654,6 +660,10 @@ func (c compositeOp) apply(src pipeline.Source, r *run) (pipeline.Source, error)
 	if scaleTo != (image.Point{}) {
 		tb = image.Rectangle{Max: scaleTo}
 	}
+	r.overlaid += int64(tb.Dx()) * int64(tb.Dy())
+	if o.Tile || o.Angle != 0 || mode != ops.BlendOver || len(overlay.chain) > 0 || r.overlaid > int64(b.Dx())*int64(b.Dy())/16 {
+		r.overlayWork = true
+	}
 	// Where the image goes on as YCbCr (r.rgbRows), the rows the overlay
 	// reaches are asked for in RGB, all of them where it changes the image
 	// beyond itself, and it passes the others on as they are.
@@ -688,7 +698,7 @@ func (c compositeOp) apply(src pipeline.Source, r *run) (pipeline.Source, error)
 		// A gap beyond any image leaves the one copy; capped so that
 		// adding it to a size cannot overflow.
 		const far = 1 << 30
-		return ops.OverlayLayerTiled(src, l, x, y, min(o.TileGapX, far), min(o.TileGapY, far), mode)
+		return passOn(ops.OverlayLayerTiled(src, l, x, y, min(o.TileGapX, far), min(o.TileGapY, far), mode))
 	}
 	gx, gy := 0, 0 // the top-left corner
 	if o.Gravity != DefaultPosition {

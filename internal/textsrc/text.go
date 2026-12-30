@@ -108,11 +108,13 @@ type source struct {
 	tmp       []uint8
 	reserved  int64
 	closed    bool
+	one       *single // a line painted without win
 }
 
 // New lays text out and returns it as a Source of RGBA strips (grey ones
 // when every colour drawn is grey and the background opaque), one line of
-// text per strip, so its memory is one line however long the text is.
+// text per strip, so its memory is one line however long the text is; a
+// single line comes a few rows at a time (see single).
 //
 // Fonts are read from their files as glyphs are needed, never whole; every
 // open font and the buffers glyphs are drawn in are counted in env's
@@ -216,6 +218,17 @@ func New(text string, o Options, env *pipeline.Env) (pipeline.Source, error) {
 	}
 	effects := s.strokeC != nil || s.shadowC != nil
 	maskH := s.lineH + 2*s.m
+	// (A glyph in colours needs a window of them.)
+	if len(s.lines) == 1 && !greyOut && windowless && !s.hasColour(s.lines[0]) {
+		s.one = &single{}
+		need = 4 * int64(s.w) * int64(s.chunkRows())
+		if !effects {
+			s.one.room = int64(s.w) * int64(s.lineH)
+			need += s.one.room
+		} else if s.strokeC != nil && s.shadowC != nil && s.shadowR > 0 {
+			need += int64(s.w) * int64(maskH) // the third plane, see planes
+		}
+	}
 	if effects {
 		need += 2*int64(s.w)*int64(maskH) + 3*int64(max(s.w, maskH))
 	}
@@ -223,11 +236,15 @@ func New(text string, o Options, env *pipeline.Env) (pipeline.Source, error) {
 		return nil, err
 	}
 	s.reserved += need
-	s.win = image.NewRGBA(image.Rect(0, 0, s.w, s.winH))
+	if s.one != nil {
+		s.one.chunk = image.NewRGBA(image.Rect(0, 0, s.w, s.chunkRows()))
+	} else {
+		s.win = image.NewRGBA(image.Rect(0, 0, s.w, s.winH))
+		draw.Draw(s.win, s.win.Rect, s.bg, image.Point{}, draw.Src)
+	}
 	if greyOut {
 		s.grey = image.NewGray(image.Rect(0, 0, s.w, s.winH))
 	}
-	draw.Draw(s.win, s.win.Rect, s.bg, image.Point{}, draw.Src)
 	if effects {
 		s.maskA = image.NewAlpha(image.Rect(0, 0, s.w, maskH))
 		s.maskB = image.NewAlpha(image.Rect(0, 0, s.w, maskH))
@@ -510,8 +527,9 @@ func (l line) glyphs0End(n int, s *source) fixed.Int26_6 {
 	return g.x + adv
 }
 
-// greyRows lets a source hand out grey rows; tests turn it off to compare.
-var greyRows = true
+// greyRows lets a source hand out grey rows, windowless paint a single line
+// without a window (see single); tests turn them off to compare.
+var greyRows, windowless = true, true
 
 // isGrey reports whether c has the same red, green and blue.
 func isGrey(c color.Color) bool {
@@ -543,13 +561,16 @@ func (s *source) Close() error {
 		s.set.Close(nil)
 	}
 	s.env.Budget.Release(s.reserved)
-	s.reserved, s.win, s.maskA, s.maskB = 0, nil, nil, nil
+	s.reserved, s.win, s.maskA, s.maskB, s.one = 0, nil, nil, nil, nil
 	return nil
 }
 
 func (s *source) Next() (image.Image, error) {
 	if s.closed {
 		return nil, errors.New("goimgtools: text source closed")
+	}
+	if s.one != nil {
+		return s.nextOfOne()
 	}
 	if s.emitted > 0 {
 		// Move the window down past the rows handed out last time.
@@ -621,8 +642,20 @@ func (s *source) drawLine(i int) {
 			if id, err := s.set.fonts[g.font].f.GlyphIndex(&s.set.buf, g.r); err == nil && s.drawColour(dst, src, g.font, id, d.Dot) {
 				continue
 			}
-			d.DrawString(string(g.r))
+			if dr, m, sp, _, ok := d.Face.Glyph(d.Dot, g.r); ok && !dr.Empty() {
+				s.glyph(dst, dr, src, m, sp)
+			}
 		}
+	}
+	if s.one != nil && s.maskA == nil {
+		s.one.recording = true
+		glyphs(nil, s.fg)
+		s.one.recording = false
+		return
+	}
+	if s.one != nil {
+		s.planes(glyphs)
+		return
 	}
 	// The window, in the coordinates of the image.
 	win := *s.win

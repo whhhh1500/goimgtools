@@ -15,10 +15,11 @@ import (
 type Layer interface {
 	Bounds() image.Rectangle
 	// Rows calls f with runs r of the rows y0 to y1 of the layer, one after
-	// the other, at its full width, and images that hold them ready to draw
-	// (faded, and of the type the blend mode takes; they may hold more than
-	// r). They are valid during the call only. A streamed layer is asked
-	// for its rows from the top down.
+	// the other, at its full width or what of it is not transparent (see
+	// spanLayer), and images that hold them ready to draw (faded, and of the
+	// type the blend mode takes; they may hold more than r). They are valid
+	// during the call only. A streamed layer is asked for its rows from the
+	// top down.
 	Rows(y0, y1 int, f func(m image.Image, r image.Rectangle) error) error
 	// Finish reads what is left of the layer once the image is done, so
 	// that a broken overlay is reported also where none of it shows.
@@ -262,25 +263,51 @@ func CollectLayer(src pipeline.Source, closer io.Closer, opacity float64, mode i
 	}()
 	b := src.Bounds()
 	lk := newLook(env, opacity, mode)
+	defer lk.release()
 	var (
+		spans    *spanLayer
 		out      image.Image
 		same     bool // out is of the strips' own type
 		reserved int64
 	)
 	fail := func(err error) (Layer, error) {
 		env.Budget.Release(reserved)
+		if spans != nil {
+			spans.Close()
+		}
 		return nil, err
+	}
+	if mode == BlendOver {
+		var err error
+		if spans, err = newSpanLayer(env, b); err != nil {
+			return fail(err)
+		}
 	}
 	for next := b.Min.Y; ; {
 		s, err := nextStrip(src, b, next)
 		if err == io.EOF {
-			if out == nil || next != b.Max.Y {
+			if out == nil && spans == nil || next != b.Max.Y {
 				return fail(io.ErrUnexpectedEOF)
 			}
 			break
 		}
 		if err != nil {
 			return fail(err)
+		}
+		if spans != nil {
+			ok, err := addSpans(spans, &lk, s)
+			if err != nil {
+				return fail(err)
+			}
+			if ok {
+				next = s.Bounds().Max.Y
+				continue
+			}
+			if next != b.Min.Y {
+				return fail(errors.New("goimgtools: overlay strips of different types"))
+			}
+			spans.Close() // strips of another type: held as they are
+			spans = nil
 		}
 		if out == nil {
 			// Faded, it is RGBA first; for a blend it must be NRGBA.
@@ -312,6 +339,9 @@ func CollectLayer(src pipeline.Source, closer io.Closer, opacity float64, mode i
 		}
 		next = r.Max.Y
 	}
+	if spans != nil {
+		return spans, nil
+	}
 	if lk.fade {
 		m := out.(*image.RGBA)
 		lk.scale(m, b)
@@ -325,6 +355,31 @@ func CollectLayer(src pipeline.Source, closer io.Closer, opacity float64, mode i
 	}
 	return &wholeLayer{m: out, env: env, reserved: reserved}, nil
 }
+
+// addSpans keeps the strip s of an overlay in l, faded as lk says; false when
+// its type is not one of those l takes.
+func addSpans(l *spanLayer, lk *look, s image.Image) (bool, error) {
+	r := s.Bounds()
+	if !lk.fade {
+		return l.add(s, r)
+	}
+	for y := r.Min.Y; y < r.Max.Y; {
+		p := image.Rect(r.Min.X, y, r.Max.X, min(r.Max.Y, y+spanRows(r.Dx())))
+		m, err := lk.of(s, p, false)
+		if err != nil {
+			return true, err
+		}
+		if _, err := l.add(m, p); err != nil {
+			return true, err
+		}
+		y = p.Max.Y
+	}
+	return true, nil
+}
+
+// spanRows is how many rows w wide are made ready at a time to be kept in a
+// spanLayer: 64KB of them.
+func spanRows(w int) int { return max(1, (64<<10)/(4*max(w, 1))) }
 
 func (w *wholeLayer) Bounds() image.Rectangle { return w.m.Bounds() }
 
@@ -379,6 +434,13 @@ func ScaledTurnedLayer(src pipeline.Source, closer io.Closer, dw, dh int, deg, p
 	}
 	// Whole: the turned picture, then the padded source let go.
 	b := image.Rect(0, 0, t.w, t.h)
+	if mode == BlendOver {
+		l, err := turnedSpans(t, &lk)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		return l, t.x0, t.y0, nil
+	}
 	need := 4 * int64(t.w) * int64(t.h)
 	if err := env.Budget.Reserve(need, "overlay image"); err != nil {
 		t.release()
@@ -400,6 +462,37 @@ func ScaledTurnedLayer(src pipeline.Source, closer io.Closer, dw, dh int, deg, p
 		out = n
 	}
 	return &wholeLayer{m: out, env: env, reserved: need}, t.x0, t.y0, nil
+}
+
+// turnedSpans is the turned picture whole, for BlendOver; t is let go.
+func turnedSpans(t *turner, lk *look) (*spanLayer, error) {
+	defer t.release()
+	defer lk.release()
+	b := image.Rect(0, 0, t.w, t.h)
+	out, err := newSpanLayer(t.env, b)
+	if err != nil {
+		return nil, err
+	}
+	band := rgbaBand{env: t.env}
+	defer band.release()
+	for y := 0; y < b.Max.Y; {
+		r := image.Rect(0, y, b.Max.X, min(b.Max.Y, y+spanRows(b.Dx())*(t.env.Helpers()+1)))
+		m, err := band.get(r)
+		if err == nil {
+			clear(m.Pix[:r.Dy()*m.Stride])
+			t.fill(m)
+			var p image.Image
+			if p, err = lk.of(m, r, true); err == nil {
+				_, err = out.add(p, r)
+			}
+		}
+		if err != nil {
+			out.Close()
+			return nil, err
+		}
+		y = r.Max.Y
+	}
+	return out, nil
 }
 
 func (l *turnedLayer) Bounds() image.Rectangle { return image.Rect(0, 0, l.t.w, l.t.h) }

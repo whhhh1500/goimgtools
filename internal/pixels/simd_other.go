@@ -12,6 +12,7 @@ func undeltaSIMD(row *byte, bpp, n int)            { panic("unreachable") }
 func combineSIMD(dst, a, b *byte, n int, and bool)                  { panic("unreachable") }
 func paintSIMD(px *byte, n int, add uint64, keep uint32) (done int) { panic("unreachable") }
 func overSIMD(dst, src *byte, n int)                                { panic("unreachable") }
+func overNRGBASIMD(dst, src *byte, n int)                           { panic("unreachable") }
 func flattenSIMD(dst, src *byte, n int, ink uint64)                 { panic("unreachable") }
 func reverseSIMD(dst, src *byte, n int)                             { panic("unreachable") }
 func transposeSIMD(dst, src *byte, dstride, sstride, blocks int)    { panic("unreachable") }

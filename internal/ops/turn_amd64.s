@@ -1,0 +1,70 @@
+//go:build !purego
+
+#include "textflag.h"
+
+// ROW16 is the sum over a row of four pixels from R12 on, at the offsets R8
+// to R11, times the weights Y4 to Y7, into Y0.
+#define ROW16 \
+	VPMOVZXBD (R12)(R8*1), X0; \
+	VPMOVZXBD (R12)(R9*1), X1; \
+	VPMOVZXBD (R12)(R10*1), X2; \
+	VPMOVZXBD (R12)(R11*1), X3; \
+	VCVTDQ2PD X0, Y0; \
+	VCVTDQ2PD X1, Y1; \
+	VCVTDQ2PD X2, Y2; \
+	VCVTDQ2PD X3, Y3; \
+	VMULPD Y4, Y0, Y0; \
+	VMULPD Y5, Y1, Y1; \
+	VMULPD Y6, Y2, Y2; \
+	VMULPD Y7, Y3, Y3; \
+	VADDPD Y1, Y0, Y0; \
+	VADDPD Y2, Y0, Y0; \
+	VADDPD Y3, Y0, Y0
+
+// func sum16SIMD(sum *[4]float64, pix *byte, xo, yo *[4]int, wx, wy *[4]float64)
+TEXT ·sum16SIMD(SB), NOSPLIT, $0-48
+	MOVQ sum+0(FP), DI
+	MOVQ pix+8(FP), SI
+	MOVQ xo+16(FP), AX
+	MOVQ yo+24(FP), BX
+	MOVQ wx+32(FP), CX
+	MOVQ wy+40(FP), DX
+	MOVQ (AX), R8
+	MOVQ 8(AX), R9
+	MOVQ 16(AX), R10
+	MOVQ 24(AX), R11
+	VBROADCASTSD (CX), Y4
+	VBROADCASTSD 8(CX), Y5
+	VBROADCASTSD 16(CX), Y6
+	VBROADCASTSD 24(CX), Y7
+
+	MOVQ (BX), R12
+	ADDQ SI, R12
+	ROW16
+	VBROADCASTSD (DX), Y8
+	VMULPD Y8, Y0, Y9
+
+	MOVQ 8(BX), R12
+	ADDQ SI, R12
+	ROW16
+	VBROADCASTSD 8(DX), Y8
+	VMULPD Y8, Y0, Y0
+	VADDPD Y0, Y9, Y9
+
+	MOVQ 16(BX), R12
+	ADDQ SI, R12
+	ROW16
+	VBROADCASTSD 16(DX), Y8
+	VMULPD Y8, Y0, Y0
+	VADDPD Y0, Y9, Y9
+
+	MOVQ 24(BX), R12
+	ADDQ SI, R12
+	ROW16
+	VBROADCASTSD 24(DX), Y8
+	VMULPD Y8, Y0, Y0
+	VADDPD Y0, Y9, Y9
+
+	VMOVUPD Y9, (DI)
+	VZEROUPPER
+	RET

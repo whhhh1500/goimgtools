@@ -101,6 +101,14 @@ func TestBlend(t *testing.T) {
 		Over(got[:4*n], src)
 		same("Over", n, got, want)
 
+		for _, src := range [][]byte{src, b} {
+			got, want = bytes.Clone(a), bytes.Clone(a)
+			draw.Draw(&image.RGBA{Pix: want[:4*n], Stride: 4 * n, Rect: rect}, rect,
+				&image.NRGBA{Pix: src, Stride: 4 * n, Rect: rect}, image.Point{}, draw.Over)
+			OverNRGBA(got[:4*n], src)
+			same("OverNRGBA", n, got, want)
+		}
+
 		got, want = bytes.Clone(a), bytes.Clone(a)
 		for i := 0; i < 4*n; i += 4 {
 			for q := range 3 {
@@ -159,7 +167,8 @@ func TestBlendAll(t *testing.T) {
 				px[4*v], px[4*v+1], px[4*v+2], px[4*v+3] = uint8(v), uint8(v), uint8(v), 255
 				src[4*v], src[4*v+1], src[4*v+2], src[4*v+3] = uint8(c), 0, uint8(v), uint8(a)
 			}
-			over := bytes.Clone(px)
+			over, plain := bytes.Clone(px), bytes.Clone(px)
+			OverNRGBA(plain, src)
 			Paint(px, [3]byte{uint8(c), uint8(c), 0}, uint8(a))
 			Over(over, src)
 			for v := range 256 {
@@ -169,6 +178,9 @@ func TestBlendAll(t *testing.T) {
 				m := uint32(0xffff-a*0x101) * 0x101
 				if w := uint8((uint32(v)*m/0xffff + uint32(c)*0x101) >> 8); over[4*v] != w {
 					t.Fatalf("Over %d at %d over %d: %d, want %d", c, a, v, over[4*v], w)
+				}
+				if w := uint8((uint32(v)*m/0xffff + uint32(c*a*0x101)/0xff) >> 8); plain[4*v] != w {
+					t.Fatalf("OverNRGBA %d at %d over %d: %d, want %d", c, a, v, plain[4*v], w)
 				}
 			}
 			for v := range 256 {

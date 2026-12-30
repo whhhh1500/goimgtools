@@ -329,7 +329,7 @@ func (u *upsampler) convert(m *image.YCbCr, y0, from, to int, out *image.RGBA) {
 	if u.env != nil && n >= 8 {
 		parts = max(1, min(u.env.Helpers()+1, n/4))
 	}
-	for len(u.scratch) < parts {
+	for parts > 1 && len(u.scratch) < parts {
 		u.scratch = append(u.scratch, [2][]byte{make([]byte, len(u.upCb)), make([]byte, len(u.upCr))})
 	}
 	if parts == 1 {

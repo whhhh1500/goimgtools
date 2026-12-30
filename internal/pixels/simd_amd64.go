@@ -52,6 +52,11 @@ func paintSIMD(px *byte, n int, add uint64, keep uint32) (done int)
 //go:noescape
 func overSIMD(dst, src *byte, n int)
 
+// overNRGBASIMD is OverNRGBA of n pixels, a multiple of 8.
+//
+//go:noescape
+func overNRGBASIMD(dst, src *byte, n int)
+
 // flattenSIMD is Flatten of n pixels, a multiple of 8, ink a word a channel.
 //
 //go:noescape

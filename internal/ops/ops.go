@@ -242,6 +242,14 @@ type overlay struct {
 	passYCbCr bool
 	rows      *pipeline.RowReader
 	y         int
+	// piece is what put draws, for draw: a function made for each copy of a
+	// repeated layer took more memory than the layer.
+	piece struct {
+		out, base *image.RGBA
+		in        image.Rectangle
+		off       image.Point // from src coordinates to the layer's
+	}
+	draw func(m image.Image, r image.Rectangle) error
 }
 
 // Overlay draws top over src with its top-left corner at (x, y) relative to
@@ -275,29 +283,69 @@ func OverlayLayer(src pipeline.Source, l Layer, x, y, mode int) (pipeline.Source
 // put draws the part in of the copy of the layer at "at" over base into
 // out, from the rows of the layer it is given.
 func (o *overlay) put(out, base *image.RGBA, in, at image.Rectangle) error {
-	lmin := o.layer.Bounds().Min
-	off := lmin.Sub(at.Min) // from src coordinates to the layer's
-	return o.layer.Rows(in.Min.Y+off.Y, in.Max.Y+off.Y, func(m image.Image, r image.Rectangle) error {
-		part := in.Intersect(image.Rect(in.Min.X, r.Min.Y-off.Y, in.Max.X, r.Max.Y-off.Y))
-		if part.Empty() {
-			return nil
-		}
-		sp := part.Min.Add(off)
-		if o.mode == BlendOver {
-			t, ok := m.(*image.RGBA)
-			if !ok {
-				draw.Draw(out, part, m, sp, draw.Over)
-				return nil
-			}
-			for y := range part.Dy() {
-				i, j := out.PixOffset(part.Min.X, part.Min.Y+y), t.PixOffset(sp.X, sp.Y+y)
-				pixels.Over(out.Pix[i:i+4*part.Dx()], t.Pix[j:j+4*part.Dx()])
-			}
-			return nil
-		}
-		drawBlend(out, base, part, m.(*image.NRGBA), sp, o.mode)
+	p := &o.piece
+	p.out, p.base, p.in, p.off = out, base, in, o.layer.Bounds().Min.Sub(at.Min)
+	if o.draw == nil {
+		o.draw = o.drawRows
+	}
+	return o.layer.Rows(in.Min.Y+p.off.Y, in.Max.Y+p.off.Y, o.draw)
+}
+
+// drawRows draws the rows r of the layer, held in m, where they are in
+// o.piece.
+func (o *overlay) drawRows(m image.Image, r image.Rectangle) error {
+	out, in, off := o.piece.out, o.piece.in, o.piece.off
+	part := in.Intersect(r.Sub(off))
+	if part.Empty() {
 		return nil
-	})
+	}
+	sp := part.Min.Add(off)
+	if o.mode != BlendOver {
+		drawBlend(out, o.piece.base, part, m.(*image.NRGBA), sp, o.mode)
+		return nil
+	}
+	n := 4 * part.Dx()
+	switch t := m.(type) {
+	case *image.RGBA:
+		for y := range part.Dy() {
+			i, j := out.PixOffset(part.Min.X, part.Min.Y+y), t.PixOffset(sp.X, sp.Y+y)
+			pixels.Over(out.Pix[i:i+n], t.Pix[j:j+n])
+		}
+	case *image.NRGBA:
+		for y := range part.Dy() {
+			i, j := out.PixOffset(part.Min.X, part.Min.Y+y), t.PixOffset(sp.X, sp.Y+y)
+			pixels.OverNRGBA(out.Pix[i:i+n], t.Pix[j:j+n])
+		}
+	default:
+		draw.Draw(out, part, m, sp, draw.Over)
+	}
+	return nil
+}
+
+// putAll draws the layer over base into out, which holds the rows r, or
+// each of its copies.
+func (o *overlay) putAll(out, base *image.RGBA, r image.Rectangle) error {
+	if o.stepX == 0 {
+		if in := r.Intersect(o.at); !in.Empty() {
+			return o.put(out, base, in, o.at)
+		}
+		return nil
+	}
+	w, h := o.at.Dx(), o.at.Dy()
+	// The copies whose rows and columns reach into the rows.
+	j0, j1 := floorDiv(r.Min.Y-o.at.Min.Y-h+1+o.stepY-1, o.stepY), floorDiv(r.Max.Y-1-o.at.Min.Y, o.stepY)
+	i0, i1 := floorDiv(r.Min.X-o.at.Min.X-w+1+o.stepX-1, o.stepX), floorDiv(r.Max.X-1-o.at.Min.X, o.stepX)
+	for j := j0; j <= j1; j++ {
+		for i := i0; i <= i1; i++ {
+			at := o.at.Add(image.Pt(i*o.stepX, j*o.stepY))
+			if in := r.Intersect(at); !in.Empty() {
+				if err := o.put(out, base, in, at); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // start fills out with the strip s, or, in a mode that consumes the image
@@ -385,8 +433,19 @@ func floorDiv(a, b int) int {
 
 // PassYCbCr lets the YCbCr strips the overlay does not reach go on as they
 // are, for an encoder that takes YCbCr (the other strips are RGBA, as
-// ever). Without it every strip becomes RGBA.
+// ever). Without it every strip becomes RGBA. The RGBA strips of the source
+// must be the overlay's to draw on, as those of a JPEG decoder after
+// ConvertRows are, and of an overlay over it.
 func (o *overlay) PassYCbCr() { o.passYCbCr = true }
+
+// LargestStrip is what 16 rows of RGBA take, for a stage that copies the
+// strips and gets YCbCr first (see pipeline.Async).
+func (o *overlay) LargestStrip() int {
+	if !o.passYCbCr {
+		return 0
+	}
+	return 4 * 16 * o.src.Bounds().Dx()
+}
 
 func (o *overlay) Env() *pipeline.Env      { return o.env }
 func (o *overlay) Bounds() image.Rectangle { return o.src.Bounds() }
@@ -407,7 +466,7 @@ func (o *overlay) Close() error {
 }
 
 func (o *overlay) Next() (image.Image, error) {
-	if o.passYCbCr && o.stepX == 0 {
+	if o.passYCbCr {
 		return o.nextAligned()
 	}
 	s, err := o.src.Next()
@@ -421,33 +480,7 @@ func (o *overlay) Next() (image.Image, error) {
 		return nil, err
 	}
 	r := s.Bounds()
-	if o.stepX > 0 {
-		out, err := o.band.get(r)
-		if err != nil {
-			return nil, err
-		}
-		base, err := o.start(out, s, r)
-		if err != nil {
-			return nil, err
-		}
-		w, h := o.at.Dx(), o.at.Dy()
-		// The copies whose rows and columns reach into this strip.
-		j0, j1 := floorDiv(r.Min.Y-o.at.Min.Y-h+1+o.stepY-1, o.stepY), floorDiv(r.Max.Y-1-o.at.Min.Y, o.stepY)
-		i0, i1 := floorDiv(r.Min.X-o.at.Min.X-w+1+o.stepX-1, o.stepX), floorDiv(r.Max.X-1-o.at.Min.X, o.stepX)
-		for j := j0; j <= j1; j++ {
-			for i := i0; i <= i1; i++ {
-				at := o.at.Add(image.Pt(i*o.stepX, j*o.stepY))
-				if in := r.Intersect(at); !in.Empty() {
-					if err := o.put(out, base, in, at); err != nil {
-						return nil, fmt.Errorf("overlay: %w", err)
-					}
-				}
-			}
-		}
-		return out, nil
-	}
-	in := r.Intersect(o.at)
-	if in.Empty() && !consumes(o.mode) {
+	if o.stepX == 0 && r.Intersect(o.at).Empty() && !consumes(o.mode) {
 		if _, ok := s.(*image.RGBA); ok {
 			return s, nil
 		}
@@ -460,20 +493,17 @@ func (o *overlay) Next() (image.Image, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !in.Empty() {
-		if err := o.put(out, base, in, o.at); err != nil {
-			return nil, fmt.Errorf("overlay: %w", err)
-		}
+	if err := o.putAll(out, base, r); err != nil {
+		return nil, fmt.Errorf("overlay: %w", err)
 	}
 	return out, nil
 }
 
 // nextAligned is Next for PassYCbCr: a strip the overlay does not reach
 // goes on as it is when it is YCbCr, or RGBA in bands of 16 rows from the
-// top; other rows are put together in such bands, the overlay drawn on
-// them, so that an encoder working in bands of 16 rows takes them as they
-// are instead of copying them once more. The overlay draws straight on
-// the band of an overlay before it.
+// top. On such RGBA bands the overlay is drawn where they are; other rows
+// are first put together in one, so that an encoder working in bands of 16
+// rows takes them as they are instead of copying them once more.
 func (o *overlay) nextAligned() (image.Image, error) {
 	b := o.src.Bounds()
 	if o.rows == nil {
@@ -500,7 +530,7 @@ func (o *overlay) nextAligned() (image.Image, error) {
 	y1 := min(b.Min.Y+((y0-b.Min.Y)/16+1)*16, b.Max.Y)
 	aligned := sb.Min.Y == y0 && ((sb.Max.Y-b.Min.Y)%16 == 0 || sb.Max.Y == b.Max.Y)
 	clears := consumes(o.mode)
-	if sb.Min.Y == y0 && sb.Intersect(o.at).Empty() && !clears {
+	if o.stepX == 0 && sb.Min.Y == y0 && sb.Intersect(o.at).Empty() && !clears {
 		_, isYCbCr := s.(*image.YCbCr)
 		if _, isRGBA := s.(*image.RGBA); isYCbCr || isRGBA && aligned {
 			o.y = sb.Max.Y
@@ -509,8 +539,11 @@ func (o *overlay) nextAligned() (image.Image, error) {
 	}
 	r := image.Rect(b.Min.X, y0, b.Max.X, y1)
 	var out *image.RGBA
-	if prev, ok := o.src.(*overlay); ok && !clears && sb.Min.Y == y0 && sb.Max.Y == y1 && prev.owns(s) {
-		out = s.(*image.RGBA) // the band of the overlay before, drawn on where it is
+	if m, ok := s.(*image.RGBA); ok && (y0-b.Min.Y)%16 == 0 && sb.Max.Y >= y1 {
+		// Its next rows, 16 at a time however many it has: the stage after
+		// may copy what it is given.
+		i := (y0 - sb.Min.Y) * m.Stride
+		out = &image.RGBA{Pix: m.Pix[i : i+(y1-y0)*m.Stride], Stride: m.Stride, Rect: r}
 	} else {
 		if out, err = o.band.get(r); err != nil {
 			return nil, err
@@ -532,17 +565,9 @@ func (o *overlay) nextAligned() (image.Image, error) {
 			return nil, err
 		}
 	}
-	if in := r.Intersect(o.at); !in.Empty() {
-		if err := o.put(out, base, in, o.at); err != nil {
-			return nil, fmt.Errorf("overlay: %w", err)
-		}
+	if err := o.putAll(out, base, r); err != nil {
+		return nil, fmt.Errorf("overlay: %w", err)
 	}
 	o.y = y1
 	return out, nil
-}
-
-// owns reports whether m is the band o hands out.
-func (o *overlay) owns(m image.Image) bool {
-	p, ok := m.(*image.RGBA)
-	return ok && o.band.band != nil && len(p.Pix) > 0 && &p.Pix[0] == &o.band.band.Pix[0]
 }

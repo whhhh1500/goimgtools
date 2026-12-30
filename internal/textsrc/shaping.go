@@ -590,5 +590,5 @@ func (s *source) drawGlyph(dst draw.Image, src image.Image, fi int, id sfnt.Glyp
 		}
 	}
 	r.Draw(&s.gmask, s.gmask.Bounds(), image.Opaque, image.Point{})
-	draw.DrawMask(dst, dr, src, image.Point{}, &s.gmask, image.Point{}, draw.Over)
+	s.glyph(dst, dr, src, &s.gmask, image.Point{})
 }

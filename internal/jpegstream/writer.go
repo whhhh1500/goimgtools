@@ -977,6 +977,7 @@ func (e *encoder) quantBlocks(src pipeline.Source, first image.Image, sink func(
 		order    []*qblock
 		dcList   []dcChoice
 		scratch  dcScratch
+		temps    []unitTemp // one a part, kept from band to band
 	)
 	if e.trellis {
 		for q := range tt {
@@ -992,15 +993,21 @@ func (e *encoder) quantBlocks(src pipeline.Source, first image.Image, sink func(
 				return err
 			}
 			reserved = need
-			buf, comps, dcs = make([]qblock, n), make([]int8, n), make([]dcChoice, n)
+			buf, comps = make([]qblock, n), make([]int8, n)
+			if e.trellis {
+				dcs = make([]dcChoice, n)
+			}
 		}
 		parts := min(ways, max(1, c.units/16))
+		if len(temps) < parts {
+			temps = make([]unitTemp, parts)
+		}
 		env.Parallel(parts, func(p int) {
-			var t unitTemp
+			t := &temps[p]
 			lo, hi := p*c.units/parts, (p+1)*c.units/parts
 			for u := lo; u < hi; u++ {
 				k := u * c.perUnit
-				c.unit(u, &t, func(b *block, comp int) {
+				c.unit(u, t, func(b *block, comp int) {
 					q := quantIndex((comp + 1) / 2)
 					switch {
 					case b == nil:

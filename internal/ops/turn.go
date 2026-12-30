@@ -322,7 +322,7 @@ func (t *turner) scaledRows(dst *image.RGBA, lo, hi int) {
 	sw, sh := m.Rect.Dx(), m.Rect.Dy()
 	maxX, maxY := float64(sw-1), float64(sh-1)
 	var xo, yo [4]int
-	var wx, wy [4]float64
+	var wx, wy, sum [4]float64
 	for Y := lo; Y < hi; Y++ {
 		dy := float64(Y) + t.ay
 		// A pixel X along: (u, v) in the overlay's scaled pixels.
@@ -359,33 +359,44 @@ func (t *turner) scaledRows(dst *image.RGBA, lo, hi int) {
 				xo[i] = 4 * min(max(ix+i, 0), sw-1)
 				yo[i] = m.Stride * min(max(iy+i, 0), sh-1)
 			}
-			var pr, pg, pb, pa float64
-			for j := range 4 {
-				row := m.Pix[yo[j]:]
-				var r, g, b, a float64
-				for i := range 4 {
-					p := row[xo[i]:][:4]
-					w := wx[i]
-					r += float64(w * float64(p[0]))
-					g += float64(w * float64(p[1]))
-					b += float64(w * float64(p[2]))
-					a += float64(w * float64(p[3]))
-				}
-				w := wy[j]
-				pr += float64(w * r)
-				pg += float64(w * g)
-				pb += float64(w * b)
-				pa += float64(w * a)
+			if useWindowSIMD {
+				sum16SIMD(&sum, &m.Pix[0], &xo, &yo, &wx, &wy)
+			} else {
+				sum16(&sum, m.Pix, &xo, &yo, &wx, &wy)
 			}
 			// Premultiplied: no colour above alpha.
-			pa = min(max(pa, 0), 255)
-			pr, pg, pb = min(max(pr, 0), pa), min(max(pg, 0), pa), min(max(pb, 0), pa)
+			pa := min(max(sum[3], 0), 255)
+			pr, pg, pb := min(max(sum[0], 0), pa), min(max(sum[1], 0), pa), min(max(sum[2], 0), pa)
 			dst.Pix[d+0] = uint8(float64(pr*cover) + 0.5)
 			dst.Pix[d+1] = uint8(float64(pg*cover) + 0.5)
 			dst.Pix[d+2] = uint8(float64(pb*cover) + 0.5)
 			dst.Pix[d+3] = uint8(float64(pa*cover) + 0.5)
 		}
 	}
+}
+
+// sum16 sums, a channel at a time, the 4 × 4 pixels of pix at the offsets xo
+// in the rows from yo on, by the weights wx across and wy down.
+func sum16(sum *[4]float64, pix []uint8, xo, yo *[4]int, wx, wy *[4]float64) {
+	var pr, pg, pb, pa float64
+	for j := range 4 {
+		row := pix[yo[j]:]
+		var r, g, b, a float64
+		for i := range 4 {
+			p := row[xo[i]:][:4]
+			w := wx[i]
+			r += float64(w * float64(p[0]))
+			g += float64(w * float64(p[1]))
+			b += float64(w * float64(p[2]))
+			a += float64(w * float64(p[3]))
+		}
+		w := wy[j]
+		pr += float64(w * r)
+		pg += float64(w * g)
+		pb += float64(w * b)
+		pa += float64(w * a)
+	}
+	*sum = [4]float64{pr, pg, pb, pa}
 }
 
 // near narrows [x0, x1) to the x at which a+x·k lies within the overlay,

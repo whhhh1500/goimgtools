@@ -70,6 +70,9 @@ func TestConvertRows(t *testing.T) {
 						}
 						switch m := m.(type) {
 						case *image.RGBA:
+							if ok && (b.Min.Y%16 != 0 || b.Max.Y%16 != 0 && b.Max.Y != h) {
+								t.Fatalf("%s k%d h%d %v: RGBA strip %v is not cut at 16 rows", name, k, helpers, rows, b)
+							}
 							p := plain.(*image.RGBA)
 							for y := b.Min.Y; y < b.Max.Y; y++ {
 								if !bytes.Equal(m.Pix[m.PixOffset(b.Min.X, y):][:4*b.Dx()], p.Pix[p.PixOffset(b.Min.X, y):][:4*b.Dx()]) {

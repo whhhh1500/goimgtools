@@ -180,7 +180,11 @@ type stream struct {
 	// of the band before that waited for its chroma.
 	rgbRows [][2]int
 	pending image.Image
-	up      *upsampler // the conversion of YCbCr to RGB
+	// filled is how many rows of the next RGBA strip are in rgba already:
+	// with ConvertRows the strips begin and end at multiples of 16 rows,
+	// and one waits for the band after when its last row does.
+	filled int
+	up     *upsampler // the conversion of YCbCr to RGB
 	// The band decoded and being converted, a few rows at a time: its
 	// first row, its rows, the rows of the image it gives, the next of
 	// them to convert.
@@ -330,12 +334,28 @@ func (s *stream) allocBand() {
 }
 
 // chunkRows is how many RGBA rows a strip has at most: 8, or with helpers,
-// who share out the converting, a whole band and the row held back.
+// who share out the converting, a whole band and the row held back. With
+// ConvertRows, 16, the encoder's bands, or a unit of those.
 func (s *stream) chunkRows() int {
-	if s.env.Helpers() > 0 {
+	switch helpers := s.env.Helpers() > 0; {
+	case s.rgbRows != nil && helpers:
+		return s.unitRows()
+	case s.rgbRows != nil:
+		return 16
+	case helpers:
 		return (8*s.d.maxV>>s.d.scale)*s.k + 1
 	}
 	return 8
+}
+
+// unitRows is the fewest rows that are whole bands and a multiple of 16.
+func (s *stream) unitRows() int {
+	bandRows := (8 * s.d.maxV >> s.d.scale) * s.k
+	unit := bandRows
+	for unit%16 != 0 {
+		unit += bandRows
+	}
+	return unit
 }
 
 // converts reports whether the strips of a three-component image are
@@ -364,21 +384,21 @@ func (s *stream) KeepYCbCr() {
 // YCbCr: the bands the rows are in are converted as ever, the rest not.
 // Each call adds rows. The rows are widened to whole units of the band's
 // height and 16 rows (the encoder's), so that no such unit is part RGBA
-// and part YCbCr. It must be called before the first Next; false when the
-// image is not converted from YCbCr (gray, RGB, CMYK) or shrunk on load,
-// or decoding has started.
+// and part YCbCr. The RGBA strips begin at a multiple of 16 rows and end at
+// one or with the image, and are the consumer's to draw on until the next
+// Next. It must be called before the first Next; false when the image is
+// not converted from YCbCr (gray, RGB, CMYK) or shrunk on load, decoding
+// has started, or the memory limit does not allow the strips.
 func (s *stream) ConvertRows(y0, y1 int) bool {
 	if s.started || !s.converts() || s.d.isRGB() || s.d.scale != 0 {
 		return false
 	}
 	if s.rgbRows == nil {
-		s.rgbRows = [][2]int{}
-		if mcuRows := 8 * s.d.maxV; mcuRows*s.k%16 != 0 {
-			s.even = true
-			if s.planBand() != nil {
-				s.even = false
-				s.planBand()
-			}
+		s.rgbRows, s.even = [][2]int{}, true
+		if s.planBand() != nil {
+			s.rgbRows, s.even = nil, false
+			s.planBand()
+			return false
 		}
 	}
 	if y0 < y1 {
@@ -390,11 +410,7 @@ func (s *stream) ConvertRows(y0, y1 int) bool {
 // wantsRGB reports whether the band of rows r is to be converted (see
 // ConvertRows).
 func (s *stream) wantsRGB(r image.Rectangle) bool {
-	bandRows := (8 * s.d.maxV >> s.d.scale) * s.k
-	unit := bandRows
-	for unit%16 != 0 {
-		unit += bandRows
-	}
+	unit := s.unitRows()
 	for _, rr := range s.rgbRows {
 		lo, hi := rr[0]/unit*unit, (rr[1]+unit-1)/unit*unit
 		if lo < r.Max.Y && r.Min.Y < hi {
@@ -405,25 +421,29 @@ func (s *stream) wantsRGB(r image.Rectangle) bool {
 }
 
 // rawBand hands out the band of rows r as YCbCr. When the band before was
-// converted, its last row is still held for this band's chroma: that row
-// comes first, converted, and the band after it.
+// converted, its last row is still held for this band's chroma: the strip
+// that waits for that row comes first, and the band after it.
 func (s *stream) rawBand(r image.Rectangle) image.Image {
 	d := s.d
 	_, h := s.size()
 	band := s.finishBand(r)
-	var row image.Image
 	if s.up.held {
 		s.up.held = false
-		s.up.convert(d.img3, r.Min.Y, r.Min.Y-1, r.Min.Y, s.rgba)
-		row = &image.RGBA{Pix: s.rgba.Pix[:s.rgba.Stride], Stride: s.rgba.Stride, Rect: image.Rect(0, r.Min.Y-1, r.Dx(), r.Min.Y)}
+		s.up.convert(d.img3, r.Min.Y, r.Min.Y-1, r.Min.Y, s.rgbaFrom(s.filled))
+		s.filled++
 	}
 	// A converted band after this one needs its last chroma row.
 	s.up.holdChroma(d.img3, r.Min.Y, r.Max.Y, r.Max.Y == h)
-	if row != nil {
-		s.pending = band
-		return row
+	if n := s.filled; n > 0 {
+		s.filled, s.pending = 0, band
+		return &image.RGBA{Pix: s.rgba.Pix[:n*s.rgba.Stride], Stride: s.rgba.Stride, Rect: image.Rect(0, r.Min.Y-n, r.Dx(), r.Min.Y)}
 	}
 	return band
+}
+
+// rgbaFrom is the rows of rgba from row y on.
+func (s *stream) rgbaFrom(y int) *image.RGBA {
+	return &image.RGBA{Pix: s.rgba.Pix[y*s.rgba.Stride:], Stride: s.rgba.Stride, Rect: image.Rect(0, y, s.rgba.Rect.Dx(), s.rgba.Rect.Dy())}
 }
 
 // size is the size of the image as decoded.
@@ -791,7 +811,9 @@ func (s *stream) Next() (image.Image, error) {
 		return m, nil
 	}
 	if s.converting {
-		return s.nextChunk(), nil
+		if m := s.nextChunk(); m != nil {
+			return m, nil
+		}
 	}
 	if s.done {
 		return nil, io.EOF
@@ -882,22 +904,31 @@ func (s *stream) next() (image.Image, error) {
 			}
 			return s.next()
 		}
-		return s.nextChunk(), nil
+		if m := s.nextChunk(); m != nil {
+			return m, nil
+		}
+		return s.next()
 	}
 	return s.finishBand(r), nil
 }
 
 // nextChunk converts the next rows of the band into an RGBA strip; after
-// the last, it keeps what the next band needs.
+// the last, it keeps what the next band needs. It returns nil when the strip
+// waits for rows of that band (see filled).
 func (s *stream) nextChunk() image.Image {
-	to := min(s.pos+s.rgba.Rect.Dy(), s.convTo)
-	s.up.convert(s.d.img3, s.bandY0, s.pos, to, s.rgba)
-	r := image.Rect(0, s.pos, s.rgba.Rect.Dx(), to)
-	s.pos = to
+	from := s.pos - s.filled // the strip's first row
+	to := min(from+s.rgba.Rect.Dy(), s.convTo)
+	s.up.convert(s.d.img3, s.bandY0, s.pos, to, s.rgbaFrom(s.filled))
+	r := image.Rect(0, from, s.rgba.Rect.Dx(), to)
+	s.pos, s.filled = to, 0
+	_, h := s.size()
 	if s.pos == s.convTo {
-		_, h := s.size()
 		s.up.hold(s.d.img3, s.bandY0, s.bandY1, s.bandY1 == h)
 		s.converting = false
+	}
+	if s.rgbRows != nil && r.Dy() < s.rgba.Rect.Dy() && to < h {
+		s.filled = r.Dy()
+		return nil
 	}
 	return &image.RGBA{Pix: s.rgba.Pix[:r.Dy()*s.rgba.Stride], Stride: s.rgba.Stride, Rect: r}
 }

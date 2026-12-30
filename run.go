@@ -318,7 +318,13 @@ func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, 
 	if (top || sizeOnly) && m.ctx != nil {
 		src = cancelable{src, m.ctx}
 	}
-	if top && m.threadCount() >= 2 {
+	var late *lateSource
+	if n := m.threadCount(); top && n > 2 && r.rgbRows != nil {
+		// Overlays alone: whether they take enough work for a core of
+		// their own is known once they are set up, below.
+		late = &lateSource{src}
+		src = late
+	} else if top && n >= 2 {
 		src = pipeline.Async(src)
 	}
 	func() {
@@ -331,6 +337,9 @@ func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, 
 		}()
 		src, err = applyOps(m.chain, src, r, pre)
 	}()
+	if late != nil && err == nil && r.overlayWork {
+		late.Source = pipeline.Async(late.Source)
+	}
 	if err != nil {
 		src.Close()
 		f.Close()
@@ -466,6 +475,14 @@ func onBlack(src pipeline.Source) (black pipeline.Source, done func()) {
 	black = ops.Flatten(keepOpen{src}, color.Black)
 	return black, func() { black.Close() }
 }
+
+// lateSource stands for a source that may be put behind another stage until
+// its first strip is asked for.
+type lateSource struct{ pipeline.Source }
+
+func (l *lateSource) Env() *pipeline.Env { return pipeline.EnvOf(l.Source) }
+
+func (l *lateSource) Opaque() bool { return pipeline.IsOpaque(l.Source) }
 
 // readOnce is the source an encoder reads. Once its last strip has been
 // read it closes the stages it comes from: an encoder that goes on then (one

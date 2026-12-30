@@ -28,6 +28,7 @@ import (
 
 	"golang.org/x/image/draw"
 
+	"github.com/whhhh1500/goimgtools/internal/pixels"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
@@ -481,6 +482,9 @@ func newScaler(src pipeline.Source, dw, dh int, q *draw.Kernel, ew, eh float64, 
 		bpp *= 2
 	}
 	s.n = pipeline.StripRows(int64(dw)*bpp, dh)
+	if s.env.Helpers() == 0 {
+		s.n = pixels.FewRows(s.n, int64(dw)*bpp)
+	}
 
 	// Weight tables: 16 bytes per contribution, 32 per destination column/row.
 	kw := func(d, sdim int) int64 {

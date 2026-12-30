@@ -428,7 +428,11 @@ func Open(r io.Reader, env *pipeline.Env) (pipeline.Source, error) {
 		return nil, UnsupportedError("dimension overflow")
 	}
 	proto := s.newImage(image.Rect(0, 0, 1, 1))
-	s.n = pipeline.StripRows(pipeline.BandBytes(proto, image.Rect(0, 0, d.width, 1)), d.height)
+	rowBytes := pipeline.BandBytes(proto, image.Rect(0, 0, d.width, 1))
+	s.n = pipeline.StripRows(rowBytes, d.height)
+	if env.Helpers() == 0 || rowBytes*int64(d.height) <= 1<<20 {
+		s.n = pixels.FewRows(s.n, rowBytes)
+	}
 	full := image.Rect(0, 0, d.width, s.n)
 	need := pipeline.BandBytes(proto, full) + 2*rowSize + inflate.Size
 	if d.interlace == itAdam7 {
