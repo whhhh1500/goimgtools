@@ -17,6 +17,16 @@ import (
 // its share of the limit) while its texture is measured, and played back.
 func Watermark(src pipeline.Source, payload []byte, k watermark.Key, o watermark.Options) (pipeline.Source, error) {
 	b := src.Bounds()
+	if o.Kind == watermark.Fast {
+		f, err := newFastMark(src, payload, k, o.Strength)
+		if err != nil {
+			return nil, err
+		}
+		if src.ColorModel() == color.GrayModel || src.ColorModel() == color.Gray16Model {
+			return Grayscale(f), nil
+		}
+		return f, nil
+	}
 	if _, err := watermark.NewMarker(payload, k, o, b.Dx(), b.Dy()); err != nil {
 		return nil, err
 	}

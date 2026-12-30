@@ -26,6 +26,13 @@ const (
 	// them. Its chips are larger and it is stronger, at the cost of a
 	// faint texture that can be seen up close in flat areas.
 	WatermarkScreen
+	// WatermarkFast is a mark that is read quickly and in little memory
+	// (inspect.ReadWatermarkFast), whatever the picture's size: its tiles
+	// are of 128 pixels in every picture, so that the reader need not look
+	// for their size and angle. It survives saving again as JPEG or WebP
+	// and cropping, not resizing or turning; it is as visible as
+	// WatermarkBlind.
+	WatermarkFast
 )
 
 // MaxWatermarkBytes is the most bytes an invisible watermark carries.
@@ -34,7 +41,8 @@ const MaxWatermarkBytes = watermark.MaxPayload
 // InvisibleWatermarkOptions are the optional settings of
 // InvisibleWatermark.
 type InvisibleWatermarkOptions struct {
-	// Kind is WatermarkBlind (the default) or WatermarkScreen.
+	// Kind is WatermarkBlind (the default), WatermarkScreen or
+	// WatermarkFast.
 	Kind WatermarkKind
 	// Key is the secret the mark is made with: only the same key finds
 	// it and reads it, and a mark cannot be forged without it. The
@@ -50,14 +58,16 @@ type InvisibleWatermarkOptions struct {
 	// the picture still carries a whole mark (a crop must keep about two
 	// repeats each way), and the mark's details are finer, so that a
 	// picture reduced much more is harder to read (each detail is at least
-	// 2 pixels, 3 for WatermarkScreen).
+	// 2 pixels, 3 for WatermarkScreen). WatermarkFast has none to set:
+	// leave it 0.
 	Density float64
 }
 
 // InvisibleWatermark hides mark (1 to MaxWatermarkBytes bytes: a user ID,
 // a serial number) in the picture, invisibly, to be read back with
-// inspect.ReadWatermark and the same key, without the original. Fewer
-// bytes are read back from more damaged copies.
+// inspect.ReadWatermark (or, for WatermarkFast, inspect.ReadWatermarkFast)
+// and the same key, without the original. Fewer bytes are read back from
+// more damaged copies.
 //
 // The mark is a tile repeated over the picture's brightness: chips of a
 // few pixels carrying the bytes (with a convolutional code and a CRC of
@@ -77,12 +87,14 @@ func (m *Image) InvisibleWatermark(mark []byte, opts ...InvisibleWatermarkOption
 	switch {
 	case len(mark) < 1 || len(mark) > MaxWatermarkBytes:
 		return m.fail(fmt.Errorf("goimgtools: InvisibleWatermark takes 1 to %d bytes, got %d", MaxWatermarkBytes, len(mark)))
-	case o.Kind != WatermarkBlind && o.Kind != WatermarkScreen:
+	case o.Kind != WatermarkBlind && o.Kind != WatermarkScreen && o.Kind != WatermarkFast:
 		return m.fail(fmt.Errorf("goimgtools: unknown WatermarkKind %d", o.Kind))
 	case o.Strength != 0 && !(o.Strength > 0 && o.Strength <= 16):
 		return m.fail(errors.New("goimgtools: InvisibleWatermark Strength must be above 0 and at most 16"))
 	case o.Density != 0 && !(o.Density >= 1 && o.Density <= watermark.MaxDensity):
 		return m.fail(errors.New("goimgtools: InvisibleWatermark Density must be 1 to 16"))
+	case o.Density != 0 && o.Kind == WatermarkFast:
+		return m.fail(errors.New("goimgtools: InvisibleWatermark Density is not for WatermarkFast, whose tiles are of one size"))
 	}
 	return m.add(invisibleWatermarkOp{mark: append([]byte(nil), mark...), o: o})
 }

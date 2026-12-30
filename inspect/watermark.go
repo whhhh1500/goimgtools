@@ -15,9 +15,9 @@ import (
 // ReadWatermark looks for a mark hidden with Image.InvisibleWatermark and
 // the same key, and returns its bytes; false when there is none, or it is
 // too damaged to read. What is returned is practically never a wrong mark:
-// each of the six thousand or so readings a search tries at most is checked
-// against a 32-bit CRC of the key and the bytes (about one chance in seven
-// hundred thousand for a picture without a mark). The original is not
+// each of the seven and a half thousand or so readings a search tries at most
+// is checked against a 32-bit CRC of the key and the bytes (about one chance
+// in half a million for a picture without a mark). The original is not
 // needed.
 //
 // The picture may have been saved again, resized, cropped (it must keep
@@ -26,16 +26,19 @@ import (
 // WatermarkScreen, photographed off a screen: the mark's own reference
 // tells its size and angle, and where its tiles start, region by region
 // for a photograph's perspective.
-// Crop a photograph to the screen first for the best chance.
+// Crop a photograph to the screen first for the best chance. A mark of
+// WatermarkFast, which survives less, is looked for too, but only after the
+// others: where every mark is of that kind, ReadWatermarkFast is far quicker
+// and takes far less memory.
 //
 // A picture larger than 1024 pixels on its shorter side (or 2048 on its
-// longer) is reduced first. For one of that size the search takes under a
-// second when the mark is there (five or six when it is not, or is badly
-// damaged: more ways are tried, in more places, and a picture in colour is
-// read again with its brightness less what its colour explains) and, the
-// program included, about 58MB at its peak, mark or none. It shares its
-// work with the cores img may use (Threads, SetDefaultThreads), finding the
-// same: with 8, about 0.5 and 2 seconds, and up to 80MB.
+// longer) is reduced first. For one of 3000 x 2000 the search takes about
+// 0.2 seconds when the mark is there (one when it is not, or longer where it
+// is badly damaged: more ways are tried, in more places, and a picture in
+// colour is read again with its brightness less what its colour explains)
+// and, the program included, 43MB at its peak, 49MB without a mark. It
+// shares its work with the cores img may use (Threads, SetDefaultThreads),
+// finding the same: with 8, about 0.14 and 0.43 seconds, and up to 64MB.
 // The operations of img, if it has any, are run first.
 func ReadWatermark(img *goimgtools.Image, key string) ([]byte, bool, error) {
 	if img == nil {
@@ -117,6 +120,15 @@ func ReadWatermark(img *goimgtools.Image, key string) ([]byte, bool, error) {
 		return payload, found, colour, nil
 	}
 	payload, ok, colour, err := pass(false)
+	if err != nil || ok {
+		return payload, ok, err
+	}
+	// A fast mark, in the picture's own size; not where the limit leaves no
+	// room for it.
+	payload, ok, err = readFast(img, key)
+	if errors.Is(err, goimgtools.ErrMemoryLimit) {
+		payload, ok, err = nil, false, nil
+	}
 	if err != nil || ok || !colour {
 		return payload, ok, err
 	}
@@ -130,6 +142,100 @@ func ReadWatermark(img *goimgtools.Image, key string) ([]byte, bool, error) {
 	debug.FreeOSMemory()
 	payload, ok, _, err = pass(true)
 	return payload, ok, err
+}
+
+// ReadWatermarkFast looks for a mark hidden with Image.InvisibleWatermark,
+// the kind WatermarkFast and the same key, and returns its bytes; false when
+// there is none, or it is too damaged to read. It takes less than a tenth of
+// ReadWatermark's time: the picture is read from the top only as far as it
+// needs, at most 12 pieces of 256 x 256 pixels (four side by side) of its
+// first 768 rows or, where it is narrower, further down; the rest is not
+// decoded, so damage there is not reported. It holds about 1MB, however
+// large the picture.
+//
+// The picture may have been saved again as JPEG or WebP and cropped (to about
+// 300 x 300 pixels, less where it was not compressed), but not resized or
+// turned. What is returned is practically never a wrong mark (about one
+// chance in three million for a picture without a mark; see ReadWatermark).
+// The operations of img, if it has any, are run first.
+func ReadWatermarkFast(img *goimgtools.Image, key string) ([]byte, bool, error) {
+	if img == nil {
+		return nil, false, errors.New("goimgtools/inspect: ReadWatermarkFast needs an image")
+	}
+	return readFast(img, key)
+}
+
+func readFast(img *goimgtools.Image, key string) ([]byte, bool, error) {
+	src, err := img.Clone().Stream(nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer src.Close()
+	b := src.Bounds()
+	if b.Dx() < 32 || b.Dy() < 32 {
+		return nil, false, nil
+	}
+	budget := pipeline.EnvOf(src).Budget
+	if err := budget.Reserve(watermark.FastReaderBytes, "pieces of the picture (ReadWatermarkFast)"); err != nil {
+		return nil, false, err
+	}
+	defer budget.Release(watermark.FastReaderBytes)
+	r := watermark.NewFastReader(watermark.NewKey(key), b.Dx(), b.Dy())
+	for {
+		strip, err := src.Next()
+		if err == io.EOF {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		for y := strip.Bounds().Min.Y; y < strip.Bounds().Max.Y; y++ {
+			for i := range r.Windows() {
+				x, to := r.Piece(i)
+				luma8(to, strip, b.Min.X+x, y)
+			}
+			if payload, found, more := r.Next(); found || !more {
+				return payload, found, nil
+			}
+		}
+	}
+}
+
+// luma8 writes the brightness, as luma has it, of the pixels of pic from (x,
+// y) on to to.
+func luma8(to []uint8, pic image.Image, x, y int) {
+	of := func(r, g, b uint32) uint8 { return uint8((19595*r + 38470*g + 7471*b + 1<<15) >> 16) }
+	switch p := pic.(type) {
+	case *image.NRGBA:
+		px := p.Pix[p.PixOffset(x, y):][:4*len(to)]
+		for i := range to {
+			q := px[4*i : 4*i+3 : 4*i+3]
+			to[i] = of(uint32(q[0]), uint32(q[1]), uint32(q[2]))
+		}
+		return
+	case *image.RGBA:
+		px := p.Pix[p.PixOffset(x, y):][:4*len(to)]
+		for i := range to {
+			q := px[4*i : 4*i+4 : 4*i+4]
+			r, g, b, a := uint32(q[0]), uint32(q[1]), uint32(q[2]), uint32(q[3])
+			if a > 0 && a < 255 {
+				// Back to the colours as they are.
+				r, g, b = min(255, r*255/a), min(255, g*255/a), min(255, b*255/a)
+			}
+			to[i] = of(r, g, b)
+		}
+		return
+	case *image.Gray:
+		copy(to, p.Pix[p.PixOffset(x, y):][:len(to)])
+		return
+	}
+	for i := range to {
+		r, g, b, a := pic.At(x+i, y).RGBA()
+		if a > 0 && a < 0xffff {
+			r, g, b = r*0xffff/a, g*0xffff/a, b*0xffff/a
+		}
+		to[i] = of(min(r, 0xffff)>>8, min(g, 0xffff)>>8, min(b, 0xffff)>>8)
+	}
 }
 
 // luma writes the brightness of each pixel of pic, 0 to 255, of the

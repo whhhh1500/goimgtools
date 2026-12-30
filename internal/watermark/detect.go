@@ -352,7 +352,7 @@ type detector struct {
 	fftCol []complex64
 	// Scratch of decode: foldWeighed's sums and the trellis.
 	wSum  [][2]float64
-	trel  *trellis
+	trel  *trellis[float64]
 	class []uint8  // see classOf
 	par   Parallel // nil: one thing at a time
 	// The scratch the workers of one reading take turns with (see worker).
@@ -368,7 +368,7 @@ type scratch struct {
 	corrNext int
 	fftCol   []complex64
 	wSum     [][2]float64
-	trel     *trellis
+	trel     *trellis[float64]
 }
 
 // scratchPool holds the scratch no worker is using (nil: none is kept).
@@ -697,8 +697,14 @@ func (s *whitener) load(f *blocks, by, c int) {
 		}
 	}
 	mean[0], mean[1] = float64(mean[0]/n), float64(mean[1]/n)
+	s.spectra(&mean, f)
+}
+
+// spectra is load from the blocks taken (s.blk) and their means on.
+func (s *whitener) spectra(mean *[2]float64, f *blocks) {
+	const bs = localBlock
 	if useSIMD {
-		shapeSIMD(&s.a[0], &s.blk, &mean, &f.win)
+		shapeSIMD(&s.a[0], &s.blk, mean, &f.win)
 	} else {
 		for j := range bs {
 			for i := range bs {

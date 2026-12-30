@@ -124,3 +124,13 @@ func slide64SIMD(out, sums, in, gone *float64, by float64, n int)
 //
 //go:noescape
 func cmulSIMD(a, b *complex64, n int)
+
+// fastMarkSIMD is fastAmp.run for n pixels, a multiple of 8.
+//
+//go:noescape
+func fastMarkSIMD(dst, src *byte, sum, lo, hi *uint16, sum2 *uint32, f *float32, a *fastAmp, n int)
+
+// swapSIMD is FastPart.swap for n columns, a multiple of 8.
+//
+//go:noescape
+func swapSIMD(sum, lo, hi *uint16, sum2 *uint32, old, in *byte, n int)

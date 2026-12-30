@@ -43,8 +43,15 @@ func TestMark(t *testing.T) {
 	if stdout, _, _ := cli("readmark", "-key", "other", out); !strings.Contains(stdout, "no mark") {
 		t.Errorf("readmark with another key: %s", stdout)
 	}
+	if _, stderr, err := cli("-mark", "user 43", "-mark-key", "k", "-mark-kind", "fast", "-quality", "85", in, out); err != nil {
+		t.Fatalf("%v: %s", err, stderr)
+	}
+	if stdout, _, err := cli("readmark", "-key", "k", "-fast", out, plain); err != nil || !strings.Contains(stdout, out+`: "user 43"`) || !strings.Contains(stdout, plain+": no mark") {
+		t.Errorf("readmark -fast: %v\n%s", err, stdout)
+	}
 	for _, args := range [][]string{
 		{"-mark", "x", "-mark-kind", "loud", in, out},
+		{"-mark", "x", "-mark-kind", "fast", "-mark-density", "4", in, out},
 		{"-mark", strings.Repeat("x", 33), in, out},
 		{"-mark", "x", "-mark-strength", "-1", in, out},
 		{"-mark", "x", "-mark-density", "40", in, out},

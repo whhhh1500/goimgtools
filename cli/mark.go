@@ -17,9 +17,10 @@ func readMark(args []string, stdout, stderr io.Writer) error {
 	fl := flag.NewFlagSet("goimgtools readmark", flag.ContinueOnError)
 	fl.SetOutput(stderr)
 	key := fl.String("key", "", "the `key` the mark was made with (-mark-key)")
+	fast := fl.Bool("fast", false, "look only for marks of -mark-kind fast, in the first rows of the image: many times quicker")
 	asHex := fl.Bool("hex", false, "print the mark's bytes in hexadecimal")
 	fl.Usage = func() {
-		fmt.Fprint(stderr, "usage: goimgtools readmark [-key key] [-hex] file...\n\nPrints the invisible mark hidden in each image with -mark and the same\n-mark-key, or \"no mark\". The image may have been saved again, resized,\ncropped, turned, screenshotted or, for -mark-kind screen, photographed off a\nscreen (crop the photograph to the screen first). A mark that is printed is\nthe one that was hidden, but for about one chance in seven hundred thousand:\na check of the key and the bytes sees to that.\n\n")
+		fmt.Fprint(stderr, "usage: goimgtools readmark [-key key] [-fast] [-hex] file...\n\nPrints the invisible mark hidden in each image with -mark and the same\n-mark-key, or \"no mark\". The image may have been saved again, resized,\ncropped, turned, screenshotted or, for -mark-kind screen, photographed off a\nscreen (crop the photograph to the screen first). A mark that is printed is\nthe one that was hidden, but for about one chance in half a million:\na check of the key and the bytes sees to that.\n\n")
 		fl.PrintDefaults()
 	}
 	if err := fl.Parse(args); err != nil {
@@ -32,9 +33,13 @@ func readMark(args []string, stdout, stderr io.Writer) error {
 		return errors.New("readmark: need at least one file")
 	}
 	names := files(fl.Args())
+	read := inspect.ReadWatermark
+	if *fast {
+		read = inspect.ReadWatermarkFast
+	}
 	failed := 0
 	for _, f := range names {
-		mark, ok, err := inspect.ReadWatermark(goimgtools.Open(f), *key)
+		mark, ok, err := read(goimgtools.Open(f), *key)
 		switch {
 		case err != nil:
 			failed++

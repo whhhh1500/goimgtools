@@ -75,3 +75,11 @@ func slide64SIMD(out, sums, in, gone *float64, by float64, n int) {
 func cmulSIMD(a, b *complex64, n int) {
 	panic("unreachable")
 }
+
+func fastMarkSIMD(dst, src *byte, sum, lo, hi *uint16, sum2 *uint32, f *float32, a *fastAmp, n int) {
+	panic("unreachable")
+}
+
+func swapSIMD(sum, lo, hi *uint16, sum2 *uint32, old, in *byte, n int) {
+	panic("unreachable")
+}

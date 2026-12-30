@@ -2,12 +2,13 @@ English | [中文](zh-CN/watermark.md)
 
 # Invisible watermarks
 
-`InvisibleWatermark` hides a few bytes (1 to 32: a user ID, an order number) in a picture, and `inspect.ReadWatermark` reads them back from a copy, with the same key and without the original. Two kinds:
+`InvisibleWatermark` hides a few bytes (1 to 32: a user ID, an order number) in a picture, and `inspect.ReadWatermark` reads them back from a copy, with the same key and without the original. Three kinds:
 
 - **`WatermarkBlind`** (the default) marks where a picture comes from. It survives what happens to a file: saving again as JPEG or WebP, resizing, cropping, turning, brightness and contrast, screenshots. At its default strength it is hard to see (see the measurements).
 - **`WatermarkScreen`** is a mark against leaks. It also survives a photograph of a screen showing the picture: perspective, the lens' blur, moiré, the camera's processing. So a picture shown to someone and photographed or screenshotted can be traced to them. It is stronger and has larger details, which leaves a faint texture that can be seen up close in flat areas.
+- **`WatermarkFast`** is a mark that is read quickly and in little memory, whatever the size of the picture, for checking many pictures. It survives saving again as JPEG or WebP and cropping, but not resizing or turning. It is as visible as `WatermarkBlind`, and `inspect.ReadWatermarkFast` reads it (see [The fast mark](#the-fast-mark)).
 
-Both kinds take a `Strength` and a `Density`.
+All take a `Strength`, the first two a `Density`.
 
 ```go
 // Mark: the key is the secret that reads (and forges) the mark.
@@ -22,7 +23,7 @@ err := goimgtools.Open("in.jpg").
 mark, found, err := inspect.ReadWatermark(goimgtools.Open("leaked.jpg"), "our secret")
 ```
 
-Reading a picture of 3000×2000 takes about 0.9 seconds when the mark is there and 5 to 6 when it is not (more ways are tried, in more places, and a picture in colour is read twice, see below), and, the program included, about 54MB at its peak (57MB when nothing is found). With `Threads` (or `SetDefaultThreads`) the search shares its work out and finds the same: on 8 cores, 0.5 and 2.2 seconds, and about 72MB (69MB when nothing is found).
+Reading a 3000×2000 JPEG takes about 0.2 seconds when the mark is there and 1 second when it is not (more ways are tried, in more places, and a picture in colour is read twice, see below), and, the program included, 43MB at its peak (49MB when nothing is found); more for a badly damaged copy. With `Threads` (or `SetDefaultThreads`) the search shares its work out and finds the same: on 8 cores, 0.14 and 0.43 seconds, and 58MB (64MB when nothing is found). `ReadWatermark` also finds a fast mark, after the others; `ReadWatermarkFast` finds only that, in 0.015 seconds and 9MB.
 
 ```bash
 goimgtools -mark user-1234 -mark-key "our secret" -mark-kind screen in.jpg shown.jpg
@@ -33,12 +34,12 @@ goimgtools readmark -key "our secret" leaked.jpg
 
 | Field | Meaning |
 |---|---|
-| `Kind` | `WatermarkBlind` or `WatermarkScreen` (see above) |
+| `Kind` | `WatermarkBlind`, `WatermarkScreen` or `WatermarkFast` (see above) |
 | `Key` | The secret the mark is made with. Only the same key finds and reads the mark, and without it a mark cannot be forged. The empty key is a key like any other |
 | `Strength` | Scales the mark's amplitude: 1 (the default) is the kind's balance; 0.5 is harder to see and to find; 2 survives more and is easier to see; at most 16 |
-| `Density` | About how many times the mark repeats along the shorter side, 1 to 16 (default 4). Denser, a smaller piece of the picture still carries a whole mark: a crop must keep about two repeats each way (of a picture whose details are at their smallest, under one, see Limits). The mark's details are then finer, so a picture reduced much more is harder to read. Each detail is at least 2 pixels, 3 for `WatermarkScreen`; on a busy picture under 300 pixels on its shorter side the blind mark goes down to details of 1 pixel, to keep enough repeats |
+| `Density` | About how many times the mark repeats along the shorter side, 1 to 16 (default 4). Denser, a smaller piece of the picture still carries a whole mark: a crop must keep about two repeats each way (of a picture whose details are at their smallest, under one, see Limits). The mark's details are then finer, so a picture reduced much more is harder to read. Each detail is at least 2 pixels, 3 for `WatermarkScreen`; on a busy picture under 300 pixels on its shorter side the blind mark goes down to details of 1 pixel, to keep enough repeats. `WatermarkFast` has none to set: another value than 0 is an error |
 
-Fewer bytes are read back from more damaged copies: the bytes are protected by a convolutional code (constraint length 9, rate 1/6) spread over thousands of places, and fewer bytes leave more of them for each bit. What is read is practically never a wrong mark: a 32-bit CRC of the key and the bytes is checked for each of the six thousand or so readings a search tries at most, which leaves about one chance in seven hundred thousand that a picture without a mark, or read with another key, gives one; otherwise `found == false`.
+Fewer bytes are read back from more damaged copies: the bytes are protected by a convolutional code (constraint length 9, rate 1/6) spread over thousands of places, and fewer bytes leave more of them for each bit. What is read is practically never a wrong mark: a 32-bit CRC of the key and the bytes is checked for each of the seven and a half thousand or so readings a search tries at most, which leaves about one chance in half a million that a picture without a mark, or read with another key, gives one; otherwise `found == false`.
 
 ## How it works
 
@@ -48,6 +49,44 @@ Fewer bytes are read back from more damaged copies: the bytes are protected by a
 - **Finding the tiling.** To read a copy, its spectrum is flattened block by block: in blocks of 32 × 32 pixels, overlapping by half, each frequency is divided by the mean around it in that block's own spectrum, with some of the mean over all the blocks added, so that a flat block's little noise is not made as loud as the rest. A photograph's texture runs different ways in different places, which a block's own spectrum takes out and the whole picture's does not, and a photograph of a screen's moiré, strong at a few frequencies, is taken down to the rest. Each place is then evened out over the few pixels around it, so that flat areas (where the flattened picture is mostly the mark) count as much as busy ones, even where compression left little of the mark there, and the whole is flattened block by block again. The reference's peaks are then searched for over sizes and angles, mirrored or not, in the whole picture and in its middle, and, when nothing is read from those, in its four corners, where a mark left in only part of the picture stands out more. This is the template method of Pereira and Pun and of Digimarc; in a photograph the middle is less distorted by perspective.
 - **Placing it.** Every copy of the tile is folded onto one, which adds up the mark and averages the picture away. The sync pattern, with some of the reference, says where the tiles start. The placement is corrected from halves of the picture, then region by region with a homography, or, where the regions are too weak, from the tile's size in four windows (a homography changes the area a tile covers as the cube of its denominator). Finally the payload is decoded. For it the tiles are folded again with each place weighed: the places are put in twelve classes by how busy the flattened picture is around them, and each class counts by how much of the mark it holds over its noise (a hundredth of the classes' mean noise added, so that the black a turn leaves cannot outweigh the rest), as measured on what every tile has (the sync pattern and the reference). Where the picture is flat, compression leaves little of the mark; where it is busy, the picture drowns it; the places between hold the most. The same known part then shows how much the copy weakened the mark at each frequency, as resampling and compression blur it: that much of it is taken out, and the rest is weighed by the same response over the noise left at that frequency (a matched filter). The likeliest bit sequences of every length of payload are checked against the CRC, more of them for the lengths that fit best (Viterbi's algorithm, then a best-first search back through its trellis that yields the sequences in order of likelihood).
 - **Reading again by colour.** A mark changes red, green and blue alike, so it is all in the brightness and none in the colour; much of a photograph's texture is in both. When nothing is read from a picture in colour, its brightness is read again less what its colour explains around each place (a least-squares fit, over 9 × 9 pixels, of the brightness's fine detail on the colour's), which leaves the mark with less of the picture over it: more is read after crops and turns. The brightness as it is is read first because a camera's white balance puts some of the mark in the colour too.
+
+## The fast mark
+
+```go
+err := goimgtools.Open("in.jpg").
+    InvisibleWatermark([]byte("user-1234"), goimgtools.InvisibleWatermarkOptions{
+        Kind: goimgtools.WatermarkFast, Key: "our secret",
+    }).
+    ToFile("out.jpg")
+
+mark, found, err := inspect.ReadWatermarkFast(goimgtools.Open("out.jpg"), "our secret")
+```
+
+```bash
+goimgtools -mark user-1234 -mark-key "our secret" -mark-kind fast in.jpg out.jpg
+goimgtools readmark -key "our secret" -fast out.jpg
+```
+
+The other kinds scale their tile with the picture, and most of the time it takes to read them goes into finding its size and angle. The tile of the fast mark is of 128 × 128 pixels in every picture, each chip 2 × 2, so there is only where the tiles start to be found, and a few of them are enough. The reader looks at pieces of 256 × 256 pixels, four side by side, adds each to those before it, and stops as soon as the mark is read; after 12 pieces (768 rows, more in a picture narrower than about 800 pixels) it gives up. What lies below is not decoded.
+
+The whole program's peak memory and time, a JPEG on one thread (a program that does nothing takes 6.9MB):
+
+| | 3000×2000 | 6000×4000 |
+|---|---|---|
+| `ReadWatermarkFast`, mark found | 0.015s, 9.0MB | 0.018s, 9.2MB |
+| `ReadWatermarkFast`, no mark | 0.067s, 8.9MB | 0.080s, 9.1MB |
+| `ReadWatermark`, blind mark found | 0.20s, 42.7MB | 0.33s, 41.3MB |
+| `ReadWatermark`, no mark | 0.99s, 49.3MB | 1.33s, 43.4MB |
+
+Adding it to the 6000×4000 JPEG, saved as JPEG 75, takes 0.21s and 9.2MB (without a mark 0.16s and 7.8MB, with the blind mark 0.49s and 15.1MB).
+
+How often a mark of 10 or 16 bytes is read back from the 24 Kodak photographs (768 × 512) with three keys, of 72; no mark was read from the photographs unmarked, nor with another key:
+
+| JPEG 75 / 50 / 30 | WebP 60 | 256 colours (GIF) | Grey, JPEG 75 | Crop to 300×300 | and JPEG 75 / 50 | Crop to 200×200 | Crop to 128×128 |
+|---|---|---|---|---|---|---|---|
+| 72 / 72 / 72 | 72 | 72 | 72 | 71 | 69 / 45 | 62 | 46 |
+
+It changes the picture as much as the blind mark does (PSNR 41.8 dB on these photographs). A picture that may be resized, turned or photographed wants one of the other kinds. A thumbnail or a picture in another size does too, unless each size is marked after it was made.
 
 ## Measurements
 

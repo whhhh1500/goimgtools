@@ -74,7 +74,7 @@ goimgtools batch -resize 1920x1920 -no-enlarge -quality 80 -format jpeg in_dir o
 | Channels | Flatten, unflatten, add or remove alpha, extract and join channels, Boolean operations between images and between bands |
 | Composing and drawing | Image watermarks (nine positions, proportional size, rotation, tiling, opacity, blend modes), rectangles with round corners, ellipses, polygons and lines with smooth edges, flood fill, blank and noise canvases, grids of images (sharp's `join`), PDF pages |
 | Text | Fonts of the system or your own with fallback per character; shaping by the font's tables (the scripts of India, Thai, Arabic and the others that join, reorder or stack), right-to-left text by the Unicode Bidirectional Algorithm, colour emoji, stroke, shadow |
-| Invisible watermarks | Up to 32 bytes (a user ID, an order number) hidden in the picture and read back with the key, without the original: a blind mark that survives saving again, resizing, cropping, turning, brightness and contrast and screenshots, and one against leaks that also survives a photograph of a screen ([Invisible watermarks](docs/watermark.md)) |
+| Invisible watermarks | Up to 32 bytes (a user ID, an order number) hidden in the picture and read back with the key, without the original: a blind mark that survives saving again, resizing, cropping, turning, brightness and contrast and screenshots, one against leaks that also survives a photograph of a screen, and one that is read in about 10 ms and 2MB but does not survive resizing or turning ([Invisible watermarks](docs/watermark.md)) |
 | Metadata | ICC profiles (matrix, lookup-table and grey; CMYK converted to sRGB through its profile) kept or converted to sRGB or to another profile; resolution kept or set; EXIF, XMP and IPTC kept on request, EXIF fields set |
 | Animation | Animated GIF, WebP and PNG (APNG) read and written in any of the three, frame delays and loop count |
 | Output targets | The quality that reaches a file size (`MaxFileSize`) or that still looks the same (`MinSSIM`) |
@@ -139,7 +139,7 @@ See [Compression](docs/compression.md) for the methods and the measurements, and
 | Document | Contents |
 |---|---|
 | [Usage](docs/usage.md) | Inputs, operations, output, metadata and resource control; server-side use (error classes, cancellation, concurrency); watermarks; text; image inspection tools |
-| [Invisible watermarks](docs/watermark.md) | Hiding a mark in a picture and reading it back: the two kinds, settings, how it works, measurements |
+| [Invisible watermarks](docs/watermark.md) | Hiding a mark in a picture and reading it back: the three kinds, settings, how it works, measurements |
 | [Compression](docs/compression.md) | Compression methods for JPEG, PNG, WebP and animated GIF, with measurements |
 | [Command line](docs/cli.md) | All options; batch processing of directories |
 | [Extending](docs/extending.md) | Custom operations, inputs and formats; operations by name; hooks; custom command-line programs |

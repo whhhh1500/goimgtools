@@ -72,6 +72,15 @@ type patterns struct {
 
 func newPatterns(k Key) *patterns {
 	p := new(patterns)
+	p.draw(k, make([]float64, tileRoom))
+	return p
+}
+
+// tileRoom is the storage draw and tile work in (buf), in numbers.
+const tileRoom = 4 * N * N
+
+// draw makes p, which must be empty, the patterns of k.
+func (p *patterns) draw(k Key, buf []float64) {
 	r := newRNG(k, "ref")
 	for n := 0; n < nRef; {
 		ky, kx := r.intn(2*refMax+1)-refMax, r.intn(2*refMax+1)-refMax
@@ -116,29 +125,43 @@ func newPatterns(k Key) *patterns {
 	for i := range p.sync {
 		p.sync[i] = s.sign()
 	}
-	shape(p.sync[:])
-	return p
+	shape(p.sync[:], buf)
 }
 
-// spreading assigns each chip a coded bit and a sign, for a payload of
-// ncoded coded bits.
-func spreading(k Key, ncoded int) (which []int32, sign []float64) {
+// spread is each chip's place in the order the coded bits are dealt out
+// in, and its sign, for a payload of any length.
+type spread struct {
+	at   [N * N]uint16
+	sign [N * N]int8
+}
+
+func newSpread(k Key) *spread {
 	r := newRNG(k, "spread")
-	perm := make([]int32, N*N)
+	s := new(spread)
+	var perm [N * N]uint16
 	for i := range perm {
-		perm[i] = int32(i)
+		perm[i] = uint16(i)
 	}
 	for i := len(perm) - 1; i > 0; i-- {
 		j := r.intn(i + 1)
 		perm[i], perm[j] = perm[j], perm[i]
 	}
-	which = make([]int32, N*N)
 	for i, c := range perm {
-		which[c] = int32(i % ncoded)
+		s.at[c] = uint16(i)
 	}
-	sign = make([]float64, N*N)
-	for i := range sign {
-		sign[i] = r.sign()
+	for i := range s.sign {
+		s.sign[i] = int8(r.sign())
+	}
+	return s
+}
+
+// spreading assigns each chip a coded bit and a sign, for a payload of
+// ncoded coded bits.
+func spreading(k Key, ncoded int) (which []int32, sign []float64) {
+	s := newSpread(k)
+	which, sign = make([]int32, N*N), make([]float64, N*N)
+	for i, at := range s.at {
+		which[i], sign[i] = int32(int(at)%ncoded), float64(s.sign[i])
 	}
 	return which, sign
 }
@@ -152,18 +175,19 @@ func spreading(k Key, ncoded int) (which []int32, sign []float64) {
 // reads more with the tiling known, but as visible the 22 attacks on 5
 // pictures with 3 keys read 213 to 246 marks of 330 against 244 to 252:
 // what is lost is mostly the tiling, whose reference gets a smaller share.)
-func tile(p *patterns, payload []byte, k Key) []float64 {
+// buf is tileRoom numbers to work in.
+func tile(p *patterns, payload []byte, k Key, buf []float64) []float64 {
 	coded := encode(frameBits(payload, k))
-	which, sign := spreading(k, len(coded))
+	s := newSpread(k)
 	pay := make([]float64, N*N)
 	for i := range pay {
-		pay[i] = sign[i]
-		if coded[which[i]] == 1 {
+		pay[i] = float64(s.sign[i])
+		if coded[int(s.at[i])%len(coded)] == 1 {
 			pay[i] = -pay[i]
 		}
 	}
-	shape(pay)
-	t := make([]float64, N*N)
+	shape(pay, buf)
+	t := pay
 	var power float64
 	for i := range t {
 		v := float64(wRef*p.refPat[i]) + float64(wSync*p.sync[i]) + float64(wPay*pay[i])
@@ -174,8 +198,8 @@ func tile(p *patterns, payload []byte, k Key) []float64 {
 	for i := range t {
 		t[i] *= scale
 	}
-	evenEnergy(t)
-	evenLow(t)
+	evenEnergy(t, buf)
+	evenLow(t, buf)
 	return t
 }
 
@@ -194,9 +218,8 @@ func tile(p *patterns, payload []byte, k Key) []float64 {
 // Rejected: the square root (butteraugli 3.6), the 3/8 power (1213
 // readings, butteraugli 1.90), the low part alone scaled, its power over
 // 3 x 3 or 7 x 7 chips and its mean over 5 x 5 (less gain).)
-func evenLow(t []float64) {
-	box := func(v []float64, r int) []float64 {
-		o := make([]float64, len(v))
+func evenLow(t, buf []float64) {
+	box := func(o, v []float64, r int) []float64 {
 		n := float64((2*r + 1) * (2*r + 1))
 		for y := range N {
 			for x := range N {
@@ -212,11 +235,11 @@ func evenLow(t []float64) {
 		}
 		return o
 	}
-	low := box(t, 1)
+	low := box(buf[:N*N], t, 1)
 	for i, v := range low {
 		low[i] = float64(v * v)
 	}
-	e := box(low, 2)
+	e := box(buf[N*N:2*N*N], low, 2)
 	var mean float64
 	for _, v := range e {
 		mean += v
@@ -259,8 +282,8 @@ func evenLow(t []float64) {
 // visible, fewer crops to 25% read) and the mark less moved away from
 // white and black (a mostly white screenshot lost after JPEG 70: 275 of
 // 330).)
-func evenEnergy(t []float64) {
-	e := make([]float64, N*N)
+func evenEnergy(t, buf []float64) {
+	e := buf[:N*N]
 	var mean float64
 	for y := range N {
 		for x := range N {
@@ -327,8 +350,9 @@ func shapeWeight(fy, fx int) float64 {
 
 // shape weighs v, N x N chips repeating, by shapeWeight in frequency, and
 // scales the result back to v's power. The transforms are written out
-// with cosTab, so that the tile is the same on every processor.
-func shape(v []float64) {
+// with cosTab, so that the tile is the same on every processor. buf is
+// tileRoom numbers to work in.
+func shape(v, buf []float64) {
 	const mask = N - 1
 	sin := func(j int) float64 { return cosTab[(j+3*N/4)&mask] } // sin(2 pi j / N)
 	var p0 float64
@@ -336,7 +360,7 @@ func shape(v []float64) {
 		p0 += float64(x * x)
 	}
 	// Forward along the rows, then the columns.
-	re, im := make([]float64, N*N), make([]float64, N*N)
+	re, im := buf[:N*N], buf[N*N:2*N*N]
 	for y := range N {
 		row := v[y*N : y*N+N]
 		for k := range N {
@@ -349,7 +373,7 @@ func shape(v []float64) {
 			re[y*N+k], im[y*N+k] = sr, si
 		}
 	}
-	fre, fim := make([]float64, N*N), make([]float64, N*N)
+	fre, fim := buf[2*N*N:3*N*N], buf[3*N*N:4*N*N]
 	for x := range N {
 		for k := range N {
 			var sr, si float64

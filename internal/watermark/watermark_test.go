@@ -198,7 +198,7 @@ func TestShape(t *testing.T) {
 	for i, x := range v {
 		a[i] = complex(float32(x), 0)
 	}
-	shape(v)
+	shape(v, make([]float64, tileRoom))
 	fft2(a, N, N, false)
 	for i := range a {
 		w := float32(shapeWeight(i/N, i%N))

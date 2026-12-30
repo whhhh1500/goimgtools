@@ -58,7 +58,8 @@ const usage = `usage:
   goimgtools exif file...               camera, time and place from the EXIF
                                         block
   goimgtools readmark -key K file...    the invisible mark (-mark) of each
-                                        image, if any
+                                        image, if any (-fast: only marks of
+                                        -mark-kind fast, much quicker)
   goimgtools formats                    the formats that are read and written
   goimgtools fonts [-all]               list the fonts text is drawn with by
                                         default (-all: every installed font)
@@ -255,9 +256,9 @@ func register(fs *flag.FlagSet) *options {
 		tmp:             fs.String("tmp", "", "`directory` for temporary files (default: the system one)"),
 		mark:            fs.String("mark", "", "hide this `text` (1 to 32 bytes: a user ID, a serial number) in the image, invisibly, to be read back with goimgtools readmark and -mark-key, without the original"),
 		markKey:         fs.String("mark-key", "", "the secret `key` of -mark: only the same key reads the mark"),
-		markKind:        fs.String("mark-kind", "blind", "-mark made to survive what is done to a file (blind: re-encoding, resizing, cropping, turning, screenshots; it cannot be seen) or also a photograph of a screen showing the image (screen: against leaks; a faint texture up close)"),
+		markKind:        fs.String("mark-kind", "blind", "-mark made to survive what is done to a file (blind: re-encoding, resizing, cropping, turning, screenshots; it cannot be seen) or also a photograph of a screen showing the image (screen: against leaks; a faint texture up close); or read quickly, in little memory, but not once resized or turned (fast)"),
 		markStrength:    fs.Float64("mark-strength", 1, "how strong -mark is: 0.5 harder to see and to find, 2 survives more and is easier to see"),
-		markDensity:     fs.Float64("mark-density", 0, "about how many times -mark repeats along the shorter side, 1 to 16 (default 4): denser survives smaller crops, sparser greater reductions"),
+		markDensity:     fs.Float64("mark-density", 0, "about how many times -mark repeats along the shorter side, 1 to 16 (default 4): denser survives smaller crops, sparser greater reductions; not for -mark-kind fast"),
 	}
 	fs.Func("op", "apply an operation by name, `NAME[:ARG,ARG...]`, as goimgtools ops lists them (built-in or added by the program); may be given more than once, done in that order after -sharpen", func(v string) error {
 		name, _, _ := strings.Cut(v, ":")
@@ -803,9 +804,9 @@ func (o *options) image(in, out string) (*goimgtools.Image, error) {
 		im.Composite(wm, co)
 	}
 	if *o.mark != "" {
-		kind, ok := map[string]goimgtools.WatermarkKind{"blind": goimgtools.WatermarkBlind, "screen": goimgtools.WatermarkScreen}[*o.markKind]
+		kind, ok := map[string]goimgtools.WatermarkKind{"blind": goimgtools.WatermarkBlind, "screen": goimgtools.WatermarkScreen, "fast": goimgtools.WatermarkFast}[*o.markKind]
 		if !ok {
-			return nil, fmt.Errorf("-mark-kind: %q is not blind or screen", *o.markKind)
+			return nil, fmt.Errorf("-mark-kind: %q is not blind, screen or fast", *o.markKind)
 		}
 		im.InvisibleWatermark([]byte(*o.mark), goimgtools.InvisibleWatermarkOptions{Kind: kind, Key: *o.markKey, Strength: *o.markStrength, Density: *o.markDensity})
 	}

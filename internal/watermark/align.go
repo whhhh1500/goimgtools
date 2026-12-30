@@ -697,7 +697,7 @@ func (d *detector) decode(m mapping) ([]byte, bool) {
 	var fits []fit
 	// The decoder's storage is d's, for every reading.
 	if d.trel == nil {
-		d.trel = new(trellis)
+		d.trel = new(trellis[float64])
 	}
 	t := d.trel
 	for n := 1; n <= MaxPayload; n++ {
@@ -763,11 +763,47 @@ func (d *detector) payloadChips(m mapping) []float64 {
 			a[cy*N+cx] = complex(float32(s/(sub*sub)), 0)
 		}
 	}
-	d.fft2(a, N, N, false)
 	kn := make([]complex64, N*N)
 	for i := range kn {
 		kn[i] = complex(float32(float64(wSync*d.p.sync[i])+float64(wRef*d.p.refPat[i])), 0)
 	}
+	d.matched(a, kn)
+	chips := make([]float64, N*N)
+	for i, v := range a {
+		chips[i] = float64(real(v))
+	}
+	// Each chip weighed by how much was folded into it: in a crop some
+	// chips come from more copies of the tile than others, and are surer.
+	// (Measured on crops of the Kodak pictures with 6 keys, 432 crops of
+	// 40%, 30% and 25% of each side: 193 marks read against 179.)
+	var mean float64
+	folded := make([]float64, N*N)
+	for cy := range N {
+		for cx := range N {
+			var s float64
+			for i := range sub {
+				for j := range sub {
+					s += cover[(sub*cy+i)*ns+sub*cx+j]
+				}
+			}
+			folded[cy*N+cx] = s
+			mean += s
+		}
+	}
+	mean /= N * N
+	if mean > 0 {
+		for i := range chips {
+			chips[i] *= folded[i] / mean
+		}
+	}
+	return chips
+}
+
+// matched takes what every tile has (kn, N x N chips) out of a tile's
+// chips as folded (a) and weighs the rest for the payload (see decode), in
+// place, by way of their spectra.
+func (d *detector) matched(a, kn []complex64) {
+	d.fft2(a, N, N, false)
 	d.fft2(kn, N, N, false)
 	// The response by distance from the centre of the spectrum: the
 	// least-squares gain of what is known there.
@@ -822,33 +858,4 @@ func (d *detector) payloadChips(m mapping) []float64 {
 		a[i] = complex(real(a[i])*wt, imag(a[i])*wt)
 	}
 	d.fft2(a, N, N, true)
-	chips := make([]float64, N*N)
-	for i, v := range a {
-		chips[i] = float64(real(v))
-	}
-	// Each chip weighed by how much was folded into it: in a crop some
-	// chips come from more copies of the tile than others, and are surer.
-	// (Measured on crops of the Kodak pictures with 6 keys, 432 crops of
-	// 40%, 30% and 25% of each side: 193 marks read against 179.)
-	var mean float64
-	folded := make([]float64, N*N)
-	for cy := range N {
-		for cx := range N {
-			var s float64
-			for i := range sub {
-				for j := range sub {
-					s += cover[(sub*cy+i)*ns+sub*cx+j]
-				}
-			}
-			folded[cy*N+cx] = s
-			mean += s
-		}
-	}
-	mean /= N * N
-	if mean > 0 {
-		for i := range chips {
-			chips[i] *= folded[i] / mean
-		}
-	}
-	return chips
 }

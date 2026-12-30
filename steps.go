@@ -235,7 +235,7 @@ var (
 	lightNames         = map[bool]string{false: "srgb", true: "linear"}
 	methodNames        = map[Method]string{MethodDefault: "draw", MethodLibvips: "libvips", MethodPillow: "pillow"}
 	extensionNames     = map[ExtendMode]string{ExtendCopy: "copy", ExtendRepeat: "repeat", ExtendMirror: "mirror"}
-	watermarkKindNames = map[WatermarkKind]string{WatermarkBlind: "blind", WatermarkScreen: "screen"}
+	watermarkKindNames = map[WatermarkKind]string{WatermarkBlind: "blind", WatermarkScreen: "screen", WatermarkFast: "fast"}
 )
 
 // colorWord writes c as ParseColor reads it.
@@ -813,7 +813,7 @@ var builtInOps = map[string]OperationDef{
 			m.Modulate(v[0], v[1], v[2], o)
 			return nil
 		}},
-	"invisible-watermark": {Name: "invisible-watermark", Usage: "TEXT[,KEY[,blind|screen[,STRENGTH[,DENSITY]]]]",
+	"invisible-watermark": {Name: "invisible-watermark", Usage: "TEXT[,KEY[,blind|screen|fast[,STRENGTH[,DENSITY]]]]",
 		Help: "InvisibleWatermark: hide TEXT (1 to 32 bytes) with the secret KEY, to be read back with inspect.ReadWatermark (the steps a hook sees show the kind alone)",
 		builtIn: func(m *Image, a []string) error {
 			if err := wantArgs(a, 1, 5); err != nil {

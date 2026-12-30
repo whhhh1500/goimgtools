@@ -92,21 +92,25 @@ var outputs = func() (o [states][2]uint8) {
 	return
 }()
 
+// float is what the decoder works in: float64, or float32 where memory
+// counts more (FastReader).
+type float interface{ float32 | float64 }
+
 // trellis is a sequence's soft values (positive for 0) and the metrics of
 // Viterbi's algorithm forward: the best start of a path to every state at
 // every step.
-type trellis struct {
+type trellis[F float] struct {
 	nbits, steps int
-	bm           []float64 // per step, the metric of each pattern of coded bits
-	alpha        []float64 // per step and state; -Inf where no path goes
+	bm           []F // per step, the metric of each pattern of coded bits
+	alpha        []F // per step and state; -Inf where no path goes
 	// list's storage, used again by the next list.
-	nodes []listNode
+	nodes []listNode[F]
 	heap  []int32
 }
 
 // listNode is a partial end of a path in list's search.
-type listNode struct {
-	score, metric float64
+type listNode[F float] struct {
+	score, metric F
 	step, state   int32
 	parent        int32 // the node a step later; -1 at the end
 	order         int32 // ties go to the earlier
@@ -114,10 +118,10 @@ type listNode struct {
 
 // forward runs Viterbi's algorithm over soft values for nbits bits, the
 // tail known to be zeros, in t's storage (t may be nil).
-func forward(t *trellis, soft []float64, nbits int) *trellis {
+func forward[F float](t *trellis[F], soft []F, nbits int) *trellis[F] {
 	steps := nbits + constraint - 1
 	if t == nil {
-		t = new(trellis)
+		t = new(trellis[F])
 	}
 	t.nbits, t.steps = nbits, steps
 	// Room for the longest payload's at once: decode tries every length,
@@ -138,7 +142,7 @@ func forward(t *trellis, soft []float64, nbits int) *trellis {
 			}
 		}
 	}
-	ninf := math.Inf(-1)
+	ninf := F(math.Inf(-1))
 	for i := range t.alpha {
 		t.alpha[i] = ninf
 	}
@@ -167,27 +171,27 @@ func forward(t *trellis, soft []float64, nbits int) *trellis {
 
 // grow is s with length n, reusing its storage, or new storage of room
 // for c.
-func grow(s []float64, n, c int) []float64 {
+func grow[F float](s []F, n, c int) []F {
 	if cap(s) < n {
-		return make([]float64, n, max(n, c))
+		return make([]F, n, max(n, c))
 	}
 	return s[:n]
 }
 
 // best is the metric of the likeliest path.
-func (t *trellis) best() float64 { return t.alpha[t.steps*states] }
+func (t *trellis[F]) best() F { return t.alpha[t.steps*states] }
 
 // list returns up to L likeliest sequences, likeliest first: a
 // best-first search back from the end extends partial ends of paths, each
 // scored exactly as its metric plus the best start to it (alpha), so
 // complete paths come out in order, each in about one path's work (the
 // tree-trellis algorithm).
-func (t *trellis) list(L int) [][]uint8 {
-	ninf := math.Inf(-1)
+func (t *trellis[F]) list(L int) [][]uint8 {
+	ninf := F(math.Inf(-1))
 	if t.best() == ninf {
 		return nil
 	}
-	type node = listNode
+	type node = listNode[F]
 	nodes, heap := t.nodes[:0], t.heap[:0]
 	defer func() { t.nodes, t.heap = nodes[:0], heap[:0] }()
 	before := func(a, b int32) bool {

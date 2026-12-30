@@ -173,7 +173,7 @@ func TestInvisibleWatermarkOptions(t *testing.T) {
 	for name, m := range map[string]*Image{
 		"no bytes":      FromBytes(in).InvisibleWatermark(nil),
 		"33 bytes":      FromBytes(in).InvisibleWatermark(make([]byte, 33)),
-		"kind":          FromBytes(in).InvisibleWatermark([]byte("x"), InvisibleWatermarkOptions{Kind: 2}),
+		"kind":          FromBytes(in).InvisibleWatermark([]byte("x"), InvisibleWatermarkOptions{Kind: 3}),
 		"strength":      FromBytes(in).InvisibleWatermark([]byte("x"), InvisibleWatermarkOptions{Strength: -1}),
 		"strength 17":   FromBytes(in).InvisibleWatermark([]byte("x"), InvisibleWatermarkOptions{Strength: 17}),
 		"density":       FromBytes(in).InvisibleWatermark([]byte("x"), InvisibleWatermarkOptions{Density: 0.5}),

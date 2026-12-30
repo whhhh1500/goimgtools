@@ -175,6 +175,10 @@ func TestSameOnEveryProcessor(t *testing.T) {
 		{"invisible watermark", func() ([]byte, error) {
 			return photo.Clone().InvisibleWatermark([]byte("mark"), InvisibleWatermarkOptions{Key: "k", Kind: WatermarkScreen, Strength: 1.3}).BMP().ToBytes()
 		}, "56d395e855d48b6b"},
+		// In whole numbers and float32.
+		{"fast invisible watermark", func() ([]byte, error) {
+			return photo.Clone().InvisibleWatermark([]byte("mark"), InvisibleWatermarkOptions{Key: "k", Kind: WatermarkFast, Strength: 1.3}).BMP().ToBytes()
+		}, "2a21d2e4b7196cbd"},
 		// Transparency: sharp YUV of the colours, the transparent area
 		// made flat, the alpha plane coded by the lossless encoder.
 		{"webp alpha", func() ([]byte, error) { return clear.Clone().WebP(WebPOptions{Quality: 70}).ToBytes() }, "6199cb6827d53a18"},

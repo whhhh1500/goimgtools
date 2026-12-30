@@ -16,6 +16,8 @@ const (
 	// Screen also survives a photograph of a screen showing the picture:
 	// larger chips, which a camera's lens keeps, and a stronger mark.
 	Screen
+	// Fast is made and read by FastMarker and FastReader.
+	Fast
 )
 
 // The settings of each kind: the default number of tiles along the shorter
@@ -96,6 +98,9 @@ func NewMarker(payload []byte, k Key, o Options, w, h int) (*Marker, error) {
 	if len(payload) < 1 || len(payload) > MaxPayload {
 		return nil, errors.New("the mark must be 1 to 32 bytes")
 	}
+	if o.Kind == Fast {
+		return nil, errors.New("FastMarker makes this kind of mark")
+	}
 	if int(o.Kind) < 0 || int(o.Kind) >= len(kinds) {
 		return nil, errors.New("unknown kind of mark")
 	}
@@ -115,7 +120,7 @@ func NewMarker(payload []byte, k Key, o Options, w, h int) (*Marker, error) {
 		return nil, errors.New("density must be 1 to 16")
 	}
 	m := &Marker{w: w, h: h, flat: float64(strength * set.flat), busy: float64(strength * set.busy),
-		tile: tile(newPatterns(k), payload, k)}
+		tile: tile(newPatterns(k), payload, k, make([]float64, tileRoom))}
 	m.chip = float64(min(w, h)) / float64(density*N)
 	if m.chip < set.minChip {
 		m.chip = set.minChip

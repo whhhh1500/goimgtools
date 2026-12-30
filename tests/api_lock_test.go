@@ -60,6 +60,7 @@ var (
 	_ func(*Image) (int, int, error)                       = (*Image).OutputSize
 
 	_ func(*Image, string) ([]byte, bool, error)       = inspect.ReadWatermark
+	_ func(*Image, string) ([]byte, bool, error)       = inspect.ReadWatermarkFast
 	_ func(*Image) error                               = inspect.Verify
 	_ func(*Image, *Image) (inspect.Difference, error) = inspect.Compare
 	_ func(*Image) (inspect.Fingerprint, error)        = inspect.Hash
@@ -69,6 +70,7 @@ var (
 	_ = MaxWatermarkBytes
 	_ = WatermarkBlind
 	_ = WatermarkScreen
+	_ = WatermarkFast
 )
 
 // The values of the basic settings' constants, which a saved setting may
@@ -131,6 +133,7 @@ var (
 
 	_ [0]struct{} = [WatermarkBlind]struct{}{}
 	_ [1]struct{} = [WatermarkScreen]struct{}{}
+	_ [2]struct{} = [WatermarkFast]struct{}{}
 )
 
 // The fields of the basic options and results, held to their names and
