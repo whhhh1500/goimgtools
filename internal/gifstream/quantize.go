@@ -51,7 +51,11 @@ func Quantize(src pipeline.Source, pal color.Palette, dither bool) (pipeline.Sou
 	if err := env.Budget.Reserve(need, "gif dithering rows"); err != nil {
 		return nil, err
 	}
-	d := newDitherer(pal, b.Dx())
+	cells := env.Budget.TryReserve(cellBytes)
+	if cells {
+		need += cellBytes
+	}
+	d := newDitherer(pal, b.Dx(), cells)
 	d.plain = !dither
 	return &quantized{src: src, env: env, pal: pal, d: d, reserved: need}, nil
 }

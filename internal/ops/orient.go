@@ -1,6 +1,7 @@
 package ops
 
 import (
+	"encoding/binary"
 	"errors"
 	"image"
 	"image/color"
@@ -120,11 +121,34 @@ func (l *oriented) Next() (image.Image, error) {
 		return nil, l.err
 	}
 	if l.out == nil {
-		p := &pixSource{src: l.src, env: l.env, band: rgbaBand{env: l.env}}
+		// The first strip says what the image is made of.
+		first, err := l.src.Next()
+		if err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF // an image has rows
+			}
+			l.err = err
+			return nil, err
+		}
+		var src pipeline.Source = &pending{Source: l.src, first: first}
+		rect := l.rect
+		// (Not for a left-right mirror alone, which stores nothing and is
+		// as soon done on RGBA.)
+		planes := l.o != Flop && turnsPlanes(first, l.src.Bounds())
+		if planes {
+			// 4:2:0: turned as 2×2 blocks (orientycc.go).
+			b := l.src.Bounds()
+			src = &blocks{src: src, env: l.env, rect: image.Rect(0, 0, b.Dx()/2, b.Dy()/2)}
+			rect = image.Rect(0, 0, l.rect.Dx()/2, l.rect.Dy()/2)
+		}
+		p := &pixSource{src: src, env: l.env, band: rgbaBand{env: l.env}}
 		if l.o == Flop {
 			l.out = &mirror{src: p, env: l.env}
 		} else {
-			l.out = &turned{src: p, env: l.env, o: l.o, rect: l.rect}
+			l.out = &turned{src: p, env: l.env, o: l.o, rect: rect}
+		}
+		if planes {
+			l.out = newUnblocked(l.out, l.env, l.o)
 		}
 	}
 	m, err := l.out.Next()
@@ -174,6 +198,11 @@ func reverse(dst, src []uint8, n, bpp int) {
 		}
 	case 4:
 		pixels.Reverse(dst[:4*n], src[:4*n])
+	case 8:
+		s, d := src[:8*n], dst[:8*n]
+		for i := 0; i < n; i++ {
+			binary.LittleEndian.PutUint64(d[8*i:], binary.LittleEndian.Uint64(s[8*(n-1-i):]))
+		}
 	default:
 		for i := 0; i < n; i++ {
 			copy(dst[i*bpp:(i+1)*bpp], src[(n-1-i)*bpp:(n-i)*bpp])
@@ -234,6 +263,14 @@ func transpose(dst, src []uint8, stride, sw, i0, k, n, bpp int, mirrorX, mirrorY
 						dy = sw - 1 - x
 					}
 					dst[dy*n+j] = s[x-x0]
+				}
+			case 8:
+				for x := x0; x < x1; x++ {
+					dy := x
+					if mirrorY {
+						dy = sw - 1 - x
+					}
+					binary.LittleEndian.PutUint64(dst[(dy*n+j)*8:], binary.LittleEndian.Uint64(s[(x-x0)*8:]))
 				}
 			default:
 				for x := x0; x < x1; x++ {

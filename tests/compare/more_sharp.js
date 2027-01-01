@@ -95,7 +95,7 @@ async function main() {
     return;
   }
   if (task === 'batch') {
-    // Every photograph of a directory to 1536 wide, three at a time.
+    // Every picture of a directory to 1536 wide, three at a time.
     fs.mkdirSync(output, { recursive: true });
     const files = fs.readdirSync(input).filter(f => /\.jpe?g$/i.test(f));
     let next = 0;

@@ -46,7 +46,9 @@ type stream struct {
 	converted        int // bytes in that row as convert makes it, if it does
 
 	band     image.Image // reusable strip buffer, n rows
-	n        int         // rows per output strip
+	n        int         // rows of the band: an output strip's, or a row of tiles'
+	outRows  int         // rows per output strip
+	tiles    image.Image // the row of tiles being handed out
 	y        int         // next row to hand out
 	row      []byte      // one decompressed block row
 	crow     []byte      // that row as convert makes it, of floats or Lab
@@ -264,14 +266,15 @@ func newStream(r io.ReaderAt, env *pipeline.Env, d *decoder) (_ *stream, err err
 // alloc allocates the buffers of the stream.
 func (s *stream) alloc() error {
 	d := s.d
-	// A stripped image is handed out in strips of about 256KB, whatever the
-	// TIFF's own strip size. A tiled image is handed out one tile row at a
-	// time, because the tiles of a row are decoded one after another.
+	// An image is handed out in strips of about 256KB, whatever the TIFF's
+	// own strip size. Of a tiled image a whole row of tiles is decoded
+	// first, because the tiles of a row are decoded one after another.
 	proto := s.newImage(image.Rect(0, 0, 1, 1))
+	s.outRows = pipeline.StripRows(pipeline.BandBytes(proto, image.Rect(0, 0, d.config.Width, 1)), d.config.Height)
 	if s.blockPadding {
 		s.n = min(s.blockHeight, d.config.Height)
 	} else {
-		s.n = pipeline.StripRows(pipeline.BandBytes(proto, image.Rect(0, 0, d.config.Width, 1)), d.config.Height)
+		s.n = s.outRows
 	}
 	full := image.Rect(0, 0, d.config.Width, s.n)
 	rowCap := max(s.rowBytes, drainChunk)
@@ -395,10 +398,23 @@ func (s *stream) Next() (image.Image, error) {
 	}
 	var strip image.Image
 	var err error
-	if s.blockPadding {
-		strip, err = s.nextTileRow()
-	} else {
+	switch {
+	case !s.blockPadding:
 		strip, err = s.nextStrip()
+	case s.tiles == nil || s.y >= s.tiles.Bounds().Max.Y:
+		if s.tiles, err = s.nextTileRow(); err != nil {
+			break
+		}
+		fallthrough
+	default:
+		// The row of tiles is handed out a strip at a time: a tile is
+		// hundreds of rows, megabytes across a large image, and every stage
+		// after this one sizes its buffers by the strips it is given (read
+		// ahead on another core, four of them are held at once).
+		b := s.tiles.Bounds()
+		strip = s.tiles.(interface {
+			SubImage(image.Rectangle) image.Image
+		}).SubImage(image.Rect(b.Min.X, s.y, b.Max.X, min(s.y+s.outRows, b.Max.Y)))
 	}
 	if err != nil {
 		if err == io.EOF {

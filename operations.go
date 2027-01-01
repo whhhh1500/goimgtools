@@ -106,7 +106,23 @@ type ResizeOptions struct {
 	// sizes included, every WebP scaled as sharp has libwebp scale it. It
 	// applies when Resize is the first operation on a JPEG, WebP or TIFF,
 	// and is ignored otherwise.
+	//
+	// Without it the default method still has the decoder reduce the image
+	// when that leaves the resize a reduction of at least 2 each way, as
+	// sharp does by default: a JPEG reduced to a quarter of its size or
+	// less is shrunk by 2, 4 or 8, a lossy WebP without alpha reduced to a
+	// quarter or less is decoded at twice the size of the result, and of a
+	// pyramid TIFF the smallest level of at least twice the size of the
+	// result is read (see FullDecode).
 	FastShrinkOnLoad bool
+	// FullDecode has the default method decode every pixel of the image
+	// and weigh them all for the result, also where the decoder could have
+	// reduced it first (see FastShrinkOnLoad): the arithmetic of
+	// golang.org/x/image/draw's Scale on the whole image, to the byte, at
+	// two to three times the time for a thumbnail of a large JPEG. It is
+	// what KernelNearest and LinearLight get without asking. With
+	// FastShrinkOnLoad, which asks for the opposite, it does nothing.
+	FullDecode bool
 	// Background fills the bars FitContain adds. The default is black.
 	Background color.Color
 	// Kernel is the interpolation filter; the default is KernelCubic.

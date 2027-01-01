@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/whhhh1500/goimgtools/internal/pixels"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
@@ -210,7 +211,8 @@ func trimTileExt(name string) string {
 
 // tiles writes the pyramid at base: a path of the file system, or with zw
 // a name in that archive.
-func (m *Image) tiles(zw *zip.Writer, base string, o TileOptions) error {
+func (m *Image) tiles(zw *zip.Writer, base string, o TileOptions) (err error) {
+	defer m.ended(&err)
 	if o.Size == 0 {
 		o.Size = 256
 	}
@@ -260,11 +262,21 @@ func (m *Image) tiles(zw *zip.Writer, base string, o TileOptions) error {
 		t.name = path.Base(base)
 	}
 	t.alpha = !t.grey && !pipeline.IsOpaque(src)
+	// A row of a level is kept as what it holds and no more: a level of
+	// grey, three of colour, four with transparency. (The rows of the
+	// levels are most of what writing a pyramid takes.)
+	t.bpp = 3
+	if t.grey {
+		t.bpp = 1
+	} else if t.alpha {
+		t.bpp = 4
+	}
 	// The tiles are encoded with a budget of their own: what the image's
 	// stages hold is no business of theirs, and counted against them it
 	// left no room to stage a tile's JPEG in memory (each went to a
 	// temporary file).
 	t.enc = pipeline.NewEnv(t.env.Budget.Limit(), t.env.TempDir)
+	t.enc.SetContext(t.env.Context())
 	defer t.release()
 	if t.layout == TileDeepZoom {
 		t.dir, t.margin, t.step = base+"_files", o.Overlap, o.Size
@@ -319,18 +331,25 @@ func (m *Image) tiles(zw *zip.Writer, base string, o TileOptions) error {
 	if err := t.levels(cw, ch, limit); err != nil {
 		return err
 	}
+	if t.bpp != 4 {
+		if err := t.env.Budget.Reserve(4*int64(t.w), "tile row"); err != nil {
+			return err
+		}
+		t.reserved += 4 * int64(t.w)
+		t.wide = make([]byte, 4*t.w)
+	}
 	// The rows of the canvas: the background around the image's.
 	// Rows of the background alone (most of a canvas) are not shrunk:
 	// each level has its row of the background, shrunk once.
 	var fill []byte
 	if cw != t.w || ch != t.h {
-		fill = make([]byte, 4*t.top.pw)
-		for i := 0; i < len(fill); i += 4 {
-			copy(fill[i:], []byte{t.ink.R, t.ink.G, t.ink.B, t.ink.A})
+		fill = make([]byte, t.bpp*t.top.pw)
+		for i := 0; i < len(fill); i += t.bpp {
+			copy(fill[i:i+t.bpp], []byte{t.ink.R, t.ink.G, t.ink.B, t.ink.A})
 		}
 		t.top.fill = fill
 		for l := t.top; l.below != nil; l = l.below {
-			l.below.fill = make([]byte, 4*l.below.pw)
+			l.below.fill = make([]byte, t.bpp*l.below.pw)
 			l.shrinkRow(l.below.fill, l.fill, l.fill)
 			l.below.evenOut(l.below.fill)
 		}
@@ -361,7 +380,34 @@ func (m *Image) tiles(zw *zip.Writer, base string, o TileOptions) error {
 		for y := r.Min.Y; y < r.Max.Y; y++ {
 			row := t.top.row()
 			copy(row, fill)
-			dst := row[4*x0 : 4*(x0+r.Dx())]
+			// As NRGBA first, unless the row is that (or grey comes as grey).
+			dst := t.wide[:min(len(t.wide), 4*r.Dx())]
+			if t.bpp == 4 {
+				dst = row[4*x0 : 4*(x0+r.Dx())]
+			}
+			// Straight from the strip where that is its pixels: the grey of
+			// a grey one, the colours of an opaque one.
+			direct := false
+			switch m := s.(type) {
+			case *image.Gray:
+				if direct = t.bpp == 1; direct {
+					copy(row[x0:x0+r.Dx()], m.Pix[m.PixOffset(r.Min.X, y):])
+				}
+			case *image.NRGBA:
+				if direct = t.bpp == 3; direct {
+					pixels.ToRGB(row[3*x0:3*(x0+r.Dx())], m.Pix[m.PixOffset(r.Min.X, y):][:4*r.Dx()])
+				}
+			case *image.RGBA:
+				if direct = t.bpp == 3; direct {
+					pixels.ToRGB(row[3*x0:3*(x0+r.Dx())], m.Pix[m.PixOffset(r.Min.X, y):][:4*r.Dx()])
+				}
+			}
+			if direct {
+				if err := t.top.push(row, false); err != nil {
+					return err
+				}
+				continue
+			}
 			switch m := s.(type) {
 			case *image.NRGBA:
 				copy(dst, m.Pix[m.PixOffset(r.Min.X, y):])
@@ -381,6 +427,14 @@ func (m *Image) tiles(zw *zip.Writer, base string, o TileOptions) error {
 			default:
 				draw.Draw(&image.NRGBA{Pix: dst, Stride: len(dst), Rect: image.Rect(r.Min.X, y, r.Max.X, y+1)},
 					image.Rect(r.Min.X, y, r.Max.X, y+1), s, image.Pt(r.Min.X, y), draw.Src)
+			}
+			switch t.bpp {
+			case 3:
+				pixels.ToRGB(row[3*x0:3*(x0+r.Dx())], dst)
+			case 1:
+				for i, o := 0, row[x0:x0+r.Dx()]; i < len(o); i++ {
+					o[i] = dst[4*i]
+				}
 			}
 			if err := t.top.push(row, false); err != nil {
 				return err
@@ -518,6 +572,8 @@ type tiler struct {
 	w, h                        int             // the image's size
 	save                        image.Rectangle // where the image is on the canvas
 	grey, alpha                 bool
+	bpp                         int         // bytes a pixel of the levels' rows
+	wide                        []byte      // a row of the image as NRGBA, when bpp is not 4
 	ink                         color.NRGBA // the background
 	skip                        int         // the SkipBlanks threshold, or -1
 	count                       atomic.Int64
@@ -566,7 +622,7 @@ type tileLevel struct {
 	w, h      int
 	pw        int // the width made even (the last column taken twice)
 	save      image.Rectangle
-	rows      [][]byte // rows y0 to have-1, pw*4 bytes each
+	rows      [][]byte // rows y0 to have-1, pw pixels of the tiler's bpp bytes each
 	y0, have  int
 	tileRow   int
 	tilesDown int
@@ -605,7 +661,7 @@ func (t *tiler) levels(w, h, limit int) error {
 		at := image.Pt((save.Min.X+1)/2, (save.Min.Y+1)/2)
 		save = image.Rectangle{at, at.Add(image.Pt((save.Dx()+1)/2, (save.Dy()+1)/2))}
 		// A row of tiles and its overlaps, and the row held for shrinking.
-		need := int64(t.size+2*t.margin+2) * int64(l.pw) * 4
+		need := int64(t.size+2*t.margin+2) * int64(l.pw) * int64(t.bpp)
 		if err := t.env.Budget.Reserve(need, "tile rows"); err != nil {
 			return err
 		}
@@ -630,13 +686,14 @@ func (l *tileLevel) row() []byte {
 		l.free = l.free[:n-1]
 		return r
 	}
-	return make([]byte, 4*l.pw)
+	return make([]byte, l.t.bpp*l.pw)
 }
 
 // evenOut takes the last column of a row twice, if the width is odd.
 func (l *tileLevel) evenOut(row []byte) {
 	if l.pw != l.w {
-		copy(row[4*l.w:], row[4*l.w-4:4*l.w])
+		n := l.t.bpp
+		copy(row[n*l.w:], row[n*l.w-n:n*l.w])
 	}
 }
 
@@ -703,11 +760,12 @@ func (l *tileLevel) shrink(a, b []byte, pure bool) error {
 // shrinkRow is shrink of rows a and b into out.
 func (l *tileLevel) shrinkRow(out, a, b []byte) {
 	if !l.t.alpha {
+		n := l.t.bpp
 		for x := 0; x < l.below.w; x++ {
-			i := 8 * x
-			for c := 0; c < 4; c++ {
-				s := int(a[i+c]) + int(a[i+4+c]) + int(b[i+c]) + int(b[i+4+c])
-				out[4*x+c] = uint8((s + 2) >> 2)
+			i := 2 * n * x
+			for c := 0; c < n; c++ {
+				s := int(a[i+c]) + int(a[i+n+c]) + int(b[i+c]) + int(b[i+n+c])
+				out[n*x+c] = uint8((s + 2) >> 2)
 			}
 		}
 		return
@@ -756,17 +814,17 @@ func (l *tileLevel) writeRow(r, bottom int) error {
 		if t.grey {
 			g := &image.Gray{Pix: px[:rect.Dx()*rect.Dy()], Stride: rect.Dx(), Rect: rect}
 			for y := top; y < bottom; y++ {
-				src := l.rows[y-l.y0][4*left : 4*right]
-				dst := g.Pix[(y-top)*g.Stride:]
-				for i := range right - left {
-					dst[i] = src[4*i]
-				}
+				copy(g.Pix[(y-top)*g.Stride:], l.rows[y-l.y0][left:right])
 			}
 			img = g
 		} else {
 			n := &image.NRGBA{Pix: px, Stride: 4 * rect.Dx(), Rect: rect}
 			for y := top; y < bottom; y++ {
-				copy(n.Pix[(y-top)*n.Stride:], l.rows[y-l.y0][4*left:4*right])
+				if t.bpp == 3 {
+					pixels.FromRGB(n.Pix[(y-top)*n.Stride:][:4*rect.Dx()], l.rows[y-l.y0][3*left:3*right])
+				} else {
+					copy(n.Pix[(y-top)*n.Stride:], l.rows[y-l.y0][4*left:4*right])
+				}
 			}
 			img = n
 		}
@@ -796,13 +854,10 @@ func (l *tileLevel) writeRow(r, bottom int) error {
 func (l *tileLevel) blank(top, bottom, left, right int) bool {
 	t := l.t
 	ink := [4]int{int(t.ink.R), int(t.ink.G), int(t.ink.B), int(t.ink.A)}
-	bands := 3
-	if t.alpha {
-		bands = 4
-	}
+	bands := t.bpp // the grey, the colours, or those and the alpha
 	for y := top; y < bottom; y++ {
-		row := l.rows[y-l.y0][4*left : 4*right]
-		for i := 0; i < len(row); i += 4 {
+		row := l.rows[y-l.y0][bands*left : bands*right]
+		for i := 0; i < len(row); i += bands {
 			for c := range bands {
 				if d := int(row[i+c]) - ink[c]; d > t.skip || -d > t.skip {
 					return false

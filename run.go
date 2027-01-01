@@ -102,6 +102,7 @@ func (m *Image) newEnv() *pipeline.Env {
 		limit = DefaultMemoryLimit
 	}
 	env := pipeline.NewEnv(limit, m.tempDir)
+	env.SetContext(m.ctx)
 	if n := m.threadCount(); n >= 4 {
 		// The decoder and the operations work on the helpers too, so that
 		// their cores do the encoder's work while they wait.
@@ -163,16 +164,23 @@ func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, 
 	// Also when only the size is wanted: with MethodLibvips the size of
 	// the result depends on it. Nothing is decoded yet.
 	var pre preShrunk
+	// hinted: the decoder was told something for this recipe that pre does
+	// not record (a size to decode at, strips to hand out unconverted): the
+	// image decoded again without it would not be the same.
+	hinted := false
 	if format == "jpeg" {
 		// With hooks the steps are done as written: only a resize that
 		// comes first can have the decoder's help.
-		if z, turn, ok := firstResize(m.chain, r); ok && (z.spec.o.FastShrinkOnLoad || z.spec.o.Method == MethodLibvips) && (len(m.hooks) == 0 || turn == ops.Upright && len(m.chain) > 0 && isResize(m.chain[0])) {
+		if z, turn, ok := firstResize(m.chain, r); ok && (z.spec.o.FastShrinkOnLoad || z.spec.o.Method == MethodLibvips || z.spec.autoShrink()) && (len(m.hooks) == 0 || turn == ops.Upright && len(m.chain) > 0 && isResize(m.chain[0])) {
 			var k int
 			switch {
 			case z.spec.o.Method == MethodPillow:
 				k = pillowDraft(src, z.spec, turn)
+			case z.spec.autoShrink():
+				// Not asked for: as far as leaves the resize a reduction of 2.
+				k = shrinkFactor(src, z.spec, turn, 2)
 			case z.spec.o.Method != MethodLibvips:
-				k = shrinkFactor(src, z.spec, turn)
+				k = shrinkFactor(src, z.spec, turn, 1)
 			case autoTurns(m.chain[:firstResizeAt(m.chain, r)]):
 				// sharp reduces a JPEG as it decodes it unless it turns
 				// it first.
@@ -222,14 +230,14 @@ func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, 
 	}
 	if format == "webp" {
 		// With FastShrinkOnLoad libwebp scales a WebP as it decodes it.
-		if z, turn, ok := firstResize(m.chain, r); ok && z.spec.o.FastShrinkOnLoad && (len(m.hooks) == 0 || turn == ops.Upright && len(m.chain) > 0 && isResize(m.chain[0])) {
+		if z, turn, ok := firstResize(m.chain, r); ok && (z.spec.o.FastShrinkOnLoad || z.spec.autoShrink()) && (len(m.hooks) == 0 || turn == ops.Upright && len(m.chain) > 0 && isResize(m.chain[0])) {
 			j, can := src.(interface{ ScaleOnLoad(w, h int) bool })
 			switch {
 			case !can:
 			case z.spec.o.Method == MethodLibvips && autoTurns(m.chain[:firstResizeAt(m.chain, r)]):
 				// As sharp (see vipsWebPScale).
-				if w, h := vipsWebPScale(src, z.spec, turn); w > 0 {
-					j.ScaleOnLoad(w, h)
+				if w, h := vipsWebPScale(src, z.spec, turn); w > 0 && j.ScaleOnLoad(w, h) {
+					hinted = true
 				}
 			case z.spec.o.Method == MethodDefault && !z.spec.o.LinearLight && storedModel(src) == color.YCbCrModel:
 				// Only a lossy WebP without alpha: libwebp scales the
@@ -246,12 +254,17 @@ func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, 
 		// With FastShrinkOnLoad a pyramid's level is read instead of the
 		// image, the smallest that is at least the size the resize scales
 		// to, as libvips' thumbnail picks one.
-		if z, turn, ok := firstResize(m.chain, r); ok && z.spec.o.FastShrinkOnLoad && z.spec.o.Method == MethodDefault && !z.spec.o.LinearLight && (len(m.hooks) == 0 || turn == ops.Upright && len(m.chain) > 0 && isResize(m.chain[0])) {
+		if z, turn, ok := firstResize(m.chain, r); ok && (z.spec.o.FastShrinkOnLoad || z.spec.autoShrink()) && z.spec.o.Method == MethodDefault && !z.spec.o.LinearLight && (len(m.hooks) == 0 || turn == ops.Upright && len(m.chain) > 0 && isResize(m.chain[0])) {
 			if j, can := src.(interface{ UseLevel(w, h int) bool }); can {
 				b := src.Bounds()
 				dw, dh := z.spec.target(turn.Size(b.Dx(), b.Dy()))
 				iw, ih := turn.Size(dw, dh)
-				if r.fits(dw, dh) == nil && iw > 0 && ih > 0 && j.UseLevel(iw, ih) {
+				// Not asked for: a level of twice the size, at least.
+				lw, lh := iw, ih
+				if !z.spec.o.FastShrinkOnLoad {
+					lw, lh = 2*iw, 2*ih
+				}
+				if r.fits(dw, dh) == nil && iw > 0 && ih > 0 && j.UseLevel(lw, lh) {
 					pre = preShrunk{orig: b.Size(), whole: true}
 				}
 			}
@@ -276,6 +289,7 @@ func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, 
 	// cannot be read, or not a CMYK one) through libvips's CMYK profile, as
 	// libvips and sharp take it. An image made in memory without a profile
 	// keeps the values color.CMYK gives.
+	var cmyk *iccprof.Transform // to sRGB, when the image is CMYK
 	if (!sizeOnly || sizedByPixels(m.chain)) && src.ColorModel() == color.CMYKModel {
 		p, err := iccprof.Parse(meta.ICC)
 		if err != nil || p.Channels() != 4 {
@@ -285,7 +299,8 @@ func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, 
 			}
 		}
 		if p != nil {
-			src = ops.CMYKToSRGB(src, p.ToSRGB())
+			cmyk = p.ToSRGB()
+			src = ops.CMYKToSRGB(src, cmyk)
 			meta.ICC = nil
 		}
 	}
@@ -296,6 +311,22 @@ func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, 
 		}); ok {
 			if in, grey, ok := j.Subsampling(); ok && !grey && m.takesYCbCr(encoder, in) {
 				j.KeepYCbCr()
+				hinted = true
+			}
+		}
+	} else if b := src.Bounds(); format == "jpeg" && encoder != "" && pre.k <= 1 && m.onlyTurns(r) && b.Dx()%2 == 0 && b.Dy()%2 == 0 {
+		// Turned and nothing else, for an encoder that takes YCbCr: a 4:2:0
+		// image with even sides is turned as it is, its 2×2 blocks moved
+		// (ops.Orient), so the decoder hands it out unconverted: half the
+		// bytes to store for the turn, no conversion to RGB and back, and
+		// the colour samples of the file read in the file written.
+		if j, ok := src.(interface {
+			KeepYCbCr()
+			Subsampling() (image.YCbCrSubsampleRatio, bool, bool)
+		}); ok {
+			if in, grey, ok := j.Subsampling(); ok && !grey && in == image.YCbCrSubsampleRatio420 && m.takesYCbCr(encoder, in) {
+				j.KeepYCbCr()
+				hinted = true
 			}
 		}
 	}
@@ -316,7 +347,7 @@ func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, 
 		}
 	}
 	if (top || sizeOnly) && m.ctx != nil {
-		src = cancelable{src, m.ctx}
+		src = &cancelable{src, m.ctx}
 	}
 	var late *lateSource
 	if n := m.threadCount(); top && n > 2 && r.rgbRows != nil {
@@ -326,6 +357,32 @@ func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, 
 		src = late
 	} else if top && n >= 2 {
 		src = pipeline.Async(src)
+	}
+	// An operation that has to see the whole image before it makes any of
+	// it (Trim, Normalize, AutoContrast, Equalize, Enhance) can read the
+	// decoder's image twice instead of keeping a copy of it in working
+	// storage, four bytes a pixel, when the input can be decoded again: a
+	// file or bytes of one of the formats below, decoded as it is stored.
+	// The second decoding takes about as long as writing and reading the
+	// copy did. Only the first operation gets the decoder's image itself.
+	if top && !sizeOnly && len(m.hooks) == 0 && len(m.chain) > 0 && pre == (preShrunk{}) && !hinted && r.rgbRows == nil && decodesTwice[format] && f.again() != nil {
+		threads := m.threadCount()
+		env.SetRestart(src, func() (pipeline.Source, error) {
+			s, err := m.decode(env, f.again(), format)
+			if err != nil {
+				return nil, err
+			}
+			if cmyk != nil {
+				s = ops.CMYKToSRGB(s, cmyk)
+			}
+			if m.ctx != nil {
+				s = &cancelable{s, m.ctx}
+			}
+			if threads >= 2 {
+				s = pipeline.Async(s)
+			}
+			return s, nil
+		})
 	}
 	func() {
 		// On a panic the chain closes itself (applyOps); the input too.
@@ -347,6 +404,11 @@ func (m *Image) buildFrom(env *pipeline.Env, top bool, f *input, format string, 
 	}
 	return src, f, format, meta, nil
 }
+
+// decodesTwice are the formats whose images are read twice rather than
+// copied to working storage (see buildFrom): those decoded at some tens of
+// megapixels a second or more.
+var decodesTwice = map[string]bool{"jpeg": true, "png": true, "webp": true, "gif": true, "bmp": true, "tiff": true, "qoi": true, "tga": true, "pnm": true}
 
 // Metadata reads the header of the input and reports what the file is: its
 // format, its size as stored, whether it has transparency, its EXIF
@@ -456,6 +518,17 @@ func guard(err *error) {
 	}
 }
 
+// ended makes the error of a run that its context ended the context's own,
+// without what the stages it came through put around it (see WithContext).
+func (m *Image) ended(err *error) {
+	if *err == nil || m.ctx == nil {
+		return
+	}
+	if e := m.ctx.Err(); e != nil && errors.Is(*err, e) {
+		*err = e
+	}
+}
+
 // keepOpen is a source whose Close does nothing, for a stage that closes
 // what it reads but is given a source it does not own.
 type keepOpen struct{ pipeline.Source }
@@ -551,13 +624,13 @@ type cancelable struct {
 	ctx context.Context
 }
 
-func (c cancelable) Next() (image.Image, error) {
+func (c *cancelable) Next() (image.Image, error) {
 	if err := c.ctx.Err(); err != nil {
 		return nil, err
 	}
 	return c.Source.Next()
 }
 
-func (c cancelable) Env() *pipeline.Env { return pipeline.EnvOf(c.Source) }
+func (c *cancelable) Env() *pipeline.Env { return pipeline.EnvOf(c.Source) }
 
-func (c cancelable) Opaque() bool { return pipeline.IsOpaque(c.Source) }
+func (c *cancelable) Opaque() bool { return pipeline.IsOpaque(c.Source) }

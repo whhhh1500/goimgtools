@@ -68,22 +68,27 @@ func planes(m image.Image) ([]plane, error) {
 func Record(src Source) (*Recording, error) {
 	env := EnvOf(src)
 	r := &Recording{env: env, spill: NewSpill(env), bounds: src.Bounds(), model: src.ColorModel(), opaque: IsOpaque(src)}
+	// Whatever ends the reading early, a source that panics too, leaves
+	// no temporary file.
+	done := false
+	defer func() {
+		if !done {
+			r.Close()
+		}
+	}()
 	for {
 		m, err := src.Next()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			r.Close()
 			return nil, err
 		}
 		if r.proto != nil && !sameType(r.proto, m) {
-			r.Close()
 			return nil, errors.New("goimgtools: source changed pixel type")
 		}
 		ps, err := planes(m)
 		if err != nil {
-			r.Close()
 			return nil, err
 		}
 		if r.proto == nil {
@@ -99,7 +104,6 @@ func Record(src Source) (*Recording, error) {
 		for _, p := range ps {
 			for y := 0; y < p.rows; y++ {
 				if _, err := r.spill.Write(p.pix[y*p.stride : y*p.stride+p.n]); err != nil {
-					r.Close()
 					return nil, err
 				}
 			}
@@ -109,9 +113,9 @@ func Record(src Source) (*Recording, error) {
 		r.rows = max(r.rows, m.Bounds().Dy())
 	}
 	if r.proto == nil {
-		r.Close()
 		return nil, io.ErrUnexpectedEOF
 	}
+	done = true
 	return r, nil
 }
 
@@ -188,4 +192,96 @@ func (p *replay) Next() (image.Image, error) {
 		}
 	}
 	return view, nil
+}
+
+// Twice is what ReadTwice holds for the second reading of an image: a
+// Recording, or nothing when the image is made again from its start.
+type Twice struct{ rec *Recording }
+
+// Close frees the recording, if there is one. The source of the second
+// reading must not be used after.
+func (t *Twice) Close() {
+	if t.rec != nil {
+		t.rec.Close()
+	}
+}
+
+// ReadTwice reads scan to its end and returns a source of the same image
+// from its first strip, for an operation that has to see all of an image
+// before it makes any of it. scan is a source made over under that looks at
+// the strips as it hands them on (or under itself).
+//
+// The second reading is a Recording of what scan handed on, unless under is
+// a source that can be had again from its start (Env.SetRestart): then
+// under is read to its end and closed, nothing is kept, and the source
+// returned makes under again when its first strip is asked for, with
+// under's kind of strips. Close what ReadTwice returns when the source
+// returned is done with; scan and under are still the caller's to close
+// (closing them a second time is harmless).
+func ReadTwice(scan, under Source) (*Twice, Source, error) {
+	env := EnvOf(under)
+	if env == nil || env.restart == nil || env.restart.root != under {
+		rec, err := Record(scan)
+		if err != nil {
+			return nil, nil, err
+		}
+		replay, err := rec.Source()
+		if err != nil {
+			rec.Close()
+			return nil, nil, err
+		}
+		return &Twice{rec: rec}, replay, nil
+	}
+	again := env.restart.again
+	env.SetRestart(nil, nil)
+	r := &restarted{env: env, bounds: under.Bounds(), model: under.ColorModel(), opaque: IsOpaque(under), open: again}
+	for {
+		if _, err := scan.Next(); err == io.EOF {
+			break
+		} else if err != nil {
+			return nil, nil, err
+		}
+	}
+	// Closed before it is made again: the two are never held at once.
+	scan.Close()
+	return &Twice{}, r, nil
+}
+
+// restarted is a source made again from its start, when its first strip is
+// asked for.
+type restarted struct {
+	env    *Env
+	bounds image.Rectangle
+	model  color.Model
+	opaque bool
+	open   func() (Source, error)
+	src    Source
+	err    error
+}
+
+func (r *restarted) Env() *Env               { return r.env }
+func (r *restarted) Bounds() image.Rectangle { return r.bounds }
+func (r *restarted) ColorModel() color.Model { return r.model }
+func (r *restarted) Opaque() bool            { return r.opaque }
+
+func (r *restarted) Next() (image.Image, error) {
+	if r.src == nil && r.err == nil {
+		if r.src, r.err = r.open(); r.err == nil && r.src.Bounds() != r.bounds {
+			r.err = errors.New("goimgtools: the image read again is not the one read before")
+		}
+	}
+	if r.err != nil {
+		return nil, r.err
+	}
+	return r.src.Next()
+}
+
+func (r *restarted) Close() error {
+	if r.err == nil {
+		r.err = errors.New("goimgtools: source closed")
+	}
+	if r.src != nil {
+		return r.src.Close()
+	}
+	return nil
 }

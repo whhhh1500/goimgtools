@@ -26,11 +26,16 @@ func (e *encoder) subImage(bw *bitWriter, pix []uint32, width int, green bool, h
 		return err
 	}
 	defer e.unreserve(need)
-	var sink memSink
+	tokens := getAs[uint8](e.mem, subImageTokens(total, green))
+	defer putAs(e.mem, tokens)
+	sink := memSink{tokens[:0]}
 	st := newStats(nil)
-	t := newTokenizer(width, total, subImageWindow(total), pix, &sink, st)
+	t := newTokenizer(width, total, subImageWindow(total), pix, &sink, st, e.mem)
 	t.chain, t.nice, t.lit1 = 64, 1024, green
-	if err := t.finish(); err != nil {
+	err := t.finish()
+	t.buf = nil // the caller's
+	t.free()
+	if err != nil {
 		return err
 	}
 	cs, _ := st.histograms(-1).build()
@@ -54,11 +59,16 @@ func subImageWindow(total int64) int {
 // pixels themselves not included.
 func subImageMem(total int64, green bool) int64 {
 	_, nhead, nprev := tokenizerSizes(total, subImageWindow(total))
-	tokens := total + total/64 + 64
+	return int64(nhead+nprev)*4 + int64(subImageTokens(total, green)) + 2*tokenFlush + matchEndBytes
+}
+
+// subImageTokens is how many bytes its tokens take, or nearly.
+func subImageTokens(total int64, green bool) int {
+	n := int(total + total/64 + 64)
 	if !green {
-		tokens *= 4
+		n *= 4
 	}
-	return int64(nhead+nprev)*4 + tokens + 2*tokenFlush + matchEndBytes
+	return n
 }
 
 // plan is how one variant is going to be written.
@@ -84,7 +94,7 @@ var testRLE bool
 const rleMargin = 1.02
 
 // regroupMaxPixels bounds the images whose split into Huffman groups is
-// tried without the colour cache too: on a photograph of 24 megapixels the
+// tried without the colour cache too: on a test picture of 24 megapixels the
 // second split takes 2s and 4MB more, and has not been seen to pay.
 const regroupMaxPixels = 1 << 22
 
@@ -159,11 +169,12 @@ func (e *encoder) planCache(f *frontend, alpha, cache bool) (*plan, error) {
 		if err := e.reserve(need, "webp predictor modes"); err != nil {
 			return nil, err
 		}
-		pix := make([]uint32, len(f.modes))
+		pix := e.mem.get(len(f.modes))
 		for i, m := range f.modes {
 			pix[i] = 0xff000000 | uint32(m)<<8
 		}
 		err := e.subImage(bw, pix, f.tw, true, 0xff000000)
+		e.mem.put(pix)
 		e.unreserve(need)
 		if err != nil {
 			return nil, err
@@ -195,6 +206,17 @@ func (e *encoder) planCache(f *frontend, alpha, cache bool) (*plan, error) {
 }
 
 const replayReadBuf = 64 << 10
+
+// readTokens reads the tokens of f from the start. There is one reader at a
+// time.
+func (e *encoder) readTokens(f *frontend) *pipeline.SeqReader {
+	if e.mem.rd == nil {
+		e.mem.rd = pipeline.NewSeqReader(f.tokens, 0, f.tokens.Size(), replayReadBuf)
+	} else {
+		e.mem.rd.Reset(f.tokens, 0, f.tokens.Size())
+	}
+	return e.mem.rd
+}
 
 // maxGroupBlocks bounds the size of the entropy image.
 const maxGroupBlocks = 16 << 10
@@ -253,7 +275,7 @@ func (e *encoder) groupBy(p *plan, w *walker, hbits uint, want int, done map[[2]
 		return err
 	}
 	if e.gs == nil {
-		e.gs = &grouperScratch{}
+		e.gs = &grouperScratch{mem: e.mem}
 	}
 	// The replays after the first go through the symbols of the blocks,
 	// kept by the first, when they surely fit below the peak of the budget
@@ -272,6 +294,7 @@ func (e *encoder) groupBy(p *plan, w *walker, hbits uint, want int, done map[[2]
 		defer e.unreserve(km)
 	}
 	g := newGrouper(f.sw, f.h, hbits, cacheBits, want, f.tok.lit1, e.gs, keep, words)
+	defer g.free()
 	if keep && workers > 1 {
 		g.par, g.workers = e.env.Parallel, workers
 	}
@@ -281,7 +304,7 @@ func (e *encoder) groupBy(p *plan, w *walker, hbits uint, want int, done map[[2]
 			g.rerun()
 			return nil
 		}
-		return w.run(pipeline.NewSeqReader(f.tokens, 0, size, replayReadBuf), size, g)
+		return w.run(e.readTokens(f), size, g)
 	}
 	for i := 0; i <= e.p.groupIter; i++ {
 		if i > 0 {
@@ -323,12 +346,13 @@ func (e *encoder) groupBy(p *plan, w *walker, hbits uint, want int, done map[[2]
 	if err := e.reserve(npix*4, "webp entropy image"); err != nil {
 		return err
 	}
-	pix := make([]uint32, npix)
+	pix := e.mem.get(int(npix))
 	for i, a := range g.assign {
 		pix[i] = 0xff000000 | uint32(a)<<8 // at most 256 groups: the index fits in green
 	}
 	var img bitWriter
 	err := e.subImage(&img, pix, g.tw, true, 0xff000000)
+	e.mem.put(pix)
 	e.unreserve(npix * 4)
 	if err != nil {
 		return err
@@ -360,6 +384,7 @@ func (e *encoder) write(rc *race, alpha bool) error {
 		}
 	}
 	if e.opt != nil {
+		e.mem.opts = append(e.mem.opts, e.opt)
 		e.opt = nil
 		e.unreserve(optimalBytes)
 	}
@@ -410,7 +435,11 @@ func (e *encoder) write(rc *race, alpha bool) error {
 			// cache in step with the decoder.
 			wk.cacheBits = st.cands[p.cache].bits
 			wk.cache = make([]uint32, 1<<wk.cacheBits)
-			wk.ring = f.tok.buf
+			if e.ring == nil {
+				_, _, n := tokenizerSizes(f.total, f.tok.wsize)
+				e.ring = e.mem.get(n)
+			}
+			wk.ring = e.ring
 			wk.ringMask = f.tok.wmask
 		}
 		return wk
@@ -472,11 +501,12 @@ func (e *encoder) write(rc *race, alpha bool) error {
 		if err := e.reserve(npix*4, "webp entropy image"); err != nil {
 			return err
 		}
-		pix := make([]uint32, npix)
+		pix := e.mem.get(int(npix))
 		for i, a := range best.assign {
 			pix[i] = 0xff000000 | uint32(a)<<8
 		}
 		err := e.subImage(bw, pix, best.tw, true, 0xff000000)
+		e.mem.put(pix)
 		e.unreserve(npix * 4)
 		if err != nil {
 			return err
@@ -488,8 +518,7 @@ func (e *encoder) write(rc *race, alpha bool) error {
 		}
 	}
 	em := &emitter{bw: bw, groups: best.groups, assign: best.assign, hbits: best.hbits, tw: best.tw}
-	rd := pipeline.NewSeqReader(f.tokens, 0, f.tokens.Size(), replayReadBuf)
-	if err := wk.run(rd, f.tokens.Size(), em); err != nil {
+	if err := wk.run(e.readTokens(f), f.tokens.Size(), em); err != nil {
 		return err
 	}
 	if bw.err != nil {

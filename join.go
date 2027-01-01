@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"io"
 
+	"github.com/whhhh1500/goimgtools/internal/pixels"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
@@ -201,28 +202,10 @@ func (c *gridCell) copyRow(dst []uint8, y int) error {
 		}
 		c.cur = s
 	}
-	dst = dst[:4*c.w]
-	switch s := c.cur.(type) {
-	case *image.NRGBA:
-		copy(dst, s.Pix[s.PixOffset(b.Min.X, abs):])
-	case *image.Gray:
-		for x, v := range s.Pix[s.PixOffset(b.Min.X, abs):][:c.w] {
-			dst[4*x], dst[4*x+1], dst[4*x+2], dst[4*x+3] = v, v, v, 255
-		}
-	case *image.YCbCr:
-		for x := 0; x < c.w; x++ {
-			yi, ci := s.YOffset(b.Min.X+x, abs), s.COffset(b.Min.X+x, abs)
-			r, g, bl := color.YCbCrToRGB(s.Y[yi], s.Cb[ci], s.Cr[ci])
-			dst[4*x], dst[4*x+1], dst[4*x+2], dst[4*x+3] = r, g, bl, 255
-		}
-	default:
-		for x := 0; x < c.w; x++ {
-			p := color.NRGBAModel.Convert(s.At(b.Min.X+x, abs)).(color.NRGBA)
-			dst[4*x], dst[4*x+1], dst[4*x+2], dst[4*x+3] = p.R, p.G, p.B, p.A
-		}
-	}
+	pixels.RowNRGBA(dst, c.cur, b.Min.X, abs, c.w)
 	return nil
 }
+
 func (j *gridSource) Next() (image.Image, error) {
 	if j.closed {
 		return nil, errors.New("goimgtools: Join: read after Close")

@@ -101,6 +101,7 @@ type options struct {
 	position, resizeMethod                         *string
 	reducingGap                                    *float64
 	flip, flop, noEnlarge, fast, linearLight       *bool
+	fullDecode                                     *bool
 	watermark, wmText, gravity, offset, wmGap      *string
 	wmRatio, wmAnchor, wmPivot                     *string
 	wmWidth                                        *string
@@ -175,7 +176,8 @@ func register(fs *flag.FlagSet) *options {
 		sharpen:         fs.String("sharpen", "", "sharpen: mild (a quick 3x3 sharpen, good after shrinking), an unsharp mask `SIGMA[,AMOUNT[,THRESHOLD]]` as Pillow's (amount 1.5, threshold 0 by default), or SIGMA,libvips[,FLAT,JAGGED,JAGGED_FROM,MAX_BRIGHTEN,MAX_DARKEN] as sharp's (the lightness alone; 1,2,2,10,20 by default)"),
 		kernel:          fs.String("kernel", "cubic", "resize filter: nearest, linear, cubic, mitchell, lanczos2, lanczos3, mks2013, mks2021, box, hamming"),
 		noEnlarge:       fs.Bool("no-enlarge", false, "never make the image larger than it is"),
-		fast:            fs.Bool("fast-shrink", false, "let a JPEG reduced to half size or less, or a lossy WebP without alpha to a third, be shrunk while it is decoded, and a pyramid TIFF be read from its nearest level (with -resize-method libvips, sharp's fastShrinkOnLoad, every WebP): faster, pixels differ slightly"),
+		fast:            fs.Bool("fast-shrink", false, "let a JPEG reduced to half size or less, or a lossy WebP without alpha to a third, be shrunk while it is decoded, and a pyramid TIFF be read from its nearest level (with -resize-method libvips, sharp's fastShrinkOnLoad, every WebP): faster, pixels differ slightly; without it the decoder still reduces the image when that leaves the resize a reduction of 2 (a quarter of the size or less)"),
+		fullDecode:      fs.Bool("full-decode", false, "decode every pixel of the image before -resize, also where the decoder could reduce it first (see -fast-shrink): slower"),
 		crop:            fs.String("crop", "", "keep the region `X,Y,W,H` (pixels, before resizing)"),
 		flatten:         fs.String("flatten", "", "replace transparency with a background `color`: white, black or #rrggbb"),
 		watermark:       fs.String("watermark", "", "image `file` to draw on top"),
@@ -612,7 +614,7 @@ func (o *options) image(in, out string) (*goimgtools.Image, error) {
 		if !ok {
 			return nil, fmt.Errorf("-resize-method: want draw, libvips or pillow, got %q", *o.resizeMethod)
 		}
-		ro := goimgtools.ResizeOptions{Fit: f, WithoutEnlargement: *o.noEnlarge, FastShrinkOnLoad: *o.fast,
+		ro := goimgtools.ResizeOptions{Fit: f, WithoutEnlargement: *o.noEnlarge, FastShrinkOnLoad: *o.fast, FullDecode: *o.fullDecode,
 			Background: bg, Kernel: k, LinearLight: *o.linearLight, Method: method, ReducingGap: *o.reducingGap}
 		switch p := strings.ToLower(*o.position); p {
 		case "entropy":

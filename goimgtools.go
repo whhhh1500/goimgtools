@@ -164,9 +164,10 @@ func (m *Image) Clone() *Image {
 
 // WithContext makes the run stop when ctx is cancelled or its deadline
 // passes; the run then returns ctx.Err(). The context is looked at between
-// strips of the image (a few rows), while decoding and while encoding, so a
-// run ends within a moment of the cancellation; a file being written is
-// removed.
+// strips of the image (a few rows), while decoding and while encoding, and
+// where the working storage is used, so a run ends within a moment of the
+// cancellation (a PNG of level 10 within a few seconds); a file being
+// written is removed.
 func (m *Image) WithContext(ctx context.Context) *Image { m.ctx = ctx; return m }
 
 // first returns the one optional value a method was given, or the zero

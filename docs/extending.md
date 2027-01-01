@@ -99,6 +99,8 @@ return pipeline.Map(src, func(strip *image.NRGBA) error {
 - Do not read pixels when the stage is created (creation must be inexpensive and the size known immediately); reading begins at the first `Next`.
 - `Close` must close the stream the stage reads and return the memory budget it holds. It is called only once, and is also called after an error.
 - For buffers that grow with the image (a strip, a full row, data retained until the end), call `Env().Budget.Reserve` before allocation and `Release` when freeing; data that may be large belongs in `Spill` or `Scratch`. The memory limit is enforced by this rule.
+- A stage that computes for long between reading and writing should ask `Env().Err()` now and then: once the run is cancelled (`WithContext`) it returns an error, which the stage returns as it is. `Spill` and `Scratch` already check it.
+- A stage that has to see the whole image before it can make any of it reads it through `pipeline.ReadTwice(scan, src)`: a copy in working storage (`pipeline.Record`), or, where `src` is the decoder's image of a file or of bytes and the stage is the first of the recipe, a second decoding with nothing kept. A part of a run that wants a budget of its own takes `Env().Sub(limit)`, which shares the run's threads, temporary directory and context.
 
 ## Custom types: embedding `*Image`
 

@@ -178,6 +178,17 @@ func (m *Image) untouched(r *run) bool {
 	return true
 }
 
+// onlyTurns reports whether the recipe is turns and nothing else (Rotate by
+// quarter turns, Flip, Flop, AutoOrient), without hooks, that together are
+// more than a left-right mirror: what ops.Orient stores the image for.
+func (m *Image) onlyTurns(r *run) bool {
+	if len(m.chain) == 0 || len(m.hooks) > 0 {
+		return false
+	}
+	turn, end := turnsFrom(m.chain, 0, r)
+	return end == len(m.chain) && turn != ops.Upright && turn != ops.Flop
+}
+
 // resizeSpec is the size a Resize asks for.
 type resizeSpec struct {
 	width, height int
@@ -784,8 +795,9 @@ func (m *Image) buildEnlarging(env *pipeline.Env, z resizeOp) (pipeline.Source, 
 		src, closer, _, _, err := m.buildFrom(env, false, f, format, false, "")
 		return src, closer, none, err
 	}
-	// Without the Resize: for z (no FastShrinkOnLoad, MethodDefault) and
-	// this format the decoder is the same with it.
+	// Without the Resize: the image is decoded whole, also where the
+	// decoder would have reduced it for z (a reduction to a quarter or
+	// less, which is then made from every pixel).
 	bare := *m
 	bare.chain = nil
 	src, closer, _, _, err := bare.buildFrom(env, false, f, format, false, "")
@@ -993,24 +1005,41 @@ func vipsWebPScale(src pipeline.Source, z resizeSpec, turn ops.Orientation) (int
 }
 
 // webpScale is the size a lossy WebP is decoded at, as libwebp scales it
-// while decoding it, for the resize z (with MethodDefault and FastShrinkOnLoad)
-// after turn: twice the size of the result, which leaves the kernel a
-// reduction of 2, when that is at most a third of the image each way; 0, 0
+// while decoding it, for the resize z (with MethodDefault) after turn:
+// twice the size of the result, which leaves the kernel a reduction of 2,
+// when that is at most a third of the image each way (with
+// FastShrinkOnLoad; at most a quarter without, see autoShrink); 0, 0
 // otherwise.
 func webpScale(src pipeline.Source, z resizeSpec, turn ops.Orientation) (int, int) {
 	b := src.Bounds()
 	dw, dh := turn.Size(z.target(turn.Size(b.Dx(), b.Dy())))
-	if dw < 1 || dh < 1 || b.Dx() < 3*dw || b.Dy() < 3*dh {
+	least := 3
+	if !z.o.FastShrinkOnLoad {
+		least = 4
+	}
+	if dw < 1 || dh < 1 || b.Dx() < least*dw || b.Dy() < least*dh {
 		return 0, 0
 	}
 	return 2 * dw, 2 * dh
 }
 
+// autoShrink reports whether the resize z, which does not ask for
+// FastShrinkOnLoad, has the decoder reduce the image all the same, as far as
+// leaves it a reduction of 2: the default method, unless it is to weigh
+// every pixel (FullDecode), picks single ones (KernelNearest) or works in
+// linear light, which a reduction of the encoded levels would spoil.
+func (z resizeSpec) autoShrink() bool {
+	o := z.o
+	return o.Method == MethodDefault && !o.FastShrinkOnLoad && !o.FullDecode && !o.LinearLight &&
+		(o.Kernel != KernelNearest || o.CustomKernel != nil)
+}
+
 // shrinkFactor picks the largest of 8, 4 and 2 that still leaves the resize
-// z a reduction to do in both directions, or 1 when there is none or the
-// decoder's strips cannot be shrunk. turn is what is done to the image
-// before the resize.
-func shrinkFactor(src pipeline.Source, z resizeSpec, turn ops.Orientation) int {
+// z a reduction to do in both directions (of at least leave: 1, or 2 for a
+// resize that did not ask for it, see autoShrink), or 1 when there is none
+// or the decoder's strips cannot be shrunk. turn is what is done to the
+// image before the resize.
+func shrinkFactor(src pipeline.Source, z resizeSpec, turn ops.Orientation, leave int) int {
 	j, ok := src.(interface {
 		Subsampling() (image.YCbCrSubsampleRatio, bool, bool)
 	})
@@ -1024,7 +1053,7 @@ func shrinkFactor(src pipeline.Source, z resizeSpec, turn ops.Orientation) int {
 	b := src.Bounds()
 	dw, dh := turn.Size(z.target(turn.Size(b.Dx(), b.Dy())))
 	for _, k := range []int{8, 4, 2} {
-		if b.Dx() >= k*dw && b.Dy() >= k*dh {
+		if b.Dx() >= leave*k*dw && b.Dy() >= leave*k*dh {
 			return k
 		}
 	}

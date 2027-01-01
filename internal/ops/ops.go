@@ -301,7 +301,20 @@ func (o *overlay) drawRows(m image.Image, r image.Rectangle) error {
 	}
 	sp := part.Min.Add(off)
 	if o.mode != BlendOver {
-		drawBlend(out, o.piece.base, part, m.(*image.NRGBA), sp, o.mode)
+		// The arithmetic of a blend mode is a hundred times that of a copy:
+		// with helpers, the rows are shared out (each pixel depends on
+		// itself alone).
+		top := m.(*image.NRGBA)
+		parts := min(o.env.Helpers()+1, part.Dy(), part.Dx()*part.Dy()>>14)
+		if parts <= 1 {
+			drawBlend(out, o.piece.base, part, top, sp, o.mode)
+			return nil
+		}
+		o.env.Parallel(parts, func(k int) {
+			r := part
+			r.Min.Y, r.Max.Y = part.Min.Y+k*part.Dy()/parts, part.Min.Y+(k+1)*part.Dy()/parts
+			drawBlend(out, o.piece.base, r, top, sp.Add(image.Pt(0, r.Min.Y-part.Min.Y)), o.mode)
+		})
 		return nil
 	}
 	n := 4 * part.Dx()

@@ -225,6 +225,8 @@ func tenRuns(total int64) int {
 func newTenCompressor(n, runs int, env *pipeline.Env, lanes int) *tenCompressor {
 	opts := zopfliOptions
 	opts.NumIterations = runs
+	// Cancelled, a block is finished quickly, and drain gives the error.
+	opts.Stop = func() bool { return env.Err() != nil }
 	t := &tenCompressor{z: zopfli.New(opts, n), d: deflate.New(nearLevels[9]), alt: make([]byte, 0, n+zOutSlack)}
 	if lanes > 1 {
 		t.z.SetWorkers(&envWorkers{env: env, lanes: lanes})
@@ -843,6 +845,9 @@ func (z *zBlocks) drain() error {
 	b.wait = nil
 	if b.err != nil {
 		return b.err
+	}
+	if err := z.env.Err(); err != nil {
+		return err
 	}
 	if b.bits != 0 {
 		if err := z.writeBits(b); err != nil {

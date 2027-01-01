@@ -93,7 +93,7 @@ func TestFindRuns(t *testing.T) {
 			}
 		}
 		mk := func() *tokenizer {
-			tk := newTokenizer(w, int64(n), 1<<12, buf, io.Discard, newStats(nil))
+			tk := newTokenizer(w, int64(n), 1<<12, buf, io.Discard, newStats(nil), new(store))
 			tk.chain, tk.nice = []int{4, 32, 256}[round%3], []int{64, 4096}[round%2]
 			return tk
 		}

@@ -419,11 +419,13 @@ func (e *apngEncoder) write(w io.Writer) error {
 			return fmt.Errorf("frame %d: %w", i+1, err)
 		}
 		if err := flush(c.dispose); err != nil {
+			c.data.Close()
 			return err
 		}
 		// What this frame is drawn on, for the PREVIOUS of the next.
 		if i > 0 {
 			if err := e.keepBase(i, c.dispose, pend.rect); err != nil {
+				c.data.Close()
 				return err
 			}
 		}

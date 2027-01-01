@@ -1,5 +1,5 @@
 # Inputs of 6000x4000 for the formats the comparison has no row for, made
-# from the photograph big420.jpg: PCX, SGI, DDS, XBM by Pillow; PSD, FITS
+# from the test picture big420.jpg: PCX, SGI, DDS, XBM by Pillow; PSD, FITS
 # and XPM written here (Pillow writes none of them); an SVG of many shapes.
 import random, struct, sys
 from PIL import Image
@@ -80,7 +80,7 @@ with open(out + r"\warm_33.cube", "w", newline="\n") as f:
                 R, G, B = r / (n - 1), g / (n - 1), b / (n - 1)
                 f.write("%.6f %.6f %.6f\n" % (min(1, R * 1.08 + 0.02), G * 1.0 + 0.01, B * 0.9))
 
-# Ten copies of the photograph, for the batch command.
+# Ten copies of the test picture, for the batch command.
 import os, shutil
 os.makedirs(out + r"\batch", exist_ok=True)
 for i in range(10):

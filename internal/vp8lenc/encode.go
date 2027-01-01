@@ -53,6 +53,12 @@ type Options struct {
 	// blocks suit simple images, an alpha plane, whose predictor modes
 	// cost more than they save in small blocks.
 	PredictorBits int
+	// ChainMax, when set, is the most positions of a hash chain a match
+	// search goes through, whatever the effort: the long chains of the
+	// variants without the predictor (256 from the default effort), which
+	// make screenshots smaller, take most of the time of an alpha plane with
+	// soft edges and make it no smaller.
+	ChainMax int
 	// FastParse leaves out the optimal parse of effort 4 and above (the
 	// matches are then chosen one after the other, as below it): several
 	// times faster on large images, for files a few percent larger.
@@ -67,6 +73,9 @@ type Options struct {
 	// 1<<NearLossless (see nearlossless.go): each channel then comes back
 	// within half of that of what it was. 0 keeps every pixel.
 	NearLossless int
+	// Keep, if set, has the working memory the encoder starts with, and is
+	// left what it used. No two encodings may have it at the same time.
+	Keep *Keep
 }
 
 // DefaultEffort is used when Options is nil or Effort is zero.
@@ -184,12 +193,18 @@ func Encode(w io.Writer, src pipeline.Source, o *Options) error {
 		}
 		effort = o.Effort
 	}
-	e := &encoder{env: pipeline.EnvOf(src), out: w, w: b.Dx(), h: b.Dy(), p: paramsFor(effort)}
+	e := &encoder{env: pipeline.EnvOf(src), out: w, w: b.Dx(), h: b.Dy(), p: paramsFor(effort), mem: new(store)}
+	if o != nil && o.Keep != nil {
+		e.mem = &o.Keep.s
+	}
 	if o != nil && o.PredictorBits > 0 {
 		e.p.predBits = uint(min(max(o.PredictorBits, 2), 9))
 	}
 	if o != nil && o.FastParse {
 		e.p.optimal, e.p.optimalRaw = false, false
+	}
+	if o != nil && o.ChainMax > 0 {
+		e.p.chain, e.p.chainRaw = min(e.p.chain, o.ChainMax), min(e.p.chainRaw, o.ChainMax)
 	}
 	if o != nil {
 		if o.NearLossless < 0 || o.NearLossless > 5 {
@@ -210,8 +225,11 @@ type encoder struct {
 	probe    *probe
 	fes      []*frontend // every variant started, closed or not
 	opt      *optimal    // the optimal parse, shared by the variants
+	opt2     *optimal    // a second, for two at a time (see runTrial)
 	gs       *grouperScratch
-	replay   bool // tests: the grouper replays the tokens every time, keeping nothing
+	mem      *store
+	ring     []uint32 // see write
+	replay   bool     // tests: the grouper replays the tokens every time, keeping nothing
 	// Options.Clean and Options.NearLossless.
 	clean        bool
 	nearLossless int
@@ -264,6 +282,16 @@ func (e *encoder) close() {
 	for _, f := range e.fes {
 		f.close()
 	}
+	e.mem.put(e.ring)
+	if e.gs != nil {
+		e.gs.free()
+	}
+	for _, o := range []*optimal{e.opt, e.opt2} {
+		if o != nil {
+			e.mem.opts = append(e.mem.opts, o)
+		}
+	}
+	e.mem.trim()
 	e.env.Budget.Release(e.reserved)
 	e.reserved = 0
 }
@@ -457,6 +485,12 @@ type race struct {
 	par    bool
 	optMem int64
 	errs   []error
+	// The rows of the trial (see try), as pixels and, for the variants that
+	// use a colour table, as indices; tryRows is how many there are to be,
+	// 0 once it is over.
+	rows           []uint32
+	idxs           []byte
+	nrows, tryRows int
 }
 
 // raceMem is the budget a variant should have to itself; with less than
@@ -536,15 +570,12 @@ func (e *encoder) newRace(palette []uint32, specs ...spec) (*race, error) {
 	if helpers := e.env.Helpers(); helpers > 0 {
 		var share []*frontend
 		for _, f := range rc.alive {
-			if f.tok.opt != nil {
+			if f.optimal() {
 				share = append(share, f)
 			}
 		}
 		need := int64(max(len(share)-1, 0)) * optimalBytes
 		if len(rc.alive) > 1 && need <= min(e.avail(), e.room())/4 && e.reserve(need, "webp optimal parse") == nil {
-			for _, f := range share[min(1, len(share)):] {
-				f.tok.opt = newOptimal()
-			}
 			rc.par, rc.optMem, rc.errs = true, need, make([]error, len(rc.alive))
 		}
 		// And the optimal parse of each searches on several cores.
@@ -555,12 +586,7 @@ func (e *encoder) newRace(palette []uint32, specs ...spec) (*race, error) {
 				break
 			}
 			f.passOne += mem
-			t := f.tok
-			t.saved = make([]uint32, optimalStretch)
-			for range parts {
-				t.searchers = append(t.searchers, &tokenizer{ends: make([]matchEnd, searcherEnds)})
-			}
-			t.par = e.env.Parallel
+			f.searchers = parts
 		}
 	}
 	// A variant with subtract green forced on is meant to run against its
@@ -577,7 +603,159 @@ func (e *encoder) newRace(palette []uint32, specs ...spec) (*race, error) {
 			f.sgKnown, f.sg = false, false
 		}
 	}
+	if len(rc.alive) > 2 && !testSideBySide {
+		rc.tryRows = min(e.h, (raceFirst+e.w-1)/e.w)
+	} else {
+		rc.start(rc.alive)
+	}
 	return rc, nil
+}
+
+// Tests: testSideBySide leaves out the trial, testRerun is called when a
+// variant runs again.
+var (
+	testSideBySide bool
+	testRerun      func(*frontend)
+)
+
+// start starts variants that are to run side by side.
+func (rc *race) start(fs []*frontend) {
+	for _, f := range fs {
+		f.start()
+	}
+	rc.ownParses()
+}
+
+// ownParses gives every variant alive an optimal parse of its own, if they
+// are fed at the same time.
+func (rc *race) ownParses() {
+	if !rc.par {
+		return
+	}
+	next := []*optimal{rc.e.opt, rc.e.opt2}
+	for _, f := range rc.alive {
+		if f.tok.opt == nil {
+			continue
+		}
+		f.tok.opt = nil
+		if len(next) > 0 {
+			f.tok.opt, next = next[0], next[1:]
+		}
+		if f.tok.opt == nil {
+			f.tok.opt = newOptimal()
+		}
+	}
+}
+
+// try is the start of the race, up to the first comparison (or the end of the
+// picture, if that comes first): the variants run one after the other over the
+// same rows, instead of side by side, and one that has lost already gives its
+// memory back before the next starts, so that there are seldom more than two in
+// memory. It has lost when the comparison would drop it going by those that
+// have run: the others can only make the best better. That holds if the
+// comparison takes place at all, which it does not when one of them has coded
+// too little (see compare): then all of them go on, and those that gave their
+// memory back run again. The result is the same as side by side.
+//
+// With helpers two run at a time. That takes little more memory: the second
+// is the one without the predictor, whose window is as large as those of two
+// others, and which seldom stays.
+func (rc *race) try() error {
+	e := rc.e
+	compare := rc.fed >= rc.next
+	n := 1
+	if rc.par {
+		n = 2
+	}
+	for i := 0; i < len(rc.alive); i += n {
+		ran := rc.alive[:min(i+n, len(rc.alive))]
+		if err := rc.runTrial(ran[i:]); err != nil {
+			return err
+		}
+		if !compare {
+			continue
+		}
+		drop, _, ok := rc.losers(ran)
+		if !ok {
+			// It will not take place: none is dropped.
+			compare = false
+			for _, f := range ran {
+				if f.parked {
+					if testRerun != nil {
+						testRerun(f)
+					}
+					if err := rc.runTrial([]*frontend{f}); err != nil {
+						return err
+					}
+				}
+			}
+			continue
+		}
+		for k, f := range ran {
+			if drop[k] && !f.parked {
+				f.park()
+			}
+		}
+	}
+	e.mem.put(rc.rows)
+	putAs(e.mem, rc.idxs)
+	rc.rows, rc.idxs, rc.tryRows = nil, nil, 0
+	if rc.fed >= rc.next {
+		rc.compare()
+	}
+	rc.ownParses()
+	return nil
+}
+
+// runTrial feeds the rows of the trial to the variants of fs, from the start,
+// and finishes them if that is the whole picture and it is too small for a
+// comparison.
+func (rc *race) runTrial(fs []*frontend) error {
+	for i, f := range fs {
+		f.start()
+		if i > 0 && f.tok.opt != nil {
+			if rc.e.opt2 == nil {
+				rc.e.opt2 = rc.e.mem.optimal()
+			}
+			f.tok.opt = rc.e.opt2
+		}
+	}
+	w := rc.e.w
+	whole := rc.nrows == rc.e.h && rc.fed < rc.next
+	run := func(f *frontend) (err error) {
+		for y := 0; y < rc.nrows && err == nil; y++ {
+			if f.kind == kindIndex {
+				err = f.feedIndex(rc.idxs[y*w : (y+1)*w])
+			} else {
+				err = f.feedRow(rc.rows[y*w : (y+1)*w])
+			}
+		}
+		if err == nil && whole {
+			err = f.end()
+		}
+		return err
+	}
+	if len(fs) == 1 {
+		if err := run(fs[0]); err != nil {
+			return err
+		}
+	} else {
+		errs := rc.errs[:len(fs)]
+		rc.e.env.Parallel(len(fs), func(i int) { errs[i] = run(fs[i]) })
+		for _, err := range errs {
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if whole {
+		for _, f := range fs {
+			if err := f.finish(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // family reports whether two variants differ only in subtract green or in
@@ -600,6 +778,22 @@ func (rc *race) wantsARGB() bool {
 // feed hands one image row to every variant still running: as pixels, and
 // (for the variants that use a colour table) as indices.
 func (rc *race) feed(row []uint32, idx []byte) error {
+	if w := rc.e.w; rc.tryRows > 0 {
+		if rc.rows == nil {
+			rc.rows = rc.e.mem.get(rc.tryRows * w)
+			if idx != nil {
+				rc.idxs = getAs[uint8](rc.e.mem, rc.tryRows*w)
+			}
+		}
+		copy(rc.rows[rc.nrows*w:], row)
+		copy(rc.idxs[min(rc.nrows*w, len(rc.idxs)):], idx)
+		rc.nrows++
+		rc.fed += int64(w)
+		if rc.nrows == rc.tryRows {
+			return rc.try()
+		}
+		return nil
+	}
 	one := func(f *frontend) error {
 		if f.kind == kindIndex {
 			return f.feedIndex(idx)
@@ -628,58 +822,15 @@ func (rc *race) feed(row []uint32, idx []byte) error {
 	return nil
 }
 
-// compare projects the final size of every variant from what it has coded
-// so far and drops the ones that are too far behind the best.
+// compare drops the variants that are too far behind the best.
 func (rc *race) compare() {
-	proj := make([]float64, len(rc.alive))
-	best, least := math.Inf(1), math.Inf(1)
-	for i, f := range rc.alive {
-		done := f.tok.cur
-		if done < raceFirst/8 {
-			return // not enough coded yet to judge; try again after the next row
-		}
-		est := f.tok.st.estimate()
-		if f.cc != nil {
-			est += f.cc.bits()
-		}
-		least = min(least, est)
-		proj[i] = est * float64(f.total) / float64(done)
-		best = min(best, proj[i])
+	drop, again, ok := rc.losers(rc.alive)
+	if again {
+		return // try again after the next row
 	}
 	rc.next *= 2
-	if least < raceMinBits {
-		// What was coded so far is too little to tell the variants apart
-		// (the top of a picture that is mostly blank): judge later.
+	if !ok {
 		return
-	}
-	// Of the variants of one family only the best goes on: what has been
-	// coded is enough to tell them apart, and they all run the predictor
-	// search, the expensive part.
-	drop := make([]bool, len(rc.alive))
-	// Within a family, the cross-color transform has to be well ahead
-	// to win: what is coded so far misjudges it (a photograph whose first
-	// quarter it codes 2% smaller can come out 0.6% larger).
-	fam := make([]float64, len(rc.alive))
-	for i, f := range rc.alive {
-		fam[i] = proj[i]
-		if f.cross {
-			fam[i] *= crossRaceMargin
-		}
-	}
-	for i, f := range rc.alive {
-		ratio := rc.e.p.dropRatio
-		if f.exact {
-			// The lossless variant beside near-lossless ones goes on only
-			// while it is the best: it is there for the images it wins by
-			// far.
-			ratio = 1
-		}
-		drop[i] = proj[i] > best*ratio
-		for j, o := range rc.alive {
-			if j != i && family(f, o) && (fam[j] < fam[i] || fam[j] == fam[i] && j < i) {
-				drop[i] = true
-			}
-		}
 	}
 	keep := rc.alive[:0]
 	for i, f := range rc.alive {
@@ -690,4 +841,56 @@ func (rc *race) compare() {
 		}
 	}
 	rc.alive = keep
+}
+
+// losers projects the final size of every variant of fs from what it has
+// coded so far and tells which are to be dropped. ok is false when it is too
+// early to say: again when one is not far enough, or for what was coded.
+func (rc *race) losers(fs []*frontend) (drop []bool, again, ok bool) {
+	proj := make([]float64, len(fs))
+	best, least := math.Inf(1), math.Inf(1)
+	for i, f := range fs {
+		at := f.standing()
+		if at.done < raceFirst/8 {
+			return nil, true, false
+		}
+		least = min(least, at.bits)
+		proj[i] = at.bits * float64(f.total) / float64(at.done)
+		best = min(best, proj[i])
+	}
+	if least < raceMinBits {
+		// What was coded so far is too little to tell the variants apart
+		// (the top of a picture that is mostly blank): judge later.
+		return nil, false, false
+	}
+	// Of the variants of one family only the best goes on: what has been
+	// coded is enough to tell them apart, and they all run the predictor
+	// search, the expensive part.
+	drop = make([]bool, len(fs))
+	// Within a family, the cross-color transform has to be well ahead
+	// to win: what is coded so far misjudges it (a photograph whose first
+	// quarter it codes 2% smaller can come out 0.6% larger).
+	fam := make([]float64, len(fs))
+	for i, f := range fs {
+		fam[i] = proj[i]
+		if f.cross {
+			fam[i] *= crossRaceMargin
+		}
+	}
+	for i, f := range fs {
+		ratio := rc.e.p.dropRatio
+		if f.exact {
+			// The lossless variant beside near-lossless ones goes on only
+			// while it is the best: it is there for the images it wins by
+			// far.
+			ratio = 1
+		}
+		drop[i] = proj[i] > best*ratio
+		for j, o := range fs {
+			if j != i && family(f, o) && (fam[j] < fam[i] || fam[j] == fam[i] && j < i) {
+				drop[i] = true
+			}
+		}
+	}
+	return drop, false, true
 }

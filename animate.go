@@ -987,7 +987,7 @@ func (s *frameSeq) next() (pipeline.Source, int, error) {
 	}
 	var src pipeline.Source = cs
 	if s.m.ctx != nil {
-		src = cancelable{src, s.m.ctx}
+		src = &cancelable{src, s.m.ctx}
 	}
 	m := s.m
 	out, err := applyOps(m.chain, src, &run{exifOrient: s.orient, maxPixels: m.outputLimit(), hooks: m.hooks}, preShrunk{})

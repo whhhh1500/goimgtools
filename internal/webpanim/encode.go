@@ -102,6 +102,7 @@ type encoder struct {
 	fav, left, stretch int
 	every              bool
 	lanes              []*pipeline.Env // see atOnce
+	mem                *vp8lenc.Keep   // of the lossless frames, when all are
 }
 
 // Encode writes the frames next hands out as an animated WebP: each a
@@ -130,6 +131,9 @@ func Encode(w io.Writer, env *pipeline.Env, o Options, next func() (pipeline.Sou
 	e.maxDiff = maxDiff(vp8enc.DefaultQuality)
 	if q := o.Quality; q >= 1 && q <= 100 { // (another is the encoder's to refuse)
 		e.maxDiff = maxDiff(q)
+	}
+	if o.Lossless {
+		e.mem = new(vp8lenc.Keep)
 	}
 	defer e.close()
 	size := int64(e.w) * int64(e.h) * 4
@@ -497,7 +501,7 @@ func (e *encoder) encode(env *pipeline.Env, p plan, opaque bool) (*pipeline.Spil
 	file.Expect(int64(p.rect.Dx()) * int64(p.rect.Dy()) / 4)
 	var err error
 	if p.lossless {
-		o := &vp8lenc.Options{Effort: e.o.Effort, Clean: !e.o.Exact}
+		o := &vp8lenc.Options{Effort: e.o.Effort, Clean: !e.o.Exact, Keep: e.mem}
 		if e.o.Lossless {
 			o.NearLossless = e.o.NearLossless
 		}

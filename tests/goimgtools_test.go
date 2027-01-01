@@ -269,7 +269,7 @@ func TestFastShrinkOnLoad(t *testing.T) {
 		return m
 	}
 	fast := ResizeOptions{Fit: FitInside, FastShrinkOnLoad: true}
-	slow := ResizeOptions{Fit: FitInside}
+	slow := ResizeOptions{Fit: FitInside, FullDecode: true}
 	for _, size := range [][2]int{{640, 480}, {641, 479}, {1001, 333}, {97, 1203}} {
 		for _, gray := range []bool{false, true} {
 			var src image.Image = smooth(size[0], size[1])
@@ -360,7 +360,7 @@ func TestFastShrinkOnLoadWebP(t *testing.T) {
 		return m
 	}
 	fast := ResizeOptions{Fit: FitInside, FastShrinkOnLoad: true}
-	slow := ResizeOptions{Fit: FitInside}
+	slow := ResizeOptions{Fit: FitInside, FullDecode: true}
 	for _, size := range [][2]int{{640, 480}, {641, 479}, {1001, 333}, {97, 1203}} {
 		in := must(FromImage(smooth(size[0], size[1], false)).WebP(WebPOptions{Quality: 90}).ToBytes())
 		for _, box := range []int{200, 150, 61, 20} {
@@ -415,7 +415,7 @@ func TestFastShrinkOnLoadTIFFPyramid(t *testing.T) {
 		}
 	}
 	fast := ResizeOptions{Fit: FitInside, FastShrinkOnLoad: true}
-	slow := ResizeOptions{Fit: FitInside}
+	slow := ResizeOptions{Fit: FitInside, FullDecode: true}
 	pyr := must(FromImage(m).TIFF(TIFFOptions{Tile: 64, Pyramid: true, Compression: TIFFDeflate}).ToBytes())
 	for _, box := range []int{500, 150, 37} {
 		ma := decodePNG(t, must(FromBytes(pyr).Resize(box, box, fast).PNG().ToBytes()))

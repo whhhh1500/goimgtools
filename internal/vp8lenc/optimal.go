@@ -98,6 +98,35 @@ func (t *tokenizer) processOptimal(final bool) {
 			}
 		}
 		n := min(stop, t.cur+optimalStretch) - t.cur
+		// Where many pixels repeat the one before them or the one above (the
+		// flat areas of a drawing, a mask or an alpha plane, rows that are
+		// the same as the row above), they are copied from there without a
+		// search or a parse, which at every pixel of them would find the
+		// same again; the stretch ends where such a repeat begins.
+		most := min(stop-t.cur, maxMatch)
+		if !t.mayRepeat(n) {
+			// Most stretches of most images: nothing to look for.
+		} else if length, dist, at := t.longCopy(n, most); at == 0 && length >= longCopy {
+			// A longer repeat of pixels a little to the side in a row above
+			// (the slanted edge of a shape) goes first.
+			if length < most {
+				t.insertTo(t.cur)
+				if l, d, _ := t.find(t.cur); min(l, most) > length {
+					length, dist = min(l, most), d
+				}
+				if len(t.box) > 0 {
+					if bl, bd := t.boxMatch(t.cur); min(bl, most) > length {
+						length, dist = min(bl, most), bd
+					}
+				}
+			}
+			t.copyRef(t.cur, length, dist)
+			t.insertTo(t.cur + length)
+			t.cur += length
+			continue
+		} else if at > 0 {
+			n = at
+		}
 		ml, md, lit, cte, choice, cd, nb := o.ml[:n+1], o.md[:n+1], o.lit[:n+1], o.cte[:n+1], o.choice[:n+1], o.cd[:n+1], o.nextBreak[:n+2]
 		bl, bd := o.bl[:n+1], o.bd[:n+1]
 		if t.par != nil && n >= 2*searchPart {
@@ -237,6 +266,95 @@ func (t *tokenizer) processOptimal(final bool) {
 		}
 		t.cur += n
 	}
+}
+
+// longCopy is the least length of a repeat of the pixels on the left or of
+// those above that the optimal parse copies as it is (see processOptimal).
+// Shorter ones are left to the parse, which does better with them: taken
+// from 256 pixels on, a screenshot and a mask came out 6 to 7% larger; from
+// 1024 on, 39 drawings, icons and masks are 0.16% larger in all (the mask
+// 3%) and take 54% of the time, the large masks a fifth to a quarter.
+const longCopy = 1024
+
+// mayRepeat reports whether a repeat of longCopy pixels or more can begin
+// in the next n pixels (or go on into them): it holds two pixels in a row
+// of those at every half of longCopy that repeat the pixel before them, or
+// two that repeat the pixel above. Looking at those few pixels spares the
+// images that have no such repeat (photographs) looking at them all.
+func (t *tokenizer) mayRepeat(n int) bool {
+	const step = longCopy / 2
+	p := t.cur - t.base
+	buf := t.buf[:t.n]
+	w := t.width
+	if w <= 1 || w > t.maxDist {
+		w = 0
+	}
+	var left, above bool
+	for i := (max(p, 1) + step - 1) / step * step; i < min(len(buf), p+n+longCopy); i += step {
+		l := buf[i] == buf[i-1]
+		a := w != 0 && i >= w && buf[i] == buf[i-w]
+		if l && left || a && above {
+			return true
+		}
+		left, above = l, a
+	}
+	return false
+}
+
+// longCopy looks for the first place in the next n pixels where at least
+// longCopy pixels repeat the pixel before each of them (a run) or the pixel
+// above: at is where (from t.cur; -1 for none). When that is at once,
+// length and dist are the longer of the two repeats there, up to most
+// pixels (of two as long, the one from above, which goes on through the
+// edges of a shape that is the same in both rows).
+func (t *tokenizer) longCopy(n, most int) (length, dist, at int) {
+	p := t.cur - t.base
+	buf := t.buf[:t.n]
+	w := t.width
+	if w <= 1 || w > t.maxDist {
+		w = 0
+	}
+	var k [2]int // the pixels up to i that repeat, in a row: the left one, the one above
+	for i := max(p, 1); i < len(buf); i++ {
+		if buf[i] == buf[i-1] {
+			k[0]++
+		} else {
+			k[0] = 0
+		}
+		if w != 0 && i >= w && buf[i] == buf[i-w] {
+			k[1]++
+		} else {
+			k[1] = 0
+		}
+		if i-p >= n && i+1-k[0]-p >= n && i+1-k[1]-p >= n {
+			break // what repeats now began after the n pixels
+		}
+		for _, c := range k {
+			if c < longCopy {
+				continue
+			}
+			start := i + 1 - c - p
+			if start >= n {
+				continue
+			}
+			if start > 0 {
+				return 0, 0, start
+			}
+			// At once: the length of both, and the longer.
+			var l [2]int
+			for j := p; j < len(buf) && l[0] < most && j >= 1 && buf[j] == buf[j-1]; j++ {
+				l[0]++
+			}
+			for j := p; w != 0 && j < len(buf) && l[1] < most && j >= w && buf[j] == buf[j-w]; j++ {
+				l[1]++
+			}
+			if l[1] >= l[0] {
+				return l[1], w, 0
+			}
+			return l[0], 1, 0
+		}
+	}
+	return 0, 0, -1
 }
 
 // searchAt finds the matches at pixel i of a stretch of n.

@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -163,6 +164,49 @@ type Env struct {
 	// The write buffer of the last Spill closed that was on disk, for the
 	// next: the frames of an animation each have several.
 	spare *atomic.Pointer[bufio.Writer]
+	ctx   context.Context // nil: the run is never cancelled
+	// restart, when set, says how the source the run starts from is made
+	// again (see SetRestart). Behind a pointer: an Env stays comparable.
+	restart *restart
+}
+
+// restart makes the source root again from its start.
+type restart struct {
+	root  Source
+	again func() (Source, error)
+}
+
+// SetRestart says that root, the source the operations of the run are put
+// on, can be had again from its first strip by calling again (an image
+// decoded from a file or from memory, which can be decoded once more). An
+// operation that has to see the whole image before it can make any of it
+// then reads root twice (ReadTwice) instead of keeping a copy of it in
+// working storage. again is called at most once; nil takes the offer back.
+func (e *Env) SetRestart(root Source, again func() (Source, error)) {
+	if again == nil {
+		e.restart = nil
+		return
+	}
+	e.restart = &restart{root: root, again: again}
+}
+
+// SetContext makes the run end when ctx is cancelled or its deadline passes
+// (nil: never): from then on Err, and with it every use of the working
+// storage (Spill, Scratch), returns the context's error. It is called
+// before the stages of the run are built.
+func (e *Env) SetContext(ctx context.Context) { e.ctx = ctx }
+
+// Context is what SetContext set, nil for none.
+func (e *Env) Context() context.Context { return e.ctx }
+
+// Err is the error of the run's context once that is done, else nil. A stage
+// or a Codec that works for long between reading its source and writing its
+// result asks it now and then, and returns the error.
+func (e *Env) Err() error {
+	if e == nil || e.ctx == nil {
+		return nil
+	}
+	return e.ctx.Err()
 }
 
 // NewEnv builds an Env; zero values mean defaults.
@@ -171,4 +215,12 @@ func NewEnv(limit int64, tempDir string) *Env {
 		tempDir = os.TempDir()
 	}
 	return &Env{Budget: NewBudget(limit), TempDir: tempDir, helpers: new(helperSet), spare: new(atomic.Pointer[bufio.Writer])}
+}
+
+// Sub is an Env for a part of the run that keeps a budget of its own, of
+// limit bytes (0: the default): it has e's temp directory and context, and
+// shares e's helpers, so that no more of them are busy at a time than e
+// allows.
+func (e *Env) Sub(limit int64) *Env {
+	return &Env{Budget: NewBudget(limit), TempDir: e.TempDir, helpers: e.helpers, spare: e.spare, ctx: e.ctx}
 }

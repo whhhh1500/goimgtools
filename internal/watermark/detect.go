@@ -28,14 +28,16 @@ type Parallel func(n int, fn func(i int))
 // (w x h values, 0 to 255, rows top to bottom) and returns its payload.
 // par, if not nil, shares the work out; the result does not depend on it.
 func Detect(lum []float64, w, h int, k Key, par Parallel) ([]byte, bool) {
-	return detect(lum, w, h, k, par, false, nil)
+	return detect(lum, w, h, k, par, false, nil, nil)
 }
 
 // DetectInPlace is Detect using lum for its own work: what lum holds
 // afterwards is not the picture. It needs a picture's worth of memory less;
-// with spare (w x h values at least, or nil) one more.
-func DetectInPlace(lum, spare []float64, w, h int, k Key, par Parallel) ([]byte, bool) {
-	return detect(lum, w, h, k, par, true, spare)
+// with spare (w x h values at least, or nil) one more. stop (nil: never) is
+// asked between the steps of the search, from more than one goroutine: once
+// it is true the search ends without a mark.
+func DetectInPlace(lum, spare []float64, w, h int, k Key, par Parallel, stop func() bool) ([]byte, bool) {
+	return detect(lum, w, h, k, par, true, spare, stop)
 }
 
 // ChromaStore is storage for the colour CleanChroma reads (cb and cr, n
@@ -47,9 +49,12 @@ func ChromaStore(n int) (store []float64, cb, cr []float32) {
 	return store, f[:n:n], f[n:]
 }
 
-func detect(lum []float64, w, h int, k Key, par Parallel, own bool, spare []float64) ([]byte, bool) {
+func detect(lum []float64, w, h int, k Key, par Parallel, own bool, spare []float64, stop func() bool) ([]byte, bool) {
 	if w < 32 || h < 32 {
 		return nil, false
+	}
+	if stop == nil {
+		stop = func() bool { return false }
 	}
 	p := newPatterns(k)
 	// The detectors keep par as it is: nil, they work alone and share their
@@ -66,7 +71,7 @@ func detect(lum []float64, w, h int, k Key, par Parallel, own bool, spare []floa
 	// for more where what they need does not fit in what was freed; the same
 	// before the corners and before the second reading
 	// (inspect.ReadWatermark). (The peak of reading, the program included, a
-	// photograph of 3000 x 2000 without a mark, one of 6000 x 4000 without,
+	// test picture of 3000 x 2000 without a mark, one of 6000 x 4000 without,
 	// one turned by 30° and cropped, which reads nothing, and one with a mark:
 	// 57.4, 50.9, 49.9 and 57.8MB, against 91.0, 85.0, 83.6 and 63.3MB
 	// without the three, and 68.4, 55.3, 54.3 and 57.9MB collecting without
@@ -88,6 +93,9 @@ func detect(lum []float64, w, h int, k Key, par Parallel, own bool, spare []floa
 		searched := make([][]found, len(at))
 		if cw >= 128 && ch >= 128 {
 			par(len(at), func(i int) {
+				if stop() {
+					return
+				}
 				dw := &detector{k: k, p: p, w: cw, h: ch, par: d.par}
 				dw.prepareOf(d.r[at[i][1]*w+at[i][0]:], w)
 				for _, c := range dw.search() {
@@ -159,7 +167,7 @@ func detect(lum []float64, w, h int, k Key, par Parallel, own bool, spare []floa
 		var first atomic.Int64
 		first.Store(int64(len(cands)))
 		par(len(cands), func(rank int) {
-			if int64(rank) > first.Load() {
+			if int64(rank) > first.Load() || stop() {
 				return
 			}
 			B := tilings[rank]
@@ -228,6 +236,9 @@ func detect(lum []float64, w, h int, k Key, par Parallel, own bool, spare []floa
 	}
 	slow := make([]result, 2*len(best))
 	par(len(slow), func(j int) {
+		if stop() {
+			return
+		}
 		t, dd := best[j/2], d.worker()
 		defer d.done(dd)
 		if j%2 == 0 {
@@ -285,6 +296,9 @@ func detect(lum []float64, w, h int, k Key, par Parallel, own bool, spare []floa
 	}
 	got := make([][]byte, len(native))
 	par(len(native), func(j int) {
+		if stop() {
+			return
+		}
 		dd, p := d.worker(), native[j]
 		defer d.done(dd)
 		m, z := dd.align(mat2{{1 / p, 0}, {0, 1 / p}})

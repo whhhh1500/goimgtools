@@ -192,14 +192,27 @@ var builtin = []*formatDef{
 		Format: Format{"jpeg", []string{".jpg", ".jpeg"}},
 		magic:  func(h []byte) bool { return bytes.HasPrefix(h, []byte("\xff\xd8")) },
 		open: func(in *input, env *pipeline.Env) (pipeline.Source, error) {
-			src, err := jpegstream.Open(in.br, env)
 			// With random access, a progressive JPEG is decoded with its
-			// scans in step instead of storing its coefficients. Only
-			// for an input that has it of its own: a Codec's Input may
-			// give it only by stopping Read.
-			if err == nil && in.ra != nil {
+			// scans in step instead of storing its coefficients (1.5 to 3
+			// bytes a pixel, on disk). An input with random access of its
+			// own gives it; a plain reader is kept from its start while
+			// the headers are read, and a progressive image then has the
+			// rest of it copied to the working storage: the file itself, a
+			// tenth of what its coefficients take. (Not a Codec's Input,
+			// which may give random access only by stopping Read.)
+			kept := in.record()
+			src, err := jpegstream.Open(in.br, env)
+			buffered, _ := src.(interface{ Buffered() bool })
+			switch {
+			case err != nil:
+			case in.ra != nil:
 				jpegstream.WithRandomAccess(src, func() (io.ReaderAt, int64, error) { return in.readerAt(env) })
+				return src, nil
+			case kept && in.recording && buffered != nil && buffered.Buffered():
+				jpegstream.WithRandomAccess(src, func() (io.ReaderAt, int64, error) { return in.recorded(env) })
+				return src, nil
 			}
+			in.stopRecording()
 			return src, err
 		},
 		encode: func(w io.Writer, src pipeline.Source, o EncodeOptions) error {
@@ -962,38 +975,28 @@ func encodeICO(w io.Writer, src pipeline.Source, sizes []int, level int) error {
 	if sorted[0] < 1 || sorted[len(sorted)-1] > icostream.MaxSide {
 		return fmt.Errorf("goimgtools: ICOOptions.Sizes must be 1 to %d", icostream.MaxSide)
 	}
-	rec, err := pipeline.Record(src)
-	if err != nil {
-		return err
-	}
-	defer rec.Close()
-	for _, s := range sorted {
-		// The largest that fits s x s, in the image's proportions.
-		dw, dh := s, s
+	// The largest that fits s x s, in the image's proportions.
+	fit := func(s int) (dw, dh int) {
+		dw, dh = s, s
 		if b.Dx() > b.Dy() {
 			dh = max(1, int((int64(b.Dy())*int64(s)+int64(b.Dx())/2)/int64(b.Dx())))
 		} else if b.Dy() > b.Dx() {
 			dw = max(1, int((int64(b.Dx())*int64(s)+int64(b.Dy())/2)/int64(b.Dy())))
 		}
-		rs, err := rec.Source()
-		if err != nil {
-			return err
+		return
+	}
+	// All sizes are made in one reading of the image, each resized from
+	// its strips as they come and kept in working storage until it is
+	// written (the largest, 256x256, is 256KB); the image itself is not
+	// kept, unless the memory limit is too low for that.
+	err := eachFrom(src, len(sorted), func(i int, in pipeline.Source) (pipeline.Source, error) {
+		if dw, dh := fit(sorted[i]); dw != b.Dx() || dh != b.Dy() {
+			return resize.Scale(in, dw, dh, resize.Lanczos3)
 		}
-		out := rs
-		if dw != b.Dx() || dh != b.Dy() {
-			if out, err = resize.Scale(rs, dw, dh, resize.Lanczos3); err != nil {
-				rs.Close()
-				return err
-			}
-		}
-		err = add(out)
-		if out != rs {
-			out.Close()
-		}
-		rs.Close()
-		if err != nil {
-			return err
-		}
+		return in, nil
+	}, func(_ int, img pipeline.Source) error { return add(img) })
+	if err != nil {
+		return err
 	}
 	return icostream.Encode(w, imgs)
 }
@@ -1021,49 +1024,52 @@ func encodeICNS(w io.Writer, src pipeline.Source, sizes []int, level int) error 
 			return fmt.Errorf("goimgtools: ICNSOptions.Sizes must be among %v, got %d", icnsstream.Sizes, s)
 		}
 	}
-	rec, err := pipeline.Record(src)
-	if err != nil {
-		return err
-	}
-	defer rec.Close()
-	pngs := map[int]*io.SectionReader{}
-	// The PNG images, one after the other, until the header can be written.
-	sp := pipeline.NewSpill(env)
-	defer sp.Close()
-	reuse := new(pngstream.Reuse)
-	for _, s := range sorted {
-		dw, dh := s, s
+	fit := func(s int) (dw, dh int) {
+		dw, dh = s, s
 		if b.Dx() > b.Dy() {
 			dh = max(1, int((int64(b.Dy())*int64(s)+int64(b.Dx())/2)/int64(b.Dx())))
 		} else if b.Dy() > b.Dx() {
 			dw = max(1, int((int64(b.Dx())*int64(s)+int64(b.Dy())/2)/int64(b.Dy())))
 		}
-		rs, err := rec.Source()
-		if err != nil {
-			return err
+		return
+	}
+	// square fits out, of dw x dh, into s x s, centred on transparency.
+	square := func(out pipeline.Source, s, dw, dh int) (pipeline.Source, error) {
+		if dw == s && dh == s {
+			return out, nil
 		}
-		out := rs
+		l, t := (s-dw)/2, (s-dh)/2
+		return ops.Extend(out, l, t, s-dw-l, s-dh-t, color.Transparent)
+	}
+	pngs := map[int]*io.SectionReader{}
+	// The PNG images, one after the other, until the header can be written.
+	sp := pipeline.NewSpill(env)
+	defer sp.Close()
+	reuse := new(pngstream.Reuse)
+	// As for an ICO: all sizes in one reading of the image, each kept in
+	// working storage until it is written (5.6MB for the seven standard
+	// ones, of which what does not fit in memory is in temporary files).
+	err := eachFrom(src, len(sorted), func(i int, in pipeline.Source) (pipeline.Source, error) {
+		s := sorted[i]
+		dw, dh := fit(s)
+		out := in
 		if dw != b.Dx() || dh != b.Dy() {
-			if out, err = resize.Scale(rs, dw, dh, resize.Lanczos3); err != nil {
-				rs.Close()
-				return err
+			var err error
+			if out, err = resize.Scale(in, dw, dh, resize.Lanczos3); err != nil {
+				return nil, err
 			}
 		}
-		if dw != s || dh != s {
-			l, t := (s-dw)/2, (s-dh)/2
-			if out, err = ops.Extend(out, l, t, s-dw-l, s-dh-t, color.Transparent); err != nil {
-				rs.Close()
-				return err
-			}
-		}
+		return square(out, s, dw, dh)
+	}, func(i int, img pipeline.Source) error {
 		at := sp.Size()
-		err = pngstream.Encode(sp, out, &pngstream.Options{Level: level, Reuse: reuse})
-		out.Close()
-		rs.Close()
-		if err != nil {
+		if err := pngstream.Encode(sp, img, &pngstream.Options{Level: level, Reuse: reuse}); err != nil {
 			return err
 		}
-		pngs[s] = io.NewSectionReader(sp, at, sp.Size()-at)
+		pngs[sorted[i]] = io.NewSectionReader(sp, at, sp.Size()-at)
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	return icnsstream.Encode(w, pngs)
 }

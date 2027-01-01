@@ -3,6 +3,7 @@ package goimgtools
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -22,6 +23,7 @@ type input struct {
 	ra     io.ReaderAt
 	size   int64
 	spill  *pipeline.Spill
+	env    *pipeline.Env // the run's, when spill is set
 	// at, when set, is asked for random access instead (the Input of a
 	// Codec that calls a decoder of this package).
 	at func() (io.ReaderAt, int64, error)
@@ -33,7 +35,18 @@ type input struct {
 	// reading the input itself gave. When it is set, whatever the decoder
 	// says afterwards is the fault of the reading, not of the image.
 	ioErr error
+	// raw is the reader of a plain-reader input, which br reads through,
+	// and read how many bytes have come from it. While recording, rec holds
+	// them all (see record).
+	raw       *swapReader
+	read      int64
+	rec       []byte
+	recording bool
 }
+
+// recordMax is the most a decoder may read of a plain reader while the
+// input is recorded: the headers of a JPEG, with the metadata before them.
+const recordMax = 1 << 20
 
 // tracked passes reads through and remembers the first that failed.
 type tracked struct {
@@ -46,8 +59,71 @@ func (t tracked) Read(p []byte) (int, error) {
 	if err != nil && err != io.EOF && t.in.ioErr == nil {
 		t.in.ioErr = err
 	}
+	t.in.read += int64(n)
+	if t.in.recording {
+		if len(t.in.rec)+n > recordMax {
+			t.in.stopRecording()
+		} else {
+			t.in.rec = append(t.in.rec, p[:n]...)
+		}
+	}
 	return n, err
 }
+
+// record starts keeping everything read from a plain reader, of which
+// nothing has been taken yet, so that random access to the whole input can
+// still be had once a decoder has read its headers front to back (recorded).
+// It reports whether it does: not for an input that has random access of its
+// own, nor after recordMax bytes.
+func (in *input) record() bool {
+	if in.raw == nil || in.ra != nil || in.at != nil || in.read != int64(in.br.Buffered()) {
+		return false
+	}
+	held, _ := in.br.Peek(in.br.Buffered())
+	in.rec = append(make([]byte, 0, max(len(held), 4<<10)), held...)
+	in.recording = true
+	return true
+}
+
+// stopRecording drops what record kept.
+func (in *input) stopRecording() { in.rec, in.recording = nil, false }
+
+// recorded returns random access to the whole of an input that record has
+// kept from its start: what was read so far and the rest of the reader,
+// copied to a spill buffer (a temporary file when it does not fit in the
+// memory budget). The input is not to be read front to back after it.
+func (in *input) recorded(env *pipeline.Env) (io.ReaderAt, int64, error) {
+	if !in.recording {
+		return nil, 0, errors.New("goimgtools: the start of the input was not kept")
+	}
+	head := in.rec
+	in.stopRecording()
+	in.spill, in.env = pipeline.NewSpill(env), env
+	_, err := in.spill.Write(head)
+	if err == nil {
+		_, err = io.Copy(in.spill, tracked{in.raw.r, in})
+	}
+	if err != nil {
+		in.raw.r = failed{err}
+		return nil, 0, err
+	}
+	// What is still read front to back (a decoder that finds it cannot use
+	// the random access after all) goes on where it was, from the copy.
+	size := in.spill.Size()
+	in.raw.r = io.NewSectionReader(in.spill, int64(len(head)), size-int64(len(head)))
+	in.ra, in.size = in.spill, size
+	return in.ra, in.size, nil
+}
+
+// swapReader reads from r, which can be put in place of another.
+type swapReader struct{ r io.Reader }
+
+func (s *swapReader) Read(p []byte) (int, error) { return s.r.Read(p) }
+
+// failed is a reader that has failed.
+type failed struct{ err error }
+
+func (f failed) Read([]byte) (int, error) { return 0, f.err }
 
 type trackedAt struct {
 	r  io.ReaderAt
@@ -67,6 +143,9 @@ func (t trackedAt) ReadAt(p []byte, off int64) (int, error) {
 // blame, namely the reading itself, the memory limit, or the working
 // storage (a temporary file).
 func (in *input) classify(err error) error {
+	if e := in.env.Err(); e != nil && err != nil && err != io.EOF {
+		return e // cancelled: a decoder may not say why reading the spill failed
+	}
 	if err == nil || err == io.EOF || in.gen != nil || errors.Is(err, ErrFormat) || errors.Is(err, pipeline.ErrMemoryLimit) {
 		return err
 	}
@@ -79,6 +158,9 @@ func (in *input) classify(err error) error {
 	var pe *fs.PathError
 	if errors.As(err, &pe) {
 		return err
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err // the run's own (pipeline.Env.Err), from the working storage
 	}
 	return fmt.Errorf("%w: %w", ErrFormat, err)
 }
@@ -185,9 +267,22 @@ func bufferFor(size int64) int {
 }
 
 func readerInput(r io.Reader) *input {
-	in := &input{}
-	in.br = bufio.NewReaderSize(tracked{r, in}, 64<<10)
+	in := &input{raw: &swapReader{r}}
+	in.br = bufio.NewReaderSize(tracked{in.raw, in}, 64<<10)
 	return in
+}
+
+// again is the input once more, to be read front to back from its start
+// again while in is still open: for an input with random access (a file, a
+// byte slice, a reader that has been copied to working storage), else nil.
+// It shares in's data and is not to be closed instead of it.
+func (in *input) again() *input {
+	if in.ra == nil || in.gen != nil || in.size <= 0 {
+		return nil // no random access, or a size that says nothing (a device)
+	}
+	n := &input{ra: in.ra, size: in.size, env: in.env, kind: in.kind}
+	n.br = bufio.NewReaderSize(tracked{io.NewSectionReader(in.ra, 0, in.size), n}, bufferFor(in.size))
+	return n
 }
 
 // readerAt returns random access to the whole input. A plain reader is
@@ -211,7 +306,7 @@ func (in *input) readerAtAfter(env *pipeline.Env, head []byte) (io.ReaderAt, int
 		in.ra, in.size = ra, size
 		return ra, size, nil
 	}
-	in.spill = pipeline.NewSpill(env)
+	in.spill, in.env = pipeline.NewSpill(env), env
 	if _, err := in.spill.Write(head); err != nil {
 		return nil, 0, err
 	}

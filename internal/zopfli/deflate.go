@@ -8,6 +8,10 @@ type Options struct {
 	BlockSplitting    bool // split the data into blocks where that saves bits
 	BlockSplittingMax int  // blocks at most (0: no limit; Zopfli's default 15)
 
+	// Stop (nil: never) is asked now and then: once it says true, and it
+	// must go on saying so, the data is finished quickly instead of well.
+	Stop func() bool
+
 	// Ultra (not in Zopfli; ECT's "ultra") runs the optimal parse of a
 	// part again after the last run, priced by the lengths of the Huffman
 	// codes of the best parse so far, while that makes it smaller.
@@ -367,6 +371,16 @@ func (c *Compressor) deflatePart(btype int, final bool, data []byte, inStart, in
 		return
 	}
 	var splitUnc []int
+	stopped := func() bool {
+		if opts.Stop == nil || !opts.Stop() {
+			return false
+		}
+		addNonCompressedBlock(final, data, inStart, inEnd, w)
+		return true
+	}
+	if stopped() {
+		return
+	}
 	if opts.BlockSplitting {
 		splitUnc = c.blockSplit(data, inStart, inEnd, opts.BlockSplittingMax)
 	}
@@ -382,13 +396,22 @@ func (c *Compressor) deflatePart(btype int, final bool, data []byte, inStart, in
 	for i := range lens {
 		lens[i], at[i] = bounds[i+1]-bounds[i], bounds[i]-inStart
 	}
+	if stopped() {
+		return
+	}
 	lz77.open(inEnd - inStart)
 	c.eachPart(lens, func(i int, w *worker) {
+		if opts.Stop != nil && opts.Stop() {
+			return
+		}
 		bs := w.blockState(opts, bounds[i], bounds[i+1], true)
 		sink := regionSink{s: lz77, at: at[i]}
 		w.lz77Optimal(bs, data, bounds[i], bounds[i+1], opts.NumIterations, &sink)
 		counts[i] = sink.n
 	})
+	if stopped() {
+		return
+	}
 	lz77.pack(at, counts)
 	// The estimates of the blocks' sizes are made at the same time, and
 	// added up in order (see Compressor.each).

@@ -11,6 +11,7 @@ import (
 const (
 	spillChunk  = 1 << 20   // memory-mode allocation unit
 	spillBufIO  = 256 << 10 // write buffer once on disk
+	spillDirect = 32 << 10  // a write this long goes to the file without it
 	spillPrefix = "goimgtools-*.spill"
 )
 
@@ -28,6 +29,7 @@ type Spill struct {
 	size     int64
 	err      error
 	hint     int64 // the total Expect was told, 0 if it was not
+	first    int64 // what is reserved for the first chunk, while in memory
 }
 
 // NewSpill returns an empty spill buffer that draws on env's budget.
@@ -42,6 +44,9 @@ func (s *Spill) Expect(total int64) {
 		return
 	}
 	need := (total + spillChunk - 1) / spillChunk * spillChunk
+	if total < spillChunk {
+		need = s.firstSize()
+	}
 	if s.reserve(need) {
 		s.env.Budget.Release(need)
 		return
@@ -55,6 +60,15 @@ func (s *Spill) Expect(total int64) {
 		}
 		s.env.Budget.Release(need)
 	}
+}
+
+// firstSize is how large the first chunk is made: the data expected, where
+// that is less than a chunk.
+func (s *Spill) firstSize() int64 {
+	if s.hint <= 0 {
+		return spillChunk
+	}
+	return min(spillChunk, max(4<<10, (s.hint+4<<10-1)&^(4<<10-1)))
 }
 
 // reserve takes n bytes of memory for chunks, if there is room. A spill that
@@ -78,39 +92,62 @@ func (s *Spill) Write(p []byte) (int, error) {
 	if s.err != nil {
 		return 0, s.err
 	}
+	if err := s.env.Err(); err != nil {
+		return 0, err
+	}
 	n := len(p)
 	for len(p) > 0 {
 		if s.f != nil {
-			if _, err := s.bw.Write(p); err != nil {
+			if err := s.writeFile(p); err != nil {
 				s.err = err
 				return 0, err
 			}
 			break
 		}
-		if len(s.chunks) == 0 || len(s.chunks[len(s.chunks)-1]) == spillChunk {
-			if !s.reserve(spillChunk) {
+		// The room left in the last chunk: of the first, in what has been
+		// reserved for it.
+		room := 0
+		if c := len(s.chunks); c == 1 {
+			room = int(s.first) - len(s.chunks[0])
+		} else if c > 1 {
+			room = spillChunk - len(s.chunks[c-1])
+		}
+		if room == 0 {
+			// The first chunk only as large as the data expected, and
+			// charged as that: a small spill (a tile's JPEG, an icon's
+			// image) does not take a whole chunk each time. More than was
+			// expected makes it a whole one, like the others.
+			need, grown := int64(spillChunk), len(s.chunks) == 1 && s.first < spillChunk
+			if grown {
+				need = spillChunk - s.first
+			} else if len(s.chunks) == 0 {
+				need = s.firstSize()
+			}
+			if !s.reserve(need) {
 				err := s.toDisk()
 				if err == nil {
 					continue
 				}
 				// With no place for a file, memory while there is room.
-				if s.f != nil || s.env.Budget.Reserve(spillChunk, "staged data") != nil {
+				if s.f != nil || s.env.Budget.Reserve(need, "staged data") != nil {
 					s.err = err
 					return 0, err
 				}
 			}
-			s.reserved += spillChunk
-			// The first chunk only as large as the data expected: a small
-			// spill (a tile's JPEG) does not take a whole chunk each time.
-			// It grows to a whole one as it fills, like the others.
-			c := int64(spillChunk)
-			if len(s.chunks) == 0 && s.hint > 0 {
-				c = min(c, max(4<<10, (s.hint+4<<10-1)&^(4<<10-1)))
+			s.reserved += need
+			switch {
+			case grown:
+				s.first = spillChunk
+			case len(s.chunks) == 0:
+				s.first = need
+				s.chunks = append(s.chunks, make([]byte, 0, need))
+			default:
+				s.chunks = append(s.chunks, make([]byte, 0, spillChunk))
 			}
-			s.chunks = append(s.chunks, make([]byte, 0, c))
+			continue
 		}
 		last := &s.chunks[len(s.chunks)-1]
-		k := min(len(p), spillChunk-len(*last))
+		k := min(len(p), room)
 		*last = append(*last, p[:k]...)
 		p = p[k:]
 	}
@@ -128,16 +165,8 @@ func (s *Spill) toDisk() error {
 		return fmt.Errorf("goimgtools: create temp file: %w", err)
 	}
 	s.f = f
-	if s.env.spare != nil {
-		s.bw = s.env.spare.Swap(nil)
-	}
-	if s.bw != nil {
-		s.bw.Reset(f)
-	} else {
-		s.bw = bufio.NewWriterSize(f, spillBufIO)
-	}
 	for _, c := range s.chunks {
-		if _, err := s.bw.Write(c); err != nil {
+		if err := s.writeFile(c); err != nil {
 			return err
 		}
 	}
@@ -147,11 +176,45 @@ func (s *Spill) toDisk() error {
 	return nil
 }
 
+// writeFile appends p to the file. The write buffer is made for the first
+// write that is short: a spill no byte goes to, or one written in long runs,
+// does without.
+func (s *Spill) writeFile(p []byte) error {
+	if s.bw == nil {
+		if len(p) >= spillDirect {
+			_, err := s.f.Write(p)
+			return err
+		}
+		if s.env.spare != nil {
+			s.bw = s.env.spare.Swap(nil)
+		}
+		if s.bw != nil {
+			s.bw.Reset(s.f)
+		} else {
+			s.bw = bufio.NewWriterSize(s.f, spillBufIO)
+		}
+	}
+	_, err := s.bw.Write(p)
+	return err
+}
+
+// dropBuffer leaves the write buffer, if there is one, to the next spill.
+func (s *Spill) dropBuffer() {
+	if s.bw != nil && s.env.spare != nil {
+		s.bw.Reset(nil)
+		s.env.spare.Store(s.bw)
+	}
+	s.bw = nil
+}
+
 // ReadAt reads len(p) bytes at off. It returns io.EOF only when reading past
 // the end, like io.ReaderAt.
 func (s *Spill) ReadAt(p []byte, off int64) (int, error) {
 	if s.err != nil {
 		return 0, s.err
+	}
+	if err := s.env.Err(); err != nil {
+		return 0, err
 	}
 	if off < 0 {
 		return 0, errors.New("goimgtools: negative spill offset")
@@ -167,11 +230,12 @@ func (s *Spill) ReadAt(p []byte, off int64) (int, error) {
 		p = p[:rem]
 	}
 	if s.f != nil {
-		if s.bw.Buffered() > 0 {
+		if s.bw != nil && s.bw.Buffered() > 0 {
 			if err := s.bw.Flush(); err != nil {
 				s.err = err
 				return 0, err
 			}
+			s.dropBuffer() // most often, the writing is over
 		}
 		n, err := s.f.ReadAt(p, off)
 		if err == nil && n < want {
@@ -199,11 +263,8 @@ func (s *Spill) Close() error {
 		if rerr := os.Remove(name); err == nil {
 			err = rerr
 		}
-		if s.env.spare != nil {
-			s.bw.Reset(nil)
-			s.env.spare.Store(s.bw)
-		}
-		s.f, s.bw = nil, nil
+		s.dropBuffer()
+		s.f = nil
 		s.env.Budget.Release(spillBufIO)
 	}
 	s.chunks = nil
@@ -228,6 +289,11 @@ type SeqReader struct {
 // caller accounts for it in the budget).
 func NewSeqReader(s *Spill, off, end int64, bufSize int) *SeqReader {
 	return &SeqReader{s: s, off: off, end: end, buf: make([]byte, bufSize)}
+}
+
+// Reset makes q read [off, end) of s, with the buffer it has.
+func (q *SeqReader) Reset(s *Spill, off, end int64) {
+	q.s, q.off, q.end, q.r, q.w = s, off, end, 0, 0
 }
 
 // ReadFull fills p completely or fails.

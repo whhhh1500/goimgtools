@@ -58,6 +58,9 @@ func (s *Scratch) OnDisk() bool { return s.f != nil }
 func (s *Scratch) Size() int64 { return s.size }
 
 func (s *Scratch) check(n int, off int64) error {
+	if err := s.env.Err(); err != nil {
+		return err
+	}
 	if off < 0 || off+int64(n) > s.size {
 		return fmt.Errorf("goimgtools: scratch access [%d,%d) outside %d bytes", off, off+int64(n), s.size)
 	}

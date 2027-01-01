@@ -310,8 +310,9 @@ func TestEncodeErrors(t *testing.T) {
 	}
 }
 
-// TestEncodeMemory: dithering reserves two error rows and an index row,
-// and a paletted image nothing at all; neither depends on the height.
+// TestEncodeMemory: dithering reserves two error rows, an index row and the
+// lists of the nearest entries, and a paletted image nothing at all; neither
+// depends on the height.
 func TestEncodeMemory(t *testing.T) {
 	const w, h = 300, 2000
 	rgba := image.NewRGBA(image.Rect(0, 0, w, h))
@@ -322,7 +323,7 @@ func TestEncodeMemory(t *testing.T) {
 	if err := Encode(io.Discard, testutil.ChoppedEnv(rgba, 16, env), nil); err != nil {
 		t.Fatal(err)
 	}
-	if want := int64(2*(w+2)*16 + w); env.Budget.Peak() != want {
+	if want := int64(2*(w+2)*16 + w + cellBytes); env.Budget.Peak() != want {
 		t.Errorf("dithering reserved %d bytes at its peak, want %d", env.Budget.Peak(), want)
 	}
 

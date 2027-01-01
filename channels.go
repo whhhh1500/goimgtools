@@ -4,12 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"image/color"
 	"io"
 	"math"
 	"strconv"
 
 	"github.com/whhhh1500/goimgtools/internal/ops"
+	"github.com/whhhh1500/goimgtools/internal/pixels"
 	"github.com/whhhh1500/goimgtools/pipeline"
 )
 
@@ -325,21 +325,11 @@ func (g *maskRows) row(y int) ([]uint8, error) {
 	sb := g.strip.Bounds()
 	if g.rgba {
 		// The pixels as non-premultiplied RGBA.
-		for x := 0; x < g.w; x++ {
-			c := color.NRGBAModel.Convert(g.strip.At(sb.Min.X+x, want)).(color.NRGBA)
-			g.grey[4*x], g.grey[4*x+1], g.grey[4*x+2], g.grey[4*x+3] = c.R, c.G, c.B, c.A
-		}
+		pixels.RowNRGBA(g.grey, g.strip, sb.Min.X, want, g.w)
 		return g.grey, nil
 	}
-	if p, ok := g.strip.(*image.Gray); ok {
-		copy(g.grey, p.Pix[p.PixOffset(sb.Min.X, want):][:g.w])
-		return g.grey, nil
-	}
-	for x := 0; x < g.w; x++ {
-		// The grey of the colour laid on black.
-		r, gr, b, _ := g.strip.At(sb.Min.X+x, want).RGBA()
-		g.grey[x] = uint8((19595*r + 38470*gr + 7471*b + 1<<15) >> 24)
-	}
+	// The grey of the colour laid on black.
+	pixels.RowGrey(g.grey, g.strip, sb.Min.X, want, g.w)
 	return g.grey, nil
 }
 

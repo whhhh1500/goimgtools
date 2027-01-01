@@ -50,6 +50,9 @@ const alphaOptimalMax = 1 << 22
 // parse as alphaOptimalMax says.
 func (e *encoder) alphaOptions() *vp8lenc.Options {
 	o := &vp8lenc.Options{Effort: vp8lenc.DefaultEffort, PredictorBits: alphaPredictorBits}
+	if e.effort < 7 {
+		o.ChainMax = alphaChainMax
+	}
 	switch {
 	case e.effort <= 2:
 		o.Effort = 4
@@ -59,6 +62,13 @@ func (e *encoder) alphaOptions() *vp8lenc.Options {
 	return o
 }
 
+// alphaChainMax is how far the lossless encoder's match searches go below
+// effort 7: as far as its default effort's for pixels with a predictor.
+// The 256 steps it takes for the others find a plane with soft edges
+// nothing more (six planes of up to 4 megapixels 0.05% larger in all) in
+// up to 3.7 times the time.
+const alphaChainMax = 32
+
 // alphaPredictorBits makes the lossless encoder choose its predictors for
 // blocks of 16x16 pixels at least: an alpha plane is simple, and the modes
 // of smaller blocks cost more than they save (Tux 5% smaller; libwebp
@@ -67,7 +77,12 @@ const alphaPredictorBits = 4
 
 // alphaBudget is the most memory the lossless encoder takes for an alpha
 // plane. It is held for as long as the plane is coded, just after the
-// image is read, when little else is.
+// image is read, when little else is. (What the
+// plane comes out at goes up and down with it from megabyte to megabyte,
+// as one or another of the encoder's variants fits or is left out: with
+// 5 to 7MB, or with the variants taking it in turn instead of in equal
+// parts, masks came out up to 29% smaller and planes that are photographs
+// up to 23% larger.)
 const alphaBudget = 8 << 20
 
 // The filters of the ALPH chunk.
@@ -120,6 +135,7 @@ func (e *encoder) codeAlpha() error {
 	// the plane coded with the optimal parse once, through that filter:
 	// the fast parse ranks the filters as the optimal one does, in a
 	// fraction of the time.
+	opts.Keep = new(vp8lenc.Keep)
 	try := opts
 	if len(methods) > 1 && opts.Effort >= vp8lenc.DefaultEffort && !opts.FastParse {
 		fast := *opts
@@ -175,7 +191,7 @@ func (e *encoder) codeAlphaWith(method int, opts *vp8lenc.Options) (*alphaLL, er
 		return nil, err
 	}
 	defer e.env.Budget.Release(share)
-	env := pipeline.NewEnv(share, e.env.TempDir)
+	env := e.env.Sub(share)
 	src := &alphaSource{sp: e.alpha, env: env, w: e.w, h: e.h, method: method, rows: rows,
 		pix: make([]uint8, 4*e.w*rows), cur: make([]uint8, e.w), prev: make([]uint8, e.w)}
 	e.alpha.rewind(e.readBuf)

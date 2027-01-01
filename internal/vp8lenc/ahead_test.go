@@ -47,9 +47,9 @@ func TestSearchAheadChains(t *testing.T) {
 		data[i] = []uint32{0xff000000, 0xff00ff00, 0xffff0000}[r.IntN(3)]
 	}
 	for _, window := range []int{1 << 15, 1 << 16} {
-		seq := newTokenizer(width, total, window, data, io.Discard, newStats(nil))
-		ahead := newTokenizer(width, total, window, data, io.Discard, newStats(nil))
-		tight := newTokenizer(width, total, window, data, io.Discard, newStats(nil))
+		seq := newTokenizer(width, total, window, data, io.Discard, newStats(nil), new(store))
+		ahead := newTokenizer(width, total, window, data, io.Discard, newStats(nil), new(store))
+		tight := newTokenizer(width, total, window, data, io.Discard, newStats(nil), new(store))
 		ahead.ahead, tight.ahead = true, true
 		ahead.saved = make([]uint32, optimalStretch)
 		differ := 0

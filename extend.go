@@ -263,6 +263,7 @@ func (s *stream) Close() error {
 // that does not fit gives an ErrMemoryLimit.
 func (m *Image) ToImage() (img image.Image, err error) {
 	defer guard(&err)
+	defer m.ended(&err)
 	src, err := m.Stream(nil)
 	if err != nil {
 		return nil, err

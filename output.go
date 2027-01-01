@@ -880,6 +880,7 @@ func (m *Image) ToFile(path string) (err error) {
 
 func (m *Image) write(w io.Writer, ext string) (err error) {
 	defer guard(&err)
+	defer m.ended(&err)
 	if m.err != nil {
 		return m.err
 	}
@@ -1080,7 +1081,7 @@ func (m *Image) encodeWith(w io.Writer, src pipeline.Source, format string, opti
 	if m.ctx != nil {
 		// Also here: an encoder can work for a long time on pixels that
 		// were read long ago (a second pass, another try at a file size).
-		src = cancelable{src, m.ctx}
+		src = &cancelable{src, m.ctx}
 	}
 	def := formatNamed(format)
 	if def == nil || def.encode == nil {

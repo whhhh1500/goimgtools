@@ -122,7 +122,7 @@ const (
 	bruteLines = 4
 	// bruteHashBits: with 13 the chains of a photograph's rows were mostly
 	// other data of the same hash, each a load from far off; with 15 a
-	// 6000×4000 photograph at level 9 took 9% less time, the file the same.
+	// 6000×4000 test picture at level 9 took 9% less time, the file the same.
 	bruteHashBits = 15
 	bruteWindow   = 32 << 10 // deflate's
 	// bruteNone is head's value for no position: so far back that every

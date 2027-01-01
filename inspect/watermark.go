@@ -116,8 +116,11 @@ func ReadWatermark(img *goimgtools.Image, key string) ([]byte, bool, error) {
 		if env.Helpers() > 0 {
 			par = env.Parallel
 		}
-		payload, found = watermark.DetectInPlace(l, chroma, lw, lh, k, par)
-		return payload, found, colour, nil
+		payload, found = watermark.DetectInPlace(l, chroma, lw, lh, k, par, func() bool { return env.Err() != nil })
+		if !found {
+			err = env.Err() // cancelled, the search ends early
+		}
+		return payload, found, colour, err
 	}
 	payload, ok, colour, err := pass(false)
 	if err != nil || ok {

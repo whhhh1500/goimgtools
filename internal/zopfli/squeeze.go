@@ -466,7 +466,8 @@ func (w *worker) lz77Optimal(s *blockState, data []byte, inStart, inEnd, numIter
 	stats.gather(&counts)
 	last := -1 // the run whose parse is the best, if it is the last made
 	var bestCounts symbolCounts
-	for i := 0; i < numIterations; i++ {
+	stop := func() bool { return s.opts.Stop != nil && s.opts.Stop() }
+	for i := 0; i < numIterations && (i == 0 || !stop()); i++ {
 		counts = symbolCounts{}
 		q.run(s, data, inStart, inEnd, &stats, &counts)
 		cost := dynamicBlockSize(&counts)
@@ -495,7 +496,7 @@ func (w *worker) lz77Optimal(s *blockState, data []byte, inStart, inEnd, numIter
 		// Then, as ECT does, runs priced by the lengths of the Huffman codes
 		// of the best parse (evened out for the header, as the block is
 		// written), while they make it smaller.
-		for {
+		for !stop() {
 			var model symbolStats
 			model.codeCosts(&bestCounts)
 			counts = symbolCounts{}

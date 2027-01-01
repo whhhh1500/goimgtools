@@ -32,14 +32,32 @@ type ditherer struct {
 	plain bool
 	// byGreen lists the palette indexes in order of their green value.
 	byGreen []int
+	// For a palette without transparent entries, the colours are cut into
+	// 32x32x32 cells (the top five bits of red, green and blue), and for
+	// each cell that comes up the entries that can be the nearest to a
+	// colour in it are listed once, in order of index: cells[cell] is
+	// start<<9 | count in cand, 0 until the cell comes up. A cell of the
+	// Plan 9 palette has a handful, against the dozens of entries the walk
+	// by green goes through.
+	cells []uint32
+	cand  []uint8
 }
+
+// noList marks a cell whose list there was no room for: its colours are
+// looked for in the whole palette.
+const noList = ^uint32(0)
+
+// cellBytes is what the cells of a ditherer take at most: the table and,
+// going by the Plan 9 palette, the lists.
+const cellBytes = 4<<15 + 256<<10
 
 // quantErrorBytes is the size of one row of quantization error.
 func quantErrorBytes(dx int) int64 { return (int64(dx) + 2) * 16 }
 
 // newDitherer prepares dithering of rows of dx pixels to pal, whose
-// entries must not be nil.
-func newDitherer(pal color.Palette, dx int) *ditherer {
+// entries must not be nil. With cells it finds the nearest entries through
+// lists made for cells of colours, which take up to cellBytes.
+func newDitherer(pal color.Palette, dx int, cells bool) *ditherer {
 	d := &ditherer{
 		palette:        make([][4]int32, len(pal)),
 		quantErrorCurr: make([][4]int32, dx+2),
@@ -57,7 +75,96 @@ func newDitherer(pal color.Palette, dx int) *ditherer {
 		d.byGreen[i] = i
 	}
 	sort.SliceStable(d.byGreen, func(i, j int) bool { return d.palette[d.byGreen[i]][1] < d.palette[d.byGreen[j]][1] })
+	opaque := cells && len(pal) >= 16
+	for i := range d.palette {
+		opaque = opaque && d.palette[i][3] == 0xffff
+	}
+	if opaque {
+		d.cells = make([]uint32, 1<<15)
+		d.cand = make([]uint8, 1, 4096) // nothing starts at 0
+	}
 	return d
+}
+
+// nearest is the palette entry nearest to an opaque colour, the lowest of
+// those as near, found among the entries listed for the colour's cell. It is
+// -1 when the cell has no list.
+func (d *ditherer) nearest(er, eg, eb int32) int {
+	key := int(er>>11)<<10 | int(eg>>11)<<5 | int(eb>>11)
+	c := d.cells[key]
+	if c == noList {
+		return -1
+	}
+	if c == 0 {
+		if c = d.listCell(key); c == noList {
+			return -1 // no room for its list
+		}
+	}
+	list := d.cand[c>>9:][:c&0x1ff]
+	best := int(list[0])
+	p := &d.palette[best]
+	bestSum := sqDiff(er, p[0]) + sqDiff(eg, p[1]) + sqDiff(eb, p[2])
+	for _, i := range list[1:] {
+		p := &d.palette[i]
+		sum := sqDiff(eg, p[1])
+		if sum >= bestSum {
+			continue
+		}
+		if sum += sqDiff(er, p[0]); sum >= bestSum {
+			continue
+		}
+		if sum += sqDiff(eb, p[2]); sum < bestSum {
+			best, bestSum = int(i), sum
+		}
+	}
+	return best
+}
+
+// listCell lists the entries that can be the nearest to a colour of the
+// cell: those whose least distance to it is no more than the least of the
+// entries' greatest distances to it (whatever the colour, the entry that
+// has that is as near). The distances are those of sqDiff, a channel at a
+// time: each grows with the difference, so the corner of the cell nearest
+// to an entry, or furthest from it, gives them.
+func (d *ditherer) listCell(key int) uint32 {
+	lo := [3]int32{int32(key>>10) << 11, int32(key>>5&31) << 11, int32(key&31) << 11}
+	var least [256]uint32
+	bound := ^uint32(0)
+	for i := range d.palette {
+		var nearSum, farSum uint32
+		for ch := 0; ch < 3; ch++ {
+			v, a, b := d.palette[i][ch], lo[ch], lo[ch]+2047
+			near := v
+			if v < a {
+				near = a
+			} else if v > b {
+				near = b
+			}
+			far := a
+			if v-a < b-v {
+				far = b
+			}
+			nearSum += sqDiff(v, near)
+			farSum += sqDiff(v, far)
+		}
+		least[i] = nearSum
+		bound = min(bound, farSum)
+	}
+	start := len(d.cand)
+	for i := range d.palette {
+		if least[i] <= bound {
+			d.cand = append(d.cand, uint8(i))
+		}
+	}
+	if len(d.cand) > cellBytes-4<<15 {
+		// A palette of many entries alike: its lists would take megabytes.
+		d.cand = d.cand[:start]
+		d.cells[key] = noList
+		return noList
+	}
+	c := uint32(start)<<9 | uint32(len(d.cand)-start)
+	d.cells[key] = c
+	return c
 }
 
 // pixelFunc returns the source pixel reader of drawPaletted for src.
@@ -102,6 +209,16 @@ func (d *ditherer) row(pxRGBA func(x, y int) (r, g, b, a uint32), x0, y int, pix
 		// is further away than the best so far, so is every entry beyond
 		// it in that direction. Among equally close entries the lowest
 		// index still wins.
+		if d.cells != nil && ea == 0xffff {
+			if i := d.nearest(er, eg, eb); i >= 0 {
+				d.last = i
+				pix[x] = byte(i)
+				if !d.plain {
+					d.spread(x, er-palette[i][0], eg-palette[i][1], eb-palette[i][2], 0)
+				}
+				continue
+			}
+		}
 		bestIndex := d.last
 		p := &palette[bestIndex]
 		bestSum := sqDiff(er, p[0]) + sqDiff(eg, p[1]) + sqDiff(eb, p[2]) + sqDiff(ea, p[3])
@@ -148,28 +265,34 @@ func (d *ditherer) row(pxRGBA func(x, y int) (r, g, b, a uint32), x0, y int, pix
 		eb -= palette[bestIndex][2]
 		ea -= palette[bestIndex][3]
 
-		// Propagate the Floyd-Steinberg quantization error.
-		quantErrorNext[x+0][0] += er * 3
-		quantErrorNext[x+0][1] += eg * 3
-		quantErrorNext[x+0][2] += eb * 3
-		quantErrorNext[x+0][3] += ea * 3
-		quantErrorNext[x+1][0] += er * 5
-		quantErrorNext[x+1][1] += eg * 5
-		quantErrorNext[x+1][2] += eb * 5
-		quantErrorNext[x+1][3] += ea * 5
-		quantErrorNext[x+2][0] += er * 1
-		quantErrorNext[x+2][1] += eg * 1
-		quantErrorNext[x+2][2] += eb * 1
-		quantErrorNext[x+2][3] += ea * 1
-		quantErrorCurr[x+2][0] += er * 7
-		quantErrorCurr[x+2][1] += eg * 7
-		quantErrorCurr[x+2][2] += eb * 7
-		quantErrorCurr[x+2][3] += ea * 7
+		d.spread(x, er, eg, eb, ea)
 	}
 
 	// Recycle the quantization error buffers.
 	d.quantErrorCurr, d.quantErrorNext = quantErrorNext, quantErrorCurr
 	clear(d.quantErrorNext)
+}
+
+// spread propagates the Floyd-Steinberg quantization error of pixel x.
+func (d *ditherer) spread(x int, er, eg, eb, ea int32) {
+	next := d.quantErrorNext[x : x+3 : x+3]
+	next[0][0] += er * 3
+	next[0][1] += eg * 3
+	next[0][2] += eb * 3
+	next[0][3] += ea * 3
+	next[1][0] += er * 5
+	next[1][1] += eg * 5
+	next[1][2] += eb * 5
+	next[1][3] += ea * 5
+	next[2][0] += er * 1
+	next[2][1] += eg * 1
+	next[2][2] += eb * 1
+	next[2][3] += ea * 1
+	curr := &d.quantErrorCurr[x+2]
+	curr[0] += er * 7
+	curr[1] += eg * 7
+	curr[2] += eb * 7
+	curr[3] += ea * 7
 }
 
 // clamp clamps i to the interval [0, 0xffff].

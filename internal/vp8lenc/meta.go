@@ -35,6 +35,7 @@ import (
 
 // grouper is a symSink that collects block histograms and clusters them.
 type grouper struct {
+	mem    *store
 	hbits  uint
 	tw, th int
 	green  int // size of the green alphabet (with the cache symbols)
@@ -96,6 +97,7 @@ func (g *grouper) offsets() [6]int {
 // encoder tries a dozen splits or more, and each would otherwise leave
 // megabytes behind for the collector.
 type grouperScratch struct {
+	mem     *store
 	row     []uint16
 	touched []uint16
 	ntouch  []int
@@ -103,10 +105,21 @@ type grouperScratch struct {
 	costs   [][]uint16
 }
 
+// free gives the buffers back.
+func (sc *grouperScratch) free() {
+	putAs(sc.mem, sc.row)
+	putAs(sc.mem, sc.touched)
+	sc.mem.put(sc.hists...)
+	for _, c := range sc.costs {
+		putAs(sc.mem, c)
+	}
+	*sc = grouperScratch{mem: sc.mem}
+}
+
 // With keep, the first replay keeps the blocks' symbols, of which there
 // are words at most (see keepMem).
 func newGrouper(width, height int, hbits uint, cacheBits uint, ngroups int, lit1 bool, sc *grouperScratch, keep bool, words int64) *grouper {
-	g := &grouper{hbits: hbits, binning: true, last: noGroup}
+	g := &grouper{mem: sc.mem, hbits: hbits, binning: true, last: noGroup}
 	g.tw, g.th = (width+1<<hbits-1)>>hbits, (height+1<<hbits-1)>>hbits
 	g.green = numLiteral + numLength
 	if cacheBits != 0 {
@@ -114,7 +127,8 @@ func newGrouper(width, height int, hbits uint, cacheBits uint, ngroups int, lit1
 	}
 	g.alpha = g.green + 3*256 + numDistance
 	if n := g.tw * g.alpha; cap(sc.row) < n {
-		sc.row = make([]uint16, n)
+		putAs(sc.mem, sc.row)
+		sc.row = getAs[uint16](sc.mem, n)
 	} else {
 		sc.row = sc.row[:n]
 		clear(sc.row)
@@ -126,7 +140,8 @@ func newGrouper(width, height int, hbits uint, cacheBits uint, ngroups int, lit1
 	px := 4 << (2 * hbits)
 	g.tcap = min(g.alpha+px>>16, px) + 4
 	if n := g.tw * g.tcap; cap(sc.touched) < n {
-		sc.touched = make([]uint16, n)
+		putAs(sc.mem, sc.touched)
+		sc.touched = getAs[uint16](sc.mem, n)
 	}
 	if cap(sc.ntouch) < g.tw {
 		sc.ntouch = make([]int, g.tw)
@@ -144,7 +159,9 @@ func newGrouper(width, height int, hbits uint, cacheBits uint, ngroups int, lit1
 			sc.hists, sc.costs = append(sc.hists, nil), append(sc.costs, nil)
 		}
 		if cap(sc.hists[i]) < g.alpha {
-			sc.hists[i], sc.costs[i] = make([]uint32, g.alpha), make([]uint16, g.alpha)
+			sc.mem.put(sc.hists[i])
+			putAs(sc.mem, sc.costs[i])
+			sc.hists[i], sc.costs[i] = sc.mem.get(g.alpha), getAs[uint16](sc.mem, g.alpha)
 		} else {
 			sc.hists[i], sc.costs[i] = sc.hists[i][:g.alpha], sc.costs[i][:g.alpha]
 			clear(sc.hists[i])
@@ -319,16 +336,25 @@ func keepChunks(words int64) (size, n int) {
 // symbol, with the five alphabets (keep is refused for larger ones).
 const blkMaxWords = 2 << 12
 
+// free gives back what the blocks' symbols are kept in.
+func (g *grouper) free() {
+	for _, b := range g.blks {
+		putAs(g.mem, b)
+	}
+	g.blks = nil
+}
+
 // keepBlock adds block b's symbols to blks (or stops keeping them, should
 // they be more than the caller was told).
 func (g *grouper) keepBlock(b int, counts []uint16, syms []uint16) {
 	n := len(g.blks)
 	if n == 0 || len(g.blks[n-1])+2*len(syms) > g.chunk {
 		if n == g.chunks {
-			g.keep, g.blks, g.blkAt, g.blkLen = false, nil, nil, nil
+			g.free()
+			g.keep, g.blkAt, g.blkLen = false, nil, nil
 			return
 		}
-		g.blks = append(g.blks, make([]uint16, 0, g.chunk))
+		g.blks = append(g.blks, getAs[uint16](g.mem, g.chunk)[:0])
 		n++
 	}
 	c := g.blks[n-1]

@@ -53,7 +53,7 @@ func ParseFingerprint(s string) (Fingerprint, error) {
 // such a layout (a plain colour, a smooth gradient from one side to the
 // other) all look alike to it.
 //
-// A large JPEG is reduced while it is decoded: a 24 megapixel photo takes
+// A large JPEG is reduced while it is decoded: one of 24 megapixels takes
 // about a fifth of a second and a few megabytes. The operations of img, if
 // it has any, are run first.
 func Hash(img *goimgtools.Image) (Fingerprint, error) {

@@ -3,7 +3,7 @@ param([string]$only = '', [int]$n = 3, [int]$threads = 1)
 # out, each with the other tools that do the same: every format read and
 # written, the named operations, the encoders' options, metadata, colour,
 # watermarks, text, animation, tiles, PDF, batch and the inspection
-# commands. On the photograph of 6000x4000 unless said otherwise, through
+# commands. On the test picture of 6000x4000 unless said otherwise, through
 # runpeak: best wall time of $n runs, peak working set, peak private
 # memory, and what went to temporary files (what the process wrote beyond
 # its output). Lines read "group | feature | tool ...".
@@ -20,7 +20,7 @@ $jpg = "$C\big420.jpg"; $png = "$C\base420rgb.png"; $anim = "$C\anim.gif"; $logo
 $I = "$M\in"
 if (-not (Test-Path "$I\recomb.mat")) {
   # The inputs: those Pillow or a short script write (mkmore.py), and the
-  # rest written by this package from the same photograph; libvips's masks.
+  # rest written by this package from the same picture; libvips's masks.
   New-Item -ItemType Directory -Force $I | Out-Null
   python -I "$H\mkmore.py" $jpg $I
   foreach ($e in 'bmp', 'qoi', 'ppm', 'tga') { & $gi $jpg "$I\in.$e" }
@@ -99,7 +99,7 @@ Vth $g 'in_pyr.tif, -fast-shrink' "$I\in_pyr.tif" @('-s', '1536x')
 Ours $g 'in.svg to PNG, same size' 'png' @('-png-level', '1') "$I\in.svg"
 Vips $g 'in.svg to PNG, same size' 'png' @('copy', "$I\in.svg", '%OUT%') '[compression=1]'
 
-# Writing: the photograph in each format, same size.
+# Writing: the test picture in each format, same size.
 $g = 'write'
 foreach ($e in 'bmp', 'qoi', 'ppm', 'tga') { Ours $g $e $e @(); Pil $g $e $e $e }
 Ours $g 'pdf' 'pdf' @()
@@ -300,10 +300,10 @@ GiCmd $g 'placeholder' @('placeholder', $jpg)
 GiCmd $g 'exif' @('exif', "$I\p3.jpg"); Pil $g 'exif' 'exif' '' "$I\p3.jpg"
 GiCmd $g 'readmark blind' @('readmark', '-key', 'k', "$O\marked.jpg")
 GiCmd $g 'readmark, no mark' @('readmark', '-key', 'k', $jpg)
-GiCmd $g 'pages: 3 photographs to PDF' @('pages', $jpg, "$I\p3.jpg", $jpg, "$O\pages.pdf") "$O\pages.pdf"
-Row $g 'pages: 3 photographs to PDF | Pillow' "$O\pilpages.pdf" 'python' @('-I', "$H\more_pil.py", 'pages', "$jpg;$I\p3.jpg;$jpg", "$O\pilpages.pdf")
-GiCmd $g 'batch: 10 photographs to 1536 wide' @('batch', '-overwrite', '-resize', '1536x', '-quality', '85', "$I\batch", "$O\batch\") "$O\batch\"
-Row $g 'batch: 10 photographs to 1536 wide | vipsthumbnail' "$O\vbatch\" $vth ($batch + @('-s', '1536x', '-o', "$O\vbatch\%s.jpg[Q=85]"))
-Row $g 'batch: 10 photographs to 1536 wide | sharp' "$O\sbatch\" 'node' @("$H\more_sharp.js", 'batch', "$I\batch", "$O\sbatch", $T)
-Row $g 'batch: 10 photographs to 1536 wide | Pillow' "$O\pbatch\" 'python' @('-I', "$H\more_pil.py", 'batch', "$I\batch", "$O\pbatch")
+GiCmd $g 'pages: 3 pictures to PDF' @('pages', $jpg, "$I\p3.jpg", $jpg, "$O\pages.pdf") "$O\pages.pdf"
+Row $g 'pages: 3 pictures to PDF | Pillow' "$O\pilpages.pdf" 'python' @('-I', "$H\more_pil.py", 'pages', "$jpg;$I\p3.jpg;$jpg", "$O\pilpages.pdf")
+GiCmd $g 'batch: 10 pictures to 1536 wide' @('batch', '-overwrite', '-resize', '1536x', '-quality', '85', "$I\batch", "$O\batch\") "$O\batch\"
+Row $g 'batch: 10 pictures to 1536 wide | vipsthumbnail' "$O\vbatch\" $vth ($batch + @('-s', '1536x', '-o', "$O\vbatch\%s.jpg[Q=85]"))
+Row $g 'batch: 10 pictures to 1536 wide | sharp' "$O\sbatch\" 'node' @("$H\more_sharp.js", 'batch', "$I\batch", "$O\sbatch", $T)
+Row $g 'batch: 10 pictures to 1536 wide | Pillow' "$O\pbatch\" 'python' @('-I', "$H\more_pil.py", 'batch', "$I\batch", "$O\pbatch")
 GiCmd $g 'batch -jobs 1' @('batch', '-overwrite', '-jobs', '1', '-resize', '1536x', '-quality', '85', "$I\batch", "$O\batch\") "$O\batch\"

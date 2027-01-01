@@ -95,13 +95,13 @@ ZH_FEAT = {
     'GIF effort 1, frame delay 50': 'GIF 力度 1、帧间隔 50', 'GIF watermark': 'GIF 加水印',
     'info': '信息', 'info, PSD': '信息（PSD）', 'check JPEG': '检查 JPEG', 'check PNG': '检查 PNG', 'compare': '比较', 'stats': '统计',
     'hash': '感知哈希', 'placeholder': '占位图', 'exif': 'EXIF', 'readmark blind': '读隐形水印', 'readmark, no mark': '读隐形水印（没有水印）',
-    'pages: 3 photographs to PDF': '3 张照片合成 PDF', 'batch: 10 photographs to 1536 wide': '批量：10 张照片缩到 1536 宽',
+    'pages: 3 pictures to PDF': '3 张图合成 PDF', 'batch: 10 pictures to 1536 wide': '批量：10 张图缩到 1536 宽',
     'batch -jobs 1': '批量，`-jobs 1`',
 }
 
 GROUPS = {
     'read': ('Reading: each format to a JPEG of 1536 wide', '读取：各格式缩成 1536 宽的 JPEG'),
-    'write': ('Writing: the photograph in each format, the same size', '写出：照片原尺寸写成各格式'),
+    'write': ('Writing: the test picture in each format, the same size', '写出：测试图原尺寸写成各格式'),
     'option': ('Options, JPEG in and out', '各选项，JPEG 进出'),
     'op': ('Named operations (`Do`, `-op`), JPEG in and out', '按名字的操作（`Do`、`-op`），JPEG 进出'),
     'mark': ('Watermarks and text', '水印与文字'),

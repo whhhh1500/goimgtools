@@ -43,6 +43,10 @@ var lengthPool = sync.Pool{New: func() any { return new(lengthScratch) }}
 func codeLengths(hist []uint32, maxLen int, lens []uint8) {
 	sc := lengthPool.Get().(*lengthScratch)
 	defer lengthPool.Put(sc)
+	most := max(len(hist), numLiteral+numLength+cacheHeap/2) // for the next as well
+	if cap(sc.leaves) < len(hist) {
+		sc.leaves = make([]leaf, 0, most)
+	}
 	leaves := sc.leaves[:0]
 	defer func() { sc.leaves = leaves[:0] }()
 	for s, c := range hist {
@@ -68,9 +72,9 @@ func codeLengths(hist []uint32, maxLen int, lens []uint8) {
 	// Two-queue Huffman construction: nodes [0,n) are the sorted leaves,
 	// [n,2n-1) the internal nodes in creation (hence weight) order.
 	if cap(sc.weight) < 2*n-1 {
-		sc.weight = make([]uint64, 2*n-1)
-		sc.parent = make([]int32, 2*n-1)
-		sc.depth = make([]int32, 2*n-1)
+		sc.weight = make([]uint64, 2*most)
+		sc.parent = make([]int32, 2*most)
+		sc.depth = make([]int32, 2*most)
 	}
 	weight, parent := sc.weight[:2*n-1], sc.parent[:2*n-1]
 	for i, l := range leaves {

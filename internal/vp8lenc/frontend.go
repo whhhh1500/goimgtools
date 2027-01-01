@@ -88,6 +88,19 @@ type frontend struct {
 	rleTokens *pipeline.Spill
 	hi        uint32 // alpha, red and blue of the stream's 1-byte literals
 
+	// What start makes the tokenizers with: their windows (rleWindow 0: no
+	// second stream) and the searchers of the optimal parse, if it searches
+	// on several cores.
+	window, rleWindow int
+	searchers         int
+	lit1              bool
+	raw               bool     // without the predictor and the colour table
+	sg0, sgKnown0     bool     // sg and sgKnown before the first row
+	started           bool     // start was called
+	ended, finished   bool     // and so were end and finish
+	parked            bool     // see park
+	at                standing // where it was when it was parked
+
 	mem     int64 // budget held
 	passOne int64 // the part of mem pass two does not need
 	bufMem  int64 // the tokenizer's pixel buffer, needed in pass two with a colour cache
@@ -116,11 +129,88 @@ func (f *frontend) close() {
 		f.rleTokens.Close()
 		f.rleTokens = nil
 	}
-	f.rleTok = nil
-	f.band, f.res, f.resBand, f.tmps, f.modes, f.tok, f.ccodes, f.cc = nil, nil, nil, nil, nil, nil, nil, nil
-	f.maxDiffs, f.origPrev, f.ahead = nil, nil, nil
+	f.free()
+	f.freeResult()
 	f.e.unreserve(f.mem)
 	f.mem = 0
+}
+
+// freeResult gives back what pass two needs of a variant beside its tokens.
+func (f *frontend) freeResult() {
+	putAs(f.e.mem, f.modes)
+	f.e.mem.put(f.ccodes)
+	for _, t := range []*tokenizer{f.tok, f.rleTok} {
+		if t != nil {
+			f.e.mem.putStats(t.st)
+		}
+	}
+	f.tok, f.rleTok, f.modes, f.ccodes, f.cc = nil, nil, nil, nil, nil
+}
+
+// free gives back the buffers of pass one.
+func (f *frontend) free() {
+	putAs(f.e.mem, f.maxDiffs)
+	f.e.mem.put(f.band, f.resBand, f.res)
+	f.e.mem.put(f.tmps...)
+	f.band, f.res, f.resBand, f.tmps = nil, nil, nil, nil
+	f.maxDiffs, f.origPrev, f.ahead = nil, nil, nil
+	if f.tok != nil {
+		f.tok.free()
+	}
+	if f.rleTok != nil {
+		f.rleTok.free()
+	}
+}
+
+// park gives back the memory of a variant that has lost the trial (see
+// race.try) but whose tokens stay, should it be needed after all: started
+// again, and given the same rows, it makes the same tokens, of which those
+// already stored are left out.
+func (f *frontend) park() {
+	f.at = f.standing()
+	f.parked = true
+	f.free()
+	f.freeResult()
+	var b [1]byte
+	for _, s := range []*pipeline.Spill{f.tokens, f.rleTokens} {
+		if s != nil && s.Size() > 0 {
+			s.ReadAt(b[:], 0) // its write buffer goes to the next variant; an error comes again
+		}
+	}
+}
+
+// standing is how far a variant is, and what it has coded so far comes to.
+type standing struct {
+	done int
+	bits float64
+}
+
+func (f *frontend) standing() standing {
+	if f.parked {
+		return f.at
+	}
+	s := standing{f.tok.cur, f.tok.st.estimate()}
+	if f.cc != nil {
+		s.bits += f.cc.bits()
+	}
+	return s
+}
+
+// tokenSink writes to a spill but for the first skip bytes, which it has.
+type tokenSink struct {
+	s    *pipeline.Spill
+	skip int64
+}
+
+func (t *tokenSink) Write(p []byte) (int, error) {
+	n := len(p)
+	k := min(int64(n), t.skip)
+	t.skip -= k
+	if p = p[k:]; len(p) == 0 {
+		return n, nil
+	}
+	m, err := t.s.Write(p)
+	return int(k) + m, err
 }
 
 // maxBlocks bounds the number of predictor blocks, whose modes are held in
@@ -138,7 +228,8 @@ func predictorBits(w, h int64, least uint) uint {
 	return bits
 }
 
-// newFrontend starts a variant. share is the number of variants that still
+// newFrontend sets a variant up: it settles its sizes and reserves its
+// memory, which start then takes. share is the number of variants that still
 // have to fit in the budget, this one included.
 func (e *encoder) newFrontend(s spec, palette []uint32, share int) (*frontend, error) {
 	f := &frontend{e: e, kind: s.kind, pred: s.pred, cross: s.cross && s.pred && s.kind == kindARGB, w: e.w, h: e.h, sw: e.w, modeSet: e.p.modes, exact: s.exact}
@@ -188,7 +279,6 @@ func (f *frontend) init(palette []uint32, sg int, share int64) error {
 	rows := sw * 4 // res
 	if f.remap != nil {
 		rows += int64(e.w)
-		f.idx = make([]byte, e.w)
 	}
 	if f.banded {
 		f.maxRows = int(bandRows(sw, h))
@@ -258,34 +348,11 @@ func (f *frontend) init(palette []uint32, sg int, share int64) error {
 		return err
 	}
 	f.passOne = rows
-	f.res = make([]uint32, f.sw)
-	if f.banded {
-		f.band = make([]uint32, (f.maxRows+1)*f.sw)
-	}
 	if f.pred {
-		f.resBand = make([]uint32, f.maxRows*f.sw)
-		if f.cross {
-			// Row 0 is the last of the band before, which the choice of
-			// the multipliers looks back into.
-			f.resBand = make([]uint32, (f.maxRows+1)*f.sw)
-			f.ccodes = make([]uint32, f.ctw*f.cth)
-			f.cc = &crossColor{}
-		}
-		f.tmps = make([][]uint32, (f.maxRows+1<<f.bits-1)>>f.bits)
-		n := f.sw
-		if f.ls.on() {
-			n = 3*f.sw + 2
-		}
-		for i := range f.tmps {
-			f.tmps[i] = make([]uint32, n)
-		}
-		if f.ls.q > 1 {
-			f.maxDiffs = make([]uint8, f.maxRows*f.sw)
-			f.origPrev = make([]uint32, f.sw)
-			f.ahead = make([]uint32, f.sw)
-		}
-		f.modes = make([]uint8, f.tw*f.th)
-		f.passOne -= int64(len(f.modes)) + int64(len(f.ccodes))*4
+		f.passOne -= int64(f.tw * f.th)
+	}
+	if f.cross {
+		f.passOne -= int64(f.ctw*f.cth) * 4
 	}
 
 	window := e.p.window
@@ -323,18 +390,14 @@ func (f *frontend) init(palette []uint32, sg int, share int64) error {
 	}
 	f.tokens = pipeline.NewSpill(e.env)
 	e.expect(f.tokens, f.total*litBytes+f.total*litBytes/255+64)
-	f.tok = newTokenizer(f.sw, f.total, window, nil, f.tokens, newStats(e.p.cache))
-	if raw := !f.pred && f.kind != kindIndex; e.p.optimal && !raw || e.p.optimalRaw && raw {
-		if e.opt == nil {
-			if err := e.reserve(optimalBytes, "webp optimal parse"); err != nil {
-				return err
-			}
-			e.opt = newOptimal()
+	f.window, f.lit1 = window, litBytes == 1
+	f.raw = !f.pred && f.kind != kindIndex
+	if f.optimal() && e.opt == nil {
+		if err := e.reserve(optimalBytes, "webp optimal parse"); err != nil {
+			return err
 		}
-		f.tok.opt, f.tok.weigh = e.opt, !raw
-		f.tok.setBox(boxDistances(f.sw, boxCodes))
+		e.opt = e.mem.optimal()
 	}
-	f.tok.lit1 = litBytes == 1
 	if e.p.rleAlt && !f.pred && int64(e.w)*int64(e.h) <= smallMaxPixels {
 		// Only for the variants without the predictor: on residuals it has
 		// not been seen to pay, and the second stream is held to the end.
@@ -352,15 +415,99 @@ func (f *frontend) init(palette []uint32, sg int, share int64) error {
 			}
 			f.rleTokens = pipeline.NewSpill(e.env)
 			e.expect(f.rleTokens, f.total*litBytes+f.total*litBytes/255+64)
-			f.rleTok = newTokenizer(f.sw, f.total, rw, nil, f.rleTokens, newStats(e.p.cache))
-			f.rleTok.rle, f.rleTok.lit1 = true, f.tok.lit1
+			f.rleWindow = rw
 		}
 	}
+	return nil
+}
+
+// optimal reports whether the variant has the optimal parse.
+func (f *frontend) optimal() bool {
+	return f.e.p.optimal && !f.raw || f.e.p.optimalRaw && f.raw
+}
+
+// start makes the buffers of the variant, ready for the first row, also
+// after park.
+func (f *frontend) start() {
+	e := f.e
+	if !f.started {
+		f.started, f.sg0, f.sgKnown0 = true, f.sg, f.sgKnown
+	}
+	f.parked = false
+	f.sg, f.sgKnown = f.sg0, f.sgKnown0
+	f.fed, f.nrows, f.y0, f.pending = 0, 0, 0, false
+	if f.remap != nil && f.idx == nil {
+		f.idx = make([]byte, e.w)
+	}
+	// The sizes first: its larger buffers are to be from one block, which
+	// has room for the next variant's when they come back.
+	nband, nres, ntmp, tmp, nmodes, ndiffs := 0, 0, 0, 0, 0, 0
+	if f.banded {
+		nband = (f.maxRows + 1) * f.sw
+	}
+	if f.pred {
+		nres = f.maxRows * f.sw
+		if f.cross {
+			// Row 0 is the last of the band before, which the choice of
+			// the multipliers looks back into.
+			nres += f.sw
+		}
+		ntmp, tmp = (f.maxRows+1<<f.bits-1)>>f.bits, f.sw
+		if f.ls.on() {
+			tmp = 3*f.sw + 2
+		}
+		if f.ls.q > 1 {
+			ndiffs = f.maxRows * f.sw
+		}
+		nmodes = f.tw * f.th
+	}
+	all := f.sw + nband + nres + ntmp*tmp + wordsOf[uint8](nmodes) + wordsOf[uint8](ndiffs) + tokenizerWords(f.total, f.window)
+	if f.rleWindow > 0 {
+		all += tokenizerWords(f.total, f.rleWindow)
+	}
+	e.mem.ensure(all)
+	f.res = e.mem.get(f.sw)
+	if f.banded {
+		f.band = e.mem.get(nband)
+	}
+	if f.pred {
+		if f.cross {
+			f.ccodes = e.mem.get(f.ctw * f.cth)
+			f.cc = &crossColor{}
+		}
+		f.resBand = e.mem.get(nres)
+		f.tmps = make([][]uint32, ntmp)
+		for i := range f.tmps {
+			f.tmps[i] = e.mem.get(tmp)
+		}
+		if ndiffs > 0 {
+			f.maxDiffs = getAs[uint8](e.mem, ndiffs)
+			f.origPrev = make([]uint32, f.sw)
+			f.ahead = make([]uint32, f.sw)
+		}
+		f.modes = getAs[uint8](e.mem, nmodes)
+	}
+	f.tok = newTokenizer(f.sw, f.total, f.window, nil, &tokenSink{f.tokens, f.tokens.Size()}, e.mem.newStats(e.p.cache), e.mem)
+	f.tok.lit1 = f.lit1
 	f.tok.chain, f.tok.nice, f.tok.lazy = e.p.chain, e.p.nice, e.p.lazy
-	if !f.pred && f.kind != kindIndex {
+	if f.raw {
 		f.tok.chain, f.tok.nice = e.p.chainRaw, e.p.niceRaw
 	}
-	return nil
+	if f.optimal() {
+		f.tok.opt, f.tok.weigh = e.opt, !f.raw
+		f.tok.setBox(boxDistances(f.sw, boxCodes))
+		if f.searchers > 0 {
+			f.tok.saved = e.mem.get(optimalStretch)
+			for range f.searchers {
+				f.tok.searchers = append(f.tok.searchers, &tokenizer{ends: getAs[matchEnd](e.mem, searcherEnds)})
+			}
+			f.tok.par = e.env.Parallel
+		}
+	}
+	if f.rleWindow > 0 {
+		f.rleTok = newTokenizer(f.sw, f.total, f.rleWindow, nil, &tokenSink{f.rleTokens, f.rleTokens.Size()}, e.mem.newStats(e.p.cache), e.mem)
+		f.rleTok.rle, f.rleTok.lit1 = true, f.lit1
+	}
 }
 
 // feedRow takes the next image row as ARGB pixels.
@@ -488,6 +635,16 @@ func (f *frontend) chooseModes(r0, r1 int, cm *costModel, tmp []uint32) {
 	for tx := 0; tx < f.tw; tx++ {
 		x0, x1 := max(tx<<f.bits, 1), min(w, (tx+1)<<f.bits)
 		best, bestCost := 0, uint32(math.MaxUint32)
+		// A block of one colour, its neighbours too, leaves the same
+		// residual at every pixel: nothing under the predictors that go by
+		// the neighbours, the colour less black under predictor 0. What
+		// each mode costs follows without working the residuals out.
+		flat := x0 < x1 && f.band[r0*w+x0-1] == f.band[r0*w+x1-1] && f.flatBlock(r0, r1, x0, x1)
+		var flatCost [2]uint32
+		if flat {
+			v := f.band[r0*w+x0]
+			flatCost = [2]uint32{cm.pixel(subPixels(v, 0xff000000)) * uint32(x1-x0), cm.pixel(0) * uint32(x1-x0)}
+		}
 		for k, i := range order[:len(f.modeSet)] {
 			m := f.modeSet[i]
 			limit := modeLimit(k, i, best, bestCost)
@@ -497,6 +654,10 @@ func (f *frontend) chooseModes(r0, r1 int, cm *costModel, tmp []uint32) {
 			}
 			for r := r0; r < r1 && c < limit; r++ {
 				if f.y0+r-1 == 0 {
+					continue
+				}
+				if flat {
+					c += flatCost[min(m, 1)]
 					continue
 				}
 				residuals(m, f.band[r*w:(r+1)*w], f.band[(r-1)*w:r*w+1], x0, x1, tmp)
@@ -512,6 +673,35 @@ func (f *frontend) chooseModes(r0, r1 int, cm *costModel, tmp []uint32) {
 		order.chosen(best)
 		f.modes[row+tx] = left
 	}
+}
+
+// flatBlock reports whether the pixels of band rows r0 to r1-1 from x0 to
+// x1-1, and all the neighbours their predictors look at (the row above to
+// one pixel further on both sides, the pixel on the left), are one colour.
+func (f *frontend) flatBlock(r0, r1, x0, x1 int) bool {
+	if x0 >= x1 {
+		return false // an image one pixel wide: its only column has no block
+	}
+	w := f.sw
+	v := f.band[r0*w+x0]
+	for r := r0; r < r1; r++ {
+		if f.y0+r-1 == 0 {
+			continue
+		}
+		// The row above to x1 (for the last column that is the first pixel
+		// of this row), then this row.
+		for _, p := range f.band[(r-1)*w+x0-1 : (r-1)*w+x1+1] {
+			if p != v {
+				return false
+			}
+		}
+		for _, p := range f.band[r*w+x0-1 : r*w+x1] {
+			if p != v {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // modeOrder is the order the modes of modeSet (their indices) are tried in:
@@ -631,9 +821,31 @@ func (f *frontend) sendBand(off int) error {
 	return nil
 }
 
-// finish ends pass one and frees what only pass one needs. The tokenizer's
-// pixel buffer stays: pass two needs it if a colour cache is used.
+// finish ends pass one and frees what only pass one needs. The budget of the
+// tokenizer's pixel buffer stays: pass two needs a ring of pixels as large as
+// the window if a colour cache is used (see encoder.write).
 func (f *frontend) finish() error {
+	if f.finished {
+		return nil
+	}
+	f.finished = true
+	if err := f.end(); err != nil {
+		return err
+	}
+	f.free()
+	f.e.unreserve(f.passOne)
+	f.mem -= f.passOne
+	f.passOne = 0
+	return nil
+}
+
+// end codes what is left after the last row: the part of finish that several
+// variants may do at the same time.
+func (f *frontend) end() error {
+	if f.ended {
+		return nil
+	}
+	f.ended = true
 	if f.fed != f.h {
 		return io.ErrUnexpectedEOF
 	}
@@ -641,22 +853,13 @@ func (f *frontend) finish() error {
 		return err
 	}
 	if f.rleTok != nil {
-		if err := f.rleTok.finish(); err != nil {
-			return err
-		}
+		return f.rleTok.finish()
 	}
-	f.band, f.res, f.resBand, f.tmps, f.maxDiffs, f.origPrev, f.ahead = nil, nil, nil, nil, nil, nil, nil
-	f.tok.head, f.tok.prev, f.tok.obuf, f.tok.opt = nil, nil, nil, nil
-	f.tok.searchers, f.tok.par = nil, nil
-	f.e.unreserve(f.passOne)
-	f.mem -= f.passOne
-	f.passOne = 0
 	return nil
 }
 
-// dropBuf frees the tokenizer's pixel buffer.
+// dropBuf gives up the budget of the tokenizer's pixel buffer.
 func (f *frontend) dropBuf() {
-	f.tok.buf = nil
 	f.e.unreserve(f.bufMem)
 	f.mem -= f.bufMem
 	f.bufMem = 0

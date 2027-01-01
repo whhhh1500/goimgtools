@@ -75,6 +75,19 @@ func newStats(cacheBits []uint) *stats {
 	return s
 }
 
+// reset makes s as newStats returned it.
+func (s *stats) reset() {
+	n := *s
+	*s = stats{cands: n.cands, tab: n.tab, hit: n.hit, low: n.low, top: n.top, topShift: n.topShift, step: n.step}
+	if len(s.cands) > 0 {
+		clear(s.tab[:])
+		clear(s.hit[:])
+	}
+	for i := range s.cands {
+		s.cands[i].hitCh = [4][256]uint32{}
+	}
+}
+
 // hits is the channel histograms of the pixels that hit cache ci.
 func (s *stats) hits(ci int) (sum [4][256]uint32) {
 	for i := range s.cands[:ci+1] {
@@ -118,6 +131,8 @@ func (s *stats) addLit(p uint32) {
 	}
 }
 
+// addCopy counts a copy of the given length; px are the pixels it leaves in
+// the colour caches (all it copies, or the last of them that are different).
 func (s *stats) addCopy(length int, dcode uint32, px []uint32) {
 	s.nCopy++
 	ls, ln, _ := prefixCode(uint32(length))
@@ -125,11 +140,25 @@ func (s *stats) addCopy(length int, dcode uint32, px []uint32) {
 	s.length[ls]++
 	s.dist[ds]++
 	s.extraBits += int64(ln + dn)
-	for i := range s.cands {
-		c := &s.cands[i]
-		tab, shift := c.tab, c.shift
-		for _, p := range px {
-			tab[p*cacheMult>>shift] = p
+	// A pixel that repeats the one before it changes nothing: runs, which
+	// is what most long copies are, go in once.
+	var distinct [128]uint32
+	for len(px) > 0 {
+		n, last := 0, ^px[0]
+		k := 0
+		for ; k < len(px) && n < len(distinct); k++ {
+			if p := px[k]; p != last {
+				distinct[n], last = p, p
+				n++
+			}
+		}
+		px = px[k:]
+		for i := range s.cands {
+			c := &s.cands[i]
+			tab, shift := c.tab, c.shift
+			for _, p := range distinct[:n] {
+				tab[p*cacheMult>>shift] = p
+			}
 		}
 	}
 }
@@ -145,15 +174,24 @@ type histSet struct {
 
 // histograms returns the histograms for cache candidate ci (-1: no cache).
 func (s *stats) histograms(ci int) *histSet {
-	n := 0
+	return s.histogramsIn(ci, make([]uint32, s.histWords(ci)))
+}
+
+// histWords is the length of the histograms for ci, one after the other.
+func (s *stats) histWords(ci int) int {
+	n := numLiteral + numLength + 3*256 + numDistance
 	if ci >= 0 {
-		n = 1 << s.cands[ci].bits
+		n += 1 << s.cands[ci].bits
 	}
-	h := &histSet{
-		green: make([]uint32, numLiteral+numLength+n),
-		red:   make([]uint32, 256), blue: make([]uint32, 256), alpha: make([]uint32, 256),
-		dist: make([]uint32, numDistance),
-	}
+	return n
+}
+
+// histogramsIn is histograms in w, which has room for them.
+func (s *stats) histogramsIn(ci int, w []uint32) *histSet {
+	w = w[:s.histWords(ci)]
+	clear(w)
+	g := len(w) - 3*256 - numDistance
+	h := &histSet{green: w[:g:g], red: w[g:][:256:256], blue: w[g+256:][:256:256], alpha: w[g+512:][:256:256], dist: w[g+768:]}
 	copy(h.green, s.lit[0][:])
 	copy(h.red, s.lit[1][:])
 	copy(h.blue, s.lit[2][:])
@@ -177,9 +215,10 @@ func (s *stats) histograms(ci int) *histSet {
 // take, with the best of the colour caches being simulated.
 func (s *stats) estimate() float64 {
 	best := math.Inf(1)
+	w := make([]uint32, s.histWords(len(s.cands)-1))
 	for ci := -1; ci < len(s.cands); ci++ {
 		var b float64
-		for _, l := range s.histograms(ci).lists() {
+		for _, l := range s.histogramsIn(ci, w).lists() {
 			b += entropy(l)
 		}
 		best = min(best, b)
@@ -328,6 +367,7 @@ func (c *costModel) pixel(p uint32) uint32 {
 type tokenizer struct {
 	width   int // pixels per row of the stream, for the 2-D distance codes
 	buf     []uint32
+	nbuf    int // the length buf grows to
 	base    int // stream position of buf[0]
 	n       int // pixels in buf
 	cur     int // stream position of the next pixel to encode
@@ -337,21 +377,28 @@ type tokenizer struct {
 	maxDist int
 	head    []uint32 // hash -> position+1 of the latest pixel with it
 	prev    []uint32 // position&wmask -> position+1 of the previous one
+	nprev   int      // the length prev grows to
+	mem     *store   // where head, prev and buf are from
 	hshift  uint
 	chain   int
-	nice    int
-	lazy    bool
-	lit1    bool
-	st      *stats
-	cm      costModel
-	nextCM  int64
-	out     io.Writer
-	obuf    []byte
-	run     int // index in obuf of the open literal run's count, or -1
-	err     error
-	opt     *optimal // the optimal parse, if used
-	weigh   bool     // the optimal parse weighs literals and hits as libwebp does
-	ends    []matchEnd
+	// Of the searches since the last reckoning (idle): how many, and what
+	// their copies saved (1/16 bit); rest is the pixels still to be coded
+	// without a search.
+	searched, rest int
+	saved16        int64
+	nice           int
+	lazy           bool
+	lit1           bool
+	st             *stats
+	cm             costModel
+	nextCM         int64
+	out            io.Writer
+	obuf           []byte
+	run            int // index in obuf of the open literal run's count, or -1
+	err            error
+	opt            *optimal // the optimal parse, if used
+	weigh          bool     // the optimal parse weighs literals and hits as libwebp does
+	ends           []matchEnd
 	// The run of equal pixels the last search was in: it started at
 	// stream position runFrom, and the search was at runAt-1 (0: none).
 	runAt, runFrom int
@@ -411,6 +458,43 @@ const (
 
 const tokenFlush = 32 << 10
 
+// Where the pixels do not repeat (an alpha plane that is a photograph, noise)
+// the searches find short copies that save next to nothing, at most of the
+// cost of coding the plane. After every idleSearches searches the tokenizer
+// reckons what their copies saved: if that is less than 1/idleShare of what
+// the pixels cost as literals, the next idleRest pixels are coded as
+// literals without a search, unless a run of idleRun equal pixels begins.
+// Then it searches again, so that a part of the image that does repeat is
+// found within idleRest pixels of where it begins. (The fast parse only:
+// the optimal parse is asked for to get the last few percent.)
+const (
+	idleSearches = 4096
+	idleShare    = 64
+	idleRest     = 16 * idleSearches
+	idleRun      = 8
+)
+
+// idle is the reckoning after idleSearches searches.
+func (t *tokenizer) idle() {
+	if t.searched < idleSearches {
+		return
+	}
+	if t.saved16*idleShare < int64(t.searched)*int64(t.cm.avg) {
+		t.rest = idleRest
+	}
+	t.searched, t.saved16 = 0, 0
+}
+
+// equalRun reports whether the pixels of px are all the same.
+func equalRun(px []uint32) bool {
+	for _, p := range px[1:] {
+		if p != px[0] {
+			return false
+		}
+	}
+	return true
+}
+
 // tokenizerSizes gives the sizes, in elements, of the pixel buffer, the hash
 // heads and the chain links of a tokenizer for `total` pixels.
 func tokenizerSizes(total int64, window int) (nbuf, nhead, nprev int) {
@@ -423,16 +507,29 @@ func tokenizerSizes(total int64, window int) (nbuf, nhead, nprev int) {
 	return nbuf, 1 << hb, int(min(total, int64(window)))
 }
 
+// tokenizerStart is how many pixels the buffer and the chain links of a
+// tokenizer have room for at first: those of the trial of the variants
+// (race.try), at the end of which most of them are dropped. Only the windows
+// of the variants without the predictor are larger. (Tests change it.)
+var tokenizerStart = raceFirst + maxDim
+
+// tokenizerWords is what newTokenizer gets from the store, in elements.
+func tokenizerWords(total int64, window int) int {
+	nbuf, nhead, nprev := tokenizerSizes(total, window)
+	return min(nbuf, tokenizerStart) + nhead + min(nprev, tokenizerStart) + wordsOf[uint8](tokenFlush+1024) + wordsOf[matchEnd](matchEnds)
+}
+
 // newTokenizer builds a tokenizer whose window is `window` pixels (a power
 // of two). If buf is not nil it already holds the whole stream.
-func newTokenizer(width int, total int64, window int, buf []uint32, out io.Writer, st *stats) *tokenizer {
+func newTokenizer(width int, total int64, window int, buf []uint32, out io.Writer, st *stats, mem *store) *tokenizer {
 	nbuf, nhead, nprev := tokenizerSizes(total, window)
 	t := &tokenizer{
 		width: width, wsize: window, wmask: window - 1, emask: matchEnds - 1,
 		maxDist: min(window-1, maxDistance),
-		head:    make([]uint32, nhead),
-		prev:    make([]uint32, nprev),
-		st:      st, out: out, run: -1,
+		head:    mem.get(nhead),
+		prev:    mem.get(min(nprev, tokenizerStart)),
+		nprev:   nprev, mem: mem,
+		st: st, out: out, run: -1,
 		chain: 32, nice: 256, lazy: true,
 		nextCM: 256,
 	}
@@ -440,12 +537,12 @@ func newTokenizer(width int, total int64, window int, buf []uint32, out io.Write
 		t.hshift++
 	}
 	if buf != nil {
-		t.buf, t.n = buf, len(buf)
+		t.buf, t.nbuf, t.n = buf, len(buf), len(buf)
 	} else {
-		t.buf = make([]uint32, nbuf)
+		t.buf, t.nbuf = mem.get(min(nbuf, tokenizerStart)), nbuf
 	}
-	t.obuf = make([]byte, 0, tokenFlush+1024)
-	t.ends = make([]matchEnd, matchEnds)
+	t.obuf = getAs[uint8](mem, tokenFlush+1024)[:0]
+	t.ends = getAs[matchEnd](mem, matchEnds)
 	t.cm.init()
 	return t
 }
@@ -472,8 +569,23 @@ func (t *tokenizer) hash(p int) uint32 {
 	return ((b[0]*0x9e3779b1+b[1])*0x85ebca6b + b[2]) * 0xc2b2ae35 >> t.hshift
 }
 
+// free gives the buffers back.
+func (t *tokenizer) free() {
+	t.mem.put(t.head, t.prev, t.buf, t.saved)
+	putAs(t.mem, t.obuf)
+	putAs(t.mem, t.ends)
+	for _, s := range t.searchers {
+		putAs(t.mem, s.ends)
+	}
+	t.head, t.prev, t.buf, t.obuf, t.ends, t.opt = nil, nil, nil, nil, nil, nil
+	t.searchers, t.saved, t.par = nil, nil, nil
+}
+
 // insertTo enters every position before pos into the hash chains.
 func (t *tokenizer) insertTo(pos int) {
+	if pos > len(t.prev) && len(t.prev) < t.nprev {
+		t.prev = t.mem.grow(t.prev, t.nprev) // not yet used a second time round
+	}
 	end := t.base + t.n - 2
 	for ; t.ins < pos; t.ins++ {
 		if t.ins >= end {
@@ -575,8 +687,12 @@ func (t *tokenizer) find(pos int) (bestLen, bestDist int, value int32) {
 			break
 		}
 		q := c - t.base
-		// Only candidates at least as long as the best so far are measured.
-		if chk := max(bestLen-1, 0); buf[q+chk] == buf[p+chk] && buf[q] == buf[p] {
+		// Only candidates at least as long as the best so far are measured:
+		// those whose first pixel and last few of that length are the same
+		// (where pixels change slowly, an alpha plane's soft edge, most of
+		// a chain's candidates begin alike and are shorter; a candidate for
+		// the least length has its three pixels alike by its hash).
+		if buf[q] == buf[p] && (bestLen <= minMatch || tailEqual(buf, q, p, bestLen)) {
 			if l := t.matchAt(p, pos-c, limit); l >= bestLen && l >= minMatch {
 				if v := int32(l)*avg - t.matchCost(l, pos-c); v > value {
 					bestLen, bestDist, value = l, pos-c, v
@@ -593,6 +709,18 @@ func (t *tokenizer) find(pos int) (bestLen, bestDist int, value int32) {
 		cand = next
 	}
 	return
+}
+
+// tailEqual reports whether the last pixels of the n from q and of the n
+// from p are the same: up to six of them, the first not among them.
+func tailEqual(buf []uint32, q, p, n int) bool {
+	a, b := buf[q:q+n], buf[p:p+n]
+	for k := n - 1; k > 0 && k >= n-6; k-- {
+		if a[k] != b[k] {
+			return false
+		}
+	}
+	return true
 }
 
 // boxMatch is the longest match at one of the distances of box, the
@@ -757,7 +885,13 @@ func (t *tokenizer) literal(pos int) {
 
 func (t *tokenizer) copyRef(pos, length, dist int) {
 	p := pos - t.base
-	t.st.addCopy(length, distCode(dist, t.width), t.buf[p:p+length])
+	px := t.buf[p : p+length]
+	if dist < length {
+		// The copy repeats its last dist pixels: entering those leaves the
+		// colour caches as entering all of them does.
+		px = px[length-dist:]
+	}
+	t.st.addCopy(length, distCode(dist, t.width), px)
 	if len(t.obuf) >= tokenFlush {
 		t.flushOut()
 	}
@@ -792,11 +926,25 @@ func (t *tokenizer) process(final bool) {
 			}
 		}
 		pos := t.cur
+		if t.rest > 0 {
+			// Copies have not paid lately (see idle): literals, until a run
+			// of equal pixels begins or the rest is over.
+			if p := pos - t.base; p < 1 || p+idleRun > t.n || !equalRun(t.buf[p-1:p+idleRun]) {
+				t.literal(pos)
+				t.insertTo(pos + 1)
+				t.cur = pos + 1
+				t.rest--
+				continue
+			}
+			t.rest = 0
+		}
 		l, d, v := t.find(pos)
+		t.searched++
 		if !t.worth(pos, l, d) {
 			t.literal(pos)
 			t.insertTo(pos + 1)
 			t.cur = pos + 1
+			t.idle()
 			continue
 		}
 		if t.lazy {
@@ -815,11 +963,18 @@ func (t *tokenizer) process(final bool) {
 		t.copyRef(pos, l, d)
 		t.insertTo(pos + l)
 		t.cur = pos + l
+		t.saved16 += int64(v)
+		t.idle()
 	}
 }
 
 // push appends pixels to the stream.
 func (t *tokenizer) push(px []uint32) error {
+	// (Also when it would be just full: a full buffer means to processOptimal
+	// that the window has to move.)
+	if t.n+len(px) >= len(t.buf) && len(t.buf) < t.nbuf {
+		t.buf = t.mem.grow(t.buf, t.nbuf)
+	}
 	for len(px) > 0 {
 		if t.n == len(t.buf) {
 			// Slide: keep the window behind cur and whatever is not encoded.

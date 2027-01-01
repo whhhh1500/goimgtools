@@ -17,7 +17,7 @@ func encodeWith(t *testing.T, m image.Image, effort int, replay bool) []byte {
 	src := testutil.Chopped(m, 16)
 	var buf bytes.Buffer
 	b := src.Bounds()
-	e := &encoder{env: pipeline.EnvOf(src), out: &buf, w: b.Dx(), h: b.Dy(), p: paramsFor(effort), replay: replay}
+	e := &encoder{mem: new(store), env: pipeline.EnvOf(src), out: &buf, w: b.Dx(), h: b.Dy(), p: paramsFor(effort), replay: replay}
 	defer e.close()
 	if err := e.encode(src); err != nil {
 		t.Fatal(err)
@@ -62,7 +62,7 @@ func TestLiteralCounts(t *testing.T) {
 	} {
 		var gs [2]*grouper
 		for i := range gs {
-			gs[i] = newGrouper(c.w, c.h, c.hbits, c.cacheBits, 8, false, &grouperScratch{}, true, int64(c.w*c.h*4))
+			gs[i] = newGrouper(c.w, c.h, c.hbits, c.cacheBits, 8, false, &grouperScratch{mem: new(store)}, true, int64(c.w*c.h*4))
 		}
 		for y := 0; y < c.h; y++ {
 			for x := 0; x < c.w; x++ {
@@ -140,7 +140,7 @@ func TestKeepMem(t *testing.T) {
 				}
 			}
 		}
-		g := newGrouper(c.w, c.h, c.hbits, c.cacheBits, 8, false, &grouperScratch{}, true, words)
+		g := newGrouper(c.w, c.h, c.hbits, c.cacheBits, 8, false, &grouperScratch{mem: new(store)}, true, words)
 		for _, s := range syms {
 			switch s.kind {
 			case 0:

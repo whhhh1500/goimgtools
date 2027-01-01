@@ -34,7 +34,8 @@ type TrimOptions struct {
 // Which edges go is only known once every pixel has been seen, so unlike
 // the other operations Trim reads its input when it is set up: the image
 // is recorded in working storage (a temporary file beyond its share of
-// the limit) and played back cropped.
+// the limit) and played back cropped, or, when it can be had again from
+// its start (pipeline.ReadTwice: a file decoded once more), read twice.
 func Trim(src pipeline.Source, threshold float64, o TrimOptions) (pipeline.Source, error) {
 	if !(threshold >= 0 && threshold <= 255) {
 		return nil, errors.New("goimgtools: Trim threshold must be 0 to 255")
@@ -46,13 +47,8 @@ func Trim(src pipeline.Source, threshold float64, o TrimOptions) (pipeline.Sourc
 	if o.Background != nil {
 		scan.bg, scan.haveBG = *o.Background, true
 	}
-	rec, err := pipeline.Record(scan)
+	rec, replay, err := pipeline.ReadTwice(scan, src)
 	if err != nil {
-		return nil, err
-	}
-	replay, err := rec.Source()
-	if err != nil {
-		rec.Close()
 		return nil, err
 	}
 	b := src.Bounds()
@@ -74,7 +70,7 @@ func Trim(src pipeline.Source, threshold float64, o TrimOptions) (pipeline.Sourc
 // source it was made from.
 type trimmed struct {
 	pipeline.Source
-	rec *pipeline.Recording
+	rec *pipeline.Twice
 	src pipeline.Source
 }
 

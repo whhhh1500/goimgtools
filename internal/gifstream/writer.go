@@ -558,7 +558,11 @@ func Encode(w io.Writer, src pipeline.Source, o *Options) error {
 		defer env.Budget.Release(need)
 		row = make([]byte, dx)
 		if mode == dither {
-			fs = newDitherer(pal, dx)
+			cells := env.Budget.TryReserve(cellBytes)
+			if cells {
+				defer env.Budget.Release(cellBytes)
+			}
+			fs = newDitherer(pal, dx, cells)
 			fs.plain = o != nil && o.NoDither
 		}
 	}

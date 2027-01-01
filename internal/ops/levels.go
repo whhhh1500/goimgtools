@@ -324,7 +324,7 @@ func (t *labTable) grey(r, g, b uint8) uint8 {
 // whole numbers 0 to 100 as libvips counts them. An image whose lightness
 // spans a level or less is left as it is. The whole image is read first,
 // to count, and kept in working storage (a temporary file beyond its share
-// of the limit).
+// of the limit) unless it can be read a second time (pipeline.ReadTwice).
 func Normalize(src pipeline.Source, lower, upper float64) (pipeline.Source, error) {
 	if !(lower >= 0 && lower < upper && upper <= 100) {
 		return nil, errors.New("goimgtools: Normalize wants 0 <= lower < upper <= 100")
@@ -335,13 +335,8 @@ func Normalize(src pipeline.Source, lower, upper float64) (pipeline.Source, erro
 		scan.count(strip.Pix)
 		return nil
 	})
-	rec, err := pipeline.Record(counted)
+	rec, replay, err := pipeline.ReadTwice(counted, src)
 	if err != nil {
-		return nil, err
-	}
-	replay, err := rec.Source()
-	if err != nil {
-		rec.Close()
 		return nil, err
 	}
 	lo, hi := scan.min, scan.max
@@ -424,7 +419,7 @@ func (s *lightness) percent(pct float64) int {
 // recording was made from.
 type recorded struct {
 	pipeline.Source
-	rec *pipeline.Recording
+	rec interface{ Close() } // a pipeline.Recording, or the pipeline.Twice of ReadTwice
 	src pipeline.Source
 }
 

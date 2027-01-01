@@ -83,7 +83,7 @@ func (m *Image) addPage(doc *pdfwrite.Document, pg *Image, po PDFOptions) error 
 				src.Close()
 				return err
 			}
-			src = cancelable{src, ctx}
+			src = &cancelable{src, ctx}
 		}
 	}
 	defer src.Close()

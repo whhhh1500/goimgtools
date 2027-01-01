@@ -51,7 +51,7 @@ func TestLiteralRuns(t *testing.T) {
 		var out [2]bytes.Buffer
 		for i := range ws {
 			ws[i] = st()
-			gs[i] = newGrouper(c.w, c.h, c.hbits, c.cacheBits, 6, false, &grouperScratch{}, true, int64(4*c.w*c.h))
+			gs[i] = newGrouper(c.w, c.h, c.hbits, c.cacheBits, 6, false, &grouperScratch{mem: new(store)}, true, int64(4*c.w*c.h))
 			var sink symSink = gs[i]
 			if i == 1 {
 				sink = oneByOne{sink}

@@ -19,7 +19,7 @@ import (
 // much before it runs again: the alpha plane was in memory just when the
 // lossless encoder took its share, and garbage then gathered up to twice
 // the two together. With every store on disk beyond its slice, a
-// photograph of 6000x4000 is coded in 15.6MB rather than 21.2MB (the whole
+// test picture of 6000x4000 is coded in 15.6MB rather than 21.2MB (the whole
 // program, one thread; 16.7MB rather than 22.1MB from a PNG, which goes
 // through sharp YUV) and one in a soft round window in 24.9MB rather than
 // 33.4MB (the median of 15 runs, which ran from 22.6MB to 28.4MB as the

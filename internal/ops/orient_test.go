@@ -51,8 +51,15 @@ func sameAs(t *testing.T, what string, got image.Image, want *image.NRGBA64) {
 	b := want.Bounds()
 	for y := b.Min.Y; y < b.Max.Y; y++ {
 		for x := b.Min.X; x < b.Max.X; x++ {
-			if g := color.NRGBA64Model.Convert(got.At(x, y)); g != want.At(x, y) {
-				t.Fatalf("%s: pixel (%d,%d) = %v, want %v", what, x, y, g, want.At(x, y))
+			g, w := color.NRGBA64Model.Convert(got.At(x, y)), want.At(x, y)
+			if _, ok := got.(*image.YCbCr); ok {
+				// Turned as it is (4:2:0 with even sides): the colours of its
+				// samples, which in 16 bits say more than the 8 the
+				// reference was made with.
+				g, w = color.NRGBAModel.Convert(g), color.NRGBAModel.Convert(w)
+			}
+			if g != w {
+				t.Fatalf("%s: pixel (%d,%d) = %v, want %v", what, x, y, g, w)
 			}
 		}
 	}

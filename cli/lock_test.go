@@ -43,6 +43,8 @@ var flags030 = []string{
 
 var flags040 = []string{"webp-mixed", "webp-parallel"}
 
+var flags050 = []string{"full-decode"}
+
 var commands020 = []string{"batch", "check", "compare", "exif", "fonts", "formats", "hash", "info", "ops", "readmark", "stats"}
 
 var commands030 = []string{"pages", "placeholder"}
@@ -51,7 +53,7 @@ var commands030 = []string{"pages", "placeholder"}
 func TestFlagsKept(t *testing.T) {
 	fs := flag.NewFlagSet("goimgtools", flag.ContinueOnError)
 	register(fs)
-	for release, names := range map[string][]string{"0.2.0": flags020, "0.3.0": flags030, "0.4.0": flags040} {
+	for release, names := range map[string][]string{"0.2.0": flags020, "0.3.0": flags030, "0.4.0": flags040, "0.5.0": flags050} {
 		for _, name := range names {
 			if fs.Lookup(name) == nil {
 				t.Errorf("flag -%s of %s is gone", name, release)
@@ -61,8 +63,8 @@ func TestFlagsKept(t *testing.T) {
 	// And none is new without being in a list: a flag added since the last
 	// release goes into the list of the next one when that is made.
 	fs.VisitAll(func(f *flag.Flag) {
-		if !slices.Contains(slices.Concat(flags020, flags030, flags040), f.Name) {
-			t.Logf("flag -%s is new since 0.4.0: list it when the next release is made", f.Name)
+		if !slices.Contains(slices.Concat(flags020, flags030, flags040, flags050), f.Name) {
+			t.Logf("flag -%s is new since 0.5.0: list it when the next release is made", f.Name)
 		}
 	})
 }

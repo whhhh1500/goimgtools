@@ -37,7 +37,7 @@ func SolarizeLUT(threshold int) *[256]uint8 {
 	return &t
 }
 
-// counted is src kept whole (pipeline.Record) with the histograms of its
+// counted is src kept whole (pipeline.ReadTwice) with the histograms of its
 // red, green and blue and of its lightness (Pillow's convert("L")), and
 // the source that replays it, which keep calls on what it makes of the
 // replay, so that closing that closes the recording too.
@@ -52,13 +52,8 @@ func counted(src pipeline.Source) (hist [3][256]int64, light [256]int64, replay 
 		}
 		return nil
 	})
-	rec, err := pipeline.Record(c)
+	rec, replay, err := pipeline.ReadTwice(c, src)
 	if err != nil {
-		return hist, light, nil, nil, err
-	}
-	replay, err = rec.Source()
-	if err != nil {
-		rec.Close()
 		return hist, light, nil, nil, err
 	}
 	keep = func(out pipeline.Source) pipeline.Source { return &recorded{Source: out, rec: rec, src: c} }

@@ -67,11 +67,21 @@ func (w *walker) copyRef(length, dist int, sink symSink) {
 	sink.copyRef(w.x, w.y, length, distCode(dist, w.width))
 	if w.cacheBits != 0 {
 		shift := 32 - w.cacheBits
-		for i := 0; i < length; i++ {
-			p := w.ring[(w.pos-dist)&w.ringMask]
-			w.ring[w.pos&w.ringMask] = p
-			w.pos++
+		if dist == 1 {
+			// A run of one pixel: it goes into the cache once.
+			p := w.ring[(w.pos-1)&w.ringMask]
+			for i := 0; i < length; i++ {
+				w.ring[(w.pos+i)&w.ringMask] = p
+			}
+			w.pos += length
 			w.cache[p*cacheMult>>shift] = p
+		} else {
+			for i := 0; i < length; i++ {
+				p := w.ring[(w.pos-dist)&w.ringMask]
+				w.ring[w.pos&w.ringMask] = p
+				w.pos++
+				w.cache[p*cacheMult>>shift] = p
+			}
 		}
 	}
 	w.x += length
