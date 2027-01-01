@@ -141,13 +141,7 @@ func computeLengthCounts(a []uint32, root int, lenCounts []uint32, maxLen int) {
 // longest for the least frequent, and writes their canonical codewords,
 // bit-reversed, to a by symbol.
 func genCodewords(a []uint32, lens []uint8, lenCounts []uint32, maxLen int) {
-	i := 0
-	for l := maxLen; l >= 1; l-- {
-		for c := lenCounts[l]; c > 0; c-- {
-			lens[a[i]&symbolMask] = uint8(l)
-			i++
-		}
-	}
+	setLens(a, lens, lenCounts, maxLen)
 	var next [maxCodewordLen + 1]uint32
 	for l := 2; l <= maxLen; l++ {
 		next[l] = (next[l-1] + lenCounts[l-1]) << 1
@@ -156,6 +150,42 @@ func genCodewords(a []uint32, lens []uint8, lenCounts []uint32, maxLen int) {
 		a[sym] = uint32(bits.Reverse16(uint16(next[l]))) >> (16 - l)
 		next[l]++
 	}
+}
+
+// setLens gives the symbols (sorted in a by frequency) their lengths,
+// longest for the least frequent.
+func setLens(a []uint32, lens []uint8, lenCounts []uint32, maxLen int) {
+	i := 0
+	for l := maxLen; l >= 1; l-- {
+		for c := lenCounts[l]; c > 0; c-- {
+			lens[a[i]&symbolMask] = uint8(l)
+			i++
+		}
+	}
+}
+
+// makeHuffmanLens is makeHuffmanCode for the lengths alone, which are all
+// that the cost of a block is made of; scratch has room for all the
+// symbols.
+func makeHuffmanLens(maxLen int, freqs []uint32, lens []uint8, scratch []uint32) {
+	a := scratch
+	used := sortSymbols(freqs, lens, a)
+	if used < 2 {
+		sym := 0
+		if used == 1 {
+			sym = int(a[0] & symbolMask)
+		}
+		other := sym
+		if sym == 0 {
+			other = 1
+		}
+		lens[0], lens[other] = 1, 1
+		return
+	}
+	buildTree(a, used)
+	var lenCounts [maxCodewordLen + 1]uint32
+	computeLengthCounts(a, used-2, lenCounts[:], maxLen)
+	setLens(a, lens, lenCounts[:], maxLen)
 }
 
 // makeHuffmanCode makes a code of at most maxLen bits for the frequencies

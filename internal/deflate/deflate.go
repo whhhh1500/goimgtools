@@ -315,6 +315,14 @@ func makeCodes(f *freqs, c *codes) {
 	makeHuffmanCode(maxOffsetCodewordLen, f.offset[:], c.offsetLens[:], c.offsetCodewords[:])
 }
 
+// makeLens is makeCodes for the lengths of the codes alone (c's codewords
+// are scratch): what a block would cost is asked far more often than a
+// block is written.
+func makeLens(f *freqs, c *codes) {
+	makeHuffmanLens(maxLitlenCodewordLen, f.litlen[:], c.litlenLens[:], c.litlenCodewords[:])
+	makeHuffmanLens(maxOffsetCodewordLen, f.offset[:], c.offsetLens[:], c.offsetCodewords[:])
+}
+
 // offsetSlot is the offset slot of an offset of 1 to 32768.
 func offsetSlot(offset uint32) uint32 {
 	return uint32(offsetSlotFull[offset])

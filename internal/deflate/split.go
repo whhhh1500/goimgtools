@@ -37,7 +37,7 @@ func (c *Compressor) splitAndFlush(block []byte, cacheEnd int, isFirst, isFinal 
 		var f freqs
 		var cd codes
 		c.rangeFreqs(bounds[k], bounds[k+1], &f)
-		makeCodes(&f, &cd)
+		makeLens(&f, &cd)
 		starts[k] = partLens{cd.litlenLens, cd.offsetLens}
 	}
 	c.marks = c.marks[:0] // the parts are parsed again
@@ -218,7 +218,7 @@ func (c *Compressor) rangeCost(a, b int) uint32 {
 // bits.
 func freqsCost(f *freqs, extra uint32, n int) uint32 {
 	var cd codes
-	makeCodes(f, &cd)
+	makeLens(f, &cd)
 	dynamic := 3 + headerBits(&cd) + extra
 	static := 3 + extra
 	for sym, k := range f.litlen {
@@ -252,7 +252,7 @@ func headerBits(cd *codes) uint32 {
 	ni := computePrecodeItems(lens[:nl+no], &pf, items[:])
 	var plens [numPrecodeSyms]uint8
 	var pcw [numPrecodeSyms]uint32
-	makeHuffmanCode(maxPreCodewordLen, pf[:], plens[:], pcw[:])
+	makeHuffmanLens(maxPreCodewordLen, pf[:], plens[:], pcw[:])
 	ne := numPrecodeSyms
 	for ne > 4 && plens[precodeLensPermutation[ne-1]] == 0 {
 		ne--
