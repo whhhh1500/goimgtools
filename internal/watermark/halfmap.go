@@ -1,5 +1,7 @@
 package watermark
 
+import "sync"
+
 // The spectrum of a picture, whose pixels have no imaginary part, is the
 // same at (-y, -x) as at (y, x), conjugated: only its first columns are
 // worked out and kept, 0 to w/2 and a few more, in rows of halfRow(w), and
@@ -25,11 +27,28 @@ func fftHalf(a []complex64, rows, h, w int, fill func(dst []complex64, y int), p
 	}
 	pw := planOf(w)
 	const share = 32 // rows a share at a time
+	// The rows' working storage goes from one share to the next that
+	// wants it: as many as work at a time are made, not one a share.
+	var mu sync.Mutex
+	var spare [][2][]complex64
 	par((rows+share-1)/share, func(i int) {
-		b, buf := make([]complex64, n*w), []complex64(nil)
-		if useSIMD {
-			buf = make([]complex64, n*w)
+		var b, buf []complex64
+		mu.Lock()
+		if k := len(spare); k > 0 {
+			b, buf = spare[k-1][0], spare[k-1][1]
+			spare = spare[:k-1]
 		}
+		mu.Unlock()
+		if b == nil {
+			if b = make([]complex64, n*w); useSIMD {
+				buf = make([]complex64, n*w)
+			}
+		}
+		defer func() {
+			mu.Lock()
+			spare = append(spare, [2][]complex64{b, buf})
+			mu.Unlock()
+		}()
 		for y0 := i * share; y0 < min(rows, (i+1)*share); y0 += n {
 			clear(b)
 			k := min(n, rows-y0)

@@ -23,7 +23,7 @@ err := goimgtools.Open("in.jpg").
 mark, found, err := inspect.ReadWatermark(goimgtools.Open("leaked.jpg"), "our secret")
 ```
 
-读取一张 3000×2000 的 JPEG，有水印时约 0.2 秒，没有时约 1 秒（要在更多地方多试几种方法，彩色图像还要读第二遍，见下文），内存峰值（含程序本身）43MB（读不到时 49MB）；损坏严重的副本用时更长。设置 `Threads`（或 `SetDefaultThreads`）后搜索会分摊到多个核上，结果相同：8 核时为 0.14 秒与 0.43 秒，内存 58MB（读不到时 64MB）。`ReadWatermark` 找不到前两种时也会找快速水印；`ReadWatermarkFast` 只找快速水印，用 0.015 秒、9MB。
+读取一张 3000×2000 的 JPEG，有水印时约 0.2 秒，没有时约 1 秒（要在更多地方多试几种方法，彩色图像还要读第二遍，见下文），内存峰值（含程序本身）31MB（读不到时 38MB）；损坏严重的副本用时更长。设置 `Threads`（或 `SetDefaultThreads`）后搜索会分摊到多个核上，结果相同：8 核时为 0.12 秒与 0.41 秒，内存 50MB（读不到时 51MB）。`ReadWatermark` 找不到前两种时也会找快速水印；`ReadWatermarkFast` 只找快速水印，用 0.015 秒、9MB。
 
 ```bash
 goimgtools -mark user-1234 -mark-key "our secret" -mark-kind screen in.jpg shown.jpg
@@ -75,8 +75,8 @@ goimgtools readmark -key "our secret" -fast out.jpg
 |---|---|---|
 | `ReadWatermarkFast`，读到水印 | 0.015s、9.0MB | 0.018s、9.2MB |
 | `ReadWatermarkFast`，没有水印 | 0.067s、8.9MB | 0.080s、9.1MB |
-| `ReadWatermark`，读到盲水印 | 0.20s、42.7MB | 0.33s、41.3MB |
-| `ReadWatermark`，没有水印 | 0.99s、49.3MB | 1.33s、43.4MB |
+| `ReadWatermark`，读到盲水印 | 0.20s、30.7MB | 0.33s、30.7MB |
+| `ReadWatermark`，没有水印 | 0.99s、37.6MB | 1.33s、37.4MB |
 
 给 6000×4000 的 JPEG 加快速水印并存为 JPEG 75，用 0.21s、9.2MB（不加水印 0.16s、7.8MB，加盲水印 0.49s、15.1MB）。
 

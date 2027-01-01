@@ -36,9 +36,9 @@ import (
 // 0.2 seconds when the mark is there (one when it is not, or longer where it
 // is badly damaged: more ways are tried, in more places, and a picture in
 // colour is read again with its brightness less what its colour explains)
-// and, the program included, 43MB at its peak, 49MB without a mark. It
+// and, the program included, 31MB at its peak, 38MB without a mark. It
 // shares its work with the cores img may use (Threads, SetDefaultThreads),
-// finding the same: with 8, about 0.14 and 0.43 seconds, and up to 64MB.
+// finding the same: with 8, about 0.12 and 0.41 seconds, and up to 51MB.
 // The operations of img, if it has any, are run first.
 func ReadWatermark(img *goimgtools.Image, key string) ([]byte, bool, error) {
 	if img == nil {
@@ -68,11 +68,14 @@ func ReadWatermark(img *goimgtools.Image, key string) ([]byte, bool, error) {
 		lw, lh := b.Dx(), b.Dy()
 		env := pipeline.EnvOf(src)
 		colour = src.ColorModel() != color.GrayModel && src.ColorModel() != color.Gray16Model
+		// The brightness and the first pass of the search, four bytes a
+		// pixel each.
 		need := int64(8) * int64(lw) * int64(lh)
 		if withColour {
 			// The colour is read where the limit leaves room for it, with
-			// the brightness once more.
-			need *= 2
+			// the brightness once more: blue and red, four bytes each, of
+			// which the search then takes one for its first pass.
+			need = need / 2 * 3
 			if !colour || env.Budget.Reserve(need, "the brightness and colour of the picture (ReadWatermark)") != nil {
 				return nil, false, colour, nil
 			}
@@ -80,11 +83,10 @@ func ReadWatermark(img *goimgtools.Image, key string) ([]byte, bool, error) {
 			return nil, false, colour, err
 		}
 		defer env.Budget.Release(need)
-		l := make([]float64, lw*lh)
+		l := make([]float32, lw*lh)
 		// The colour in storage the search then takes over (see
 		// watermark.ChromaStore).
-		var chroma []float64
-		var cb, cr []float32
+		var chroma, cb, cr []float32
 		if withColour {
 			chroma, cb, cr = watermark.ChromaStore(lw * lh)
 		}
@@ -244,12 +246,12 @@ func luma8(to []uint8, pic image.Image, x, y int) {
 // luma writes the brightness of each pixel of pic, 0 to 255, of the
 // colours as they are (transparency left aside), to l, in rows of w, and,
 // when cb and cr are not nil, blue and red less the brightness to them.
-func luma(l []float64, cb, cr []float32, w int, pic image.Image) {
+func luma(l, cb, cr []float32, w int, pic image.Image) {
 	b := pic.Bounds()
 	h := b.Dy()
 	put := func(i int, r, g, bl float64) {
 		v := float64(0.299*r) + float64(0.587*g) + float64(0.114*bl)
-		l[i] = v
+		l[i] = float32(v)
 		if cb != nil {
 			cb[i], cr[i] = float32(bl-v), float32(r-v)
 		}
@@ -265,7 +267,7 @@ func luma(l []float64, cb, cr []float32, w int, pic image.Image) {
 	case *image.Gray:
 		for y := range h {
 			for x := range w {
-				l[y*w+x] = float64(p.Pix[y*p.Stride+x])
+				l[y*w+x] = float32(p.Pix[y*p.Stride+x])
 				if cb != nil {
 					cb[y*w+x], cr[y*w+x] = 0, 0
 				}

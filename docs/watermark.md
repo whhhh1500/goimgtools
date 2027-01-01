@@ -23,7 +23,7 @@ err := goimgtools.Open("in.jpg").
 mark, found, err := inspect.ReadWatermark(goimgtools.Open("leaked.jpg"), "our secret")
 ```
 
-Reading a 3000×2000 JPEG takes about 0.2 seconds when the mark is there and 1 second when it is not (more ways are tried, in more places, and a picture in colour is read twice, see below), and, the program included, 43MB at its peak (49MB when nothing is found); more for a badly damaged copy. With `Threads` (or `SetDefaultThreads`) the search shares its work out and finds the same: on 8 cores, 0.14 and 0.43 seconds, and 58MB (64MB when nothing is found). `ReadWatermark` also finds a fast mark, after the others; `ReadWatermarkFast` finds only that, in 0.015 seconds and 9MB.
+Reading a 3000×2000 JPEG takes about 0.2 seconds when the mark is there and 1 second when it is not (more ways are tried, in more places, and a picture in colour is read twice, see below), and, the program included, 31MB at its peak (38MB when nothing is found); more for a badly damaged copy. With `Threads` (or `SetDefaultThreads`) the search shares its work out and finds the same: on 8 cores, 0.12 and 0.41 seconds, and 50MB (51MB when nothing is found). `ReadWatermark` also finds a fast mark, after the others; `ReadWatermarkFast` finds only that, in 0.015 seconds and 9MB.
 
 ```bash
 goimgtools -mark user-1234 -mark-key "our secret" -mark-kind screen in.jpg shown.jpg
@@ -75,8 +75,8 @@ The whole program's peak memory and time, a JPEG on one thread (a program that d
 |---|---|---|
 | `ReadWatermarkFast`, mark found | 0.015s, 9.0MB | 0.018s, 9.2MB |
 | `ReadWatermarkFast`, no mark | 0.067s, 8.9MB | 0.080s, 9.1MB |
-| `ReadWatermark`, blind mark found | 0.20s, 42.7MB | 0.33s, 41.3MB |
-| `ReadWatermark`, no mark | 0.99s, 49.3MB | 1.33s, 43.4MB |
+| `ReadWatermark`, blind mark found | 0.20s, 30.7MB | 0.33s, 30.7MB |
+| `ReadWatermark`, no mark | 0.99s, 37.6MB | 1.33s, 37.4MB |
 
 Adding it to the 6000×4000 JPEG, saved as JPEG 75, takes 0.21s and 9.2MB (without a mark 0.16s and 7.8MB, with the blind mark 0.49s and 15.1MB).
 

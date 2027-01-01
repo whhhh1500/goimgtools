@@ -36,11 +36,7 @@ func aboveSIMD(dst *byte, v, edges *float32, count, n int) {
 	panic("unreachable")
 }
 
-func foldSIMD(acc *[2]float64, at *int32, v *float64, n int) {
-	panic("unreachable")
-}
-
-func takeSIMD(blk *[2]block, src *float64, stride int, sums *[2]float64) {
+func foldSIMD(acc *[2]float64, at *int32, v *float32, n int) {
 	panic("unreachable")
 }
 
@@ -60,11 +56,11 @@ func box3SIMD(dst, v, tmp *block, by float32) {
 	panic("unreachable")
 }
 
-func layRealSIMD(out *float64, stride int, a *complex64, win *[localBlock]float64) {
+func layRealSIMD(out *float32, stride int, a *complex64, win *[localBlock]float64) {
 	panic("unreachable")
 }
 
-func layImagSIMD(out *float64, stride int, a *complex64, win *[localBlock]float64) {
+func layImagSIMD(out *float32, stride int, a *complex64, win *[localBlock]float64) {
 	panic("unreachable")
 }
 

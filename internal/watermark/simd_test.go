@@ -79,7 +79,7 @@ func TestTransformSame(t *testing.T) {
 }
 
 // foldNaive folds r (rows of w) by m a pixel at a time.
-func foldNaive(r []float64, w int, m *mapping, g rect) []float64 {
+func foldNaive(r []float32, w int, m *mapping, g rect) []float64 {
 	acc, cnt := make([]float64, ns*ns), make([]float64, ns*ns)
 	for y := g.y0; y < g.y1; y++ {
 		for x := g.x0; x < g.x1; x++ {
@@ -89,7 +89,7 @@ func foldNaive(r []float64, w int, m *mapping, g rect) []float64 {
 			if ia < 0 || ib < 0 {
 				continue
 			}
-			acc[ia*ns+ib] += r[y*w+x]
+			acc[ia*ns+ib] += float64(r[y*w+x])
 			cnt[ia*ns+ib]++
 		}
 	}
@@ -106,9 +106,9 @@ func foldNaive(r []float64, w int, m *mapping, g rect) []float64 {
 func TestFoldSame(t *testing.T) {
 	const w, h = 301, 97
 	r := rand.New(rand.NewPCG(3, 4))
-	d := &detector{w: w, h: h, r: make([]float64, w*h)}
+	d := &detector{w: w, h: h, r: make([]float32, w*h)}
 	for i := range d.r {
-		d.r[i] = r.NormFloat64()
+		d.r[i] = float32(r.NormFloat64())
 	}
 	eachWay(t, func(t *testing.T) {
 		for i, m := range []mapping{
@@ -129,7 +129,7 @@ func TestFoldSame(t *testing.T) {
 }
 
 // whitenNaive is localWhiten as it is described, a pixel at a time.
-func whitenNaive(y []float64, w, h int, floor float64) []float64 {
+func whitenNaive(y []float32, w, h int, floor float64) []float32 {
 	const bs, hop, n = localBlock, localBlock / 2, localBlock * localBlock
 	var win [bs]float64
 	for i := range win {
@@ -145,8 +145,8 @@ func whitenNaive(y []float64, w, h int, floor float64) []float64 {
 			for j := range bs {
 				for i := range bs {
 					v := y[mirror(by+j, h)*w+mirror(bx+i, w)]
-					blk[p][j*bs+i] = float32(v)
-					mean += v
+					blk[p][j*bs+i] = v
+					mean += float64(v)
 				}
 			}
 			mean = float64(mean / n)
@@ -205,7 +205,7 @@ func whitenNaive(y []float64, w, h int, floor float64) []float64 {
 			base[f] = float32(float64(floor*total[f]) / float64(cnt))
 		}
 	}
-	out := make([]float64, w*h)
+	out := make([]float32, w*h)
 	for parity := range 2 {
 		for k := parity; k < rows; k += 2 {
 			by := k*hop - hop
@@ -233,7 +233,7 @@ func whitenNaive(y []float64, w, h int, floor float64) []float64 {
 							if p == 1 {
 								v = imag(b[j*bs+i])
 							}
-							out[yy*w+xx] += float64(float64(float64(v)*win[j]) * win[i])
+							out[yy*w+xx] = float32(float64(out[yy*w+xx]) + float64(float64(float64(v)*win[j])*win[i]))
 						}
 					}
 				}
@@ -249,9 +249,9 @@ func TestWhitenSame(t *testing.T) {
 	eachWay(t, func(t *testing.T) {
 		for _, s := range [][2]int{{33, 47}, {150, 101}, {160, 96}, {177, 64}} {
 			w, h := s[0], s[1]
-			y := make([]float64, w*h)
+			y := make([]float32, w*h)
 			for i := range y {
-				y[i] = 90 + 40*math.Sin(float64(i%w)/9) + float64(9*r.NormFloat64())
+				y[i] = float32(90 + 40*math.Sin(float64(i%w)/9) + float64(9*r.NormFloat64()))
 			}
 			d := &detector{w: w, h: h}
 			for _, floor := range []float64{0, 1} {
@@ -308,13 +308,13 @@ func TestRankedSame(t *testing.T) {
 	}
 	const w, h = 123, 71
 	eachWay(t, func(t *testing.T) {
-		d := &detector{w: w, h: h, r: make([]float64, w*h)}
+		d := &detector{w: w, h: h, r: make([]float32, w*h)}
 		for i := range d.r {
-			d.r[i] = float64(r.NormFloat64() * float64(i%w))
+			d.r[i] = float32(r.NormFloat64() * float64(i%w))
 		}
 		e := make([]float32, w*h)
 		for i, v := range d.r {
-			e[i] = float32(v * v)
+			e[i] = float32(float64(v) * float64(v))
 		}
 		boxNaive(e, w, h, 8)
 		var s []float32

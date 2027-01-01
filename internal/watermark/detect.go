@@ -28,7 +28,12 @@ type Parallel func(n int, fn func(i int))
 // (w x h values, 0 to 255, rows top to bottom) and returns its payload.
 // par, if not nil, shares the work out; the result does not depend on it.
 func Detect(lum []float64, w, h int, k Key, par Parallel) ([]byte, bool) {
-	return detect(lum, w, h, k, par, false, nil, nil)
+	// The search works on single precision (see DetectInPlace): a copy.
+	l := make([]float32, len(lum))
+	for i, v := range lum {
+		l[i] = float32(v)
+	}
+	return detect(l, w, h, k, par, true, nil, nil)
 }
 
 // DetectInPlace is Detect using lum for its own work: what lum holds
@@ -36,20 +41,24 @@ func Detect(lum []float64, w, h int, k Key, par Parallel) ([]byte, bool) {
 // with spare (w x h values at least, or nil) one more. stop (nil: never) is
 // asked between the steps of the search, from more than one goroutine: once
 // it is true the search ends without a mark.
-func DetectInPlace(lum, spare []float64, w, h int, k Key, par Parallel, stop func() bool) ([]byte, bool) {
+//
+// The brightness, and the whitened picture made of it, are kept in single
+// precision: each block of the whitening, and the spectrum the tiling is
+// looked for in, are worked out in it anyway, so a picture's values were
+// rounded to it on their way in; kept so, the picture takes half the
+// memory all along.
+func DetectInPlace(lum, spare []float32, w, h int, k Key, par Parallel, stop func() bool) ([]byte, bool) {
 	return detect(lum, w, h, k, par, true, spare, stop)
 }
 
 // ChromaStore is storage for the colour CleanChroma reads (cb and cr, n
-// values each, in store's memory), which DetectInPlace can then be given as
-// spare.
-func ChromaStore(n int) (store []float64, cb, cr []float32) {
-	store = make([]float64, n)
-	f := float32s(store)
-	return store, f[:n:n], f[n:]
+// values each), of which DetectInPlace can then be given spare (cb's).
+func ChromaStore(n int) (spare, cb, cr []float32) {
+	cb, cr = make([]float32, n), make([]float32, n)
+	return cb, cb, cr
 }
 
-func detect(lum []float64, w, h int, k Key, par Parallel, own bool, spare []float64, stop func() bool) ([]byte, bool) {
+func detect(lum []float32, w, h int, k Key, par Parallel, own bool, spare []float32, stop func() bool) ([]byte, bool) {
 	if w < 32 || h < 32 {
 		return nil, false
 	}
@@ -345,7 +354,7 @@ type detector struct {
 	k      Key
 	p      *patterns
 	w, h   int
-	r      []float64 // the picture, whitened and evened out
+	r      []float32 // the picture, whitened and evened out
 	hp, wp int       // the size of its spectrum (powers of two)
 	mag    []float32 // its spectrum's magnitude over its median (a half map, as the next two: see halfRow)
 	magMax []float32 // the largest of mag over 3 x 3 bins
@@ -472,7 +481,7 @@ const (
 // the residual (see residual), whitened; r is d.h rows of d.w values,
 // stride apart. The search's map (magMax) and then what follows it
 // (magBox, see searched) share the transform's memory with the spectrum.
-func (d *detector) prepareOf(r []float64, stride int) {
+func (d *detector) prepareOf(r []float32, stride int) {
 	mag, rest := d.spectrum(r, stride)
 	if m := float32(medianHalf(mag, d.wp, d.hp, rest)); m > 0 {
 		for i := range mag {
@@ -504,46 +513,40 @@ func (d *detector) searched() {
 // the mapping found, blocks of 16, 64 and 128 kept less of the payload, as
 // did the picture whitened as a whole first. The spectrum of the picture
 // whitened as a whole, with the tiles folded from this, read 1239 and 155.)
-func (d *detector) residual(lum []float64) { d.residualOf(lum, false, nil) }
+func (d *detector) residual(lum []float32) { d.residualOf(lum, false, nil) }
 
 // residualOf is residual; with own, lum is d's to use and the second pass
 // is written over it (it is not read again); the first pass goes into spare
 // when that is not nil.
-func (d *detector) residualOf(lum []float64, own bool, spare []float64) {
+func (d *detector) residualOf(lum []float32, own bool, spare []float32) {
 	r := d.localWhitenInto(lum, localFloorFirst, spare)
 	// lum, when it is d's, is free between the passes: evenOut's scratch.
-	var into []float64
-	var loc []float32
+	var into, loc []float32
 	if own {
-		into, loc = lum, float32s(lum)
+		into, loc = lum, lum
 	}
 	d.evenOutWith(r, loc)
 	d.r = d.localWhitenInto(r, localFloorSecond, into)
 	// The classes of the places (wanted by every reading) now, with the
 	// first pass's memory, done with, for their energy.
-	d.classOfWith(float32s(r))
-}
-
-// float32s is v's memory as twice as many float32s.
-func float32s(v []float64) []float32 {
-	return unsafe.Slice((*float32)(unsafe.Pointer(unsafe.SliceData(v))), 2*len(v))
+	d.classOfWith(r)
 }
 
 // evenOut divides each place by the size of the picture around it, so
 // that flat areas, where the whitened picture is mostly the mark, count as
 // much as busy ones.
-func (d *detector) evenOut(r []float64) { d.evenOutWith(r, nil) }
+func (d *detector) evenOut(r []float32) { d.evenOutWith(r, nil) }
 
-// evenOutWith is evenOut with scratch (as long as r at least), or its own
-// when that is nil.
-func (d *detector) evenOutWith(r []float64, scratch []float32) {
+// evenOutWith is evenOut with scratch (as long as r at least, and not r),
+// or its own when that is nil.
+func (d *detector) evenOutWith(r []float32, scratch []float32) {
 	loc := scratch
 	if loc == nil {
 		loc = make([]float32, len(r))
 	}
 	loc = loc[:len(r)]
 	for i, v := range r {
-		loc[i] = float32(v * v)
+		loc[i] = float32(float64(v) * float64(v))
 	}
 	boxClampInPlace(loc, d.w, d.h, evenRadius)
 	for i, v := range loc {
@@ -553,7 +556,7 @@ func (d *detector) evenOutWith(r []float64, scratch []float32) {
 	for i := range r {
 		// Nothing to even out where the picture is flat all round.
 		if s := float64(loc[i]) + float64(evenFloor*med); s > 0 {
-			r[i] /= s
+			r[i] = float32(float64(r[i]) / s)
 		} else {
 			r[i] = 0
 		}
@@ -588,13 +591,16 @@ const (
 // through one complex transform, as its real and imaginary parts. Rows of
 // blocks two apart do not overlap: the even ones, then the odd ones, are
 // added in, so the sum is the same however the work is shared out.
-func (d *detector) localWhiten(y []float64, floor float64) []float64 {
+//
+// A place's value is kept in single precision, as the blocks are: each
+// block's part is added to it in double precision and the sum rounded.
+func (d *detector) localWhiten(y []float32, floor float64) []float32 {
 	return d.localWhitenInto(y, floor, nil)
 }
 
 // localWhitenInto is localWhiten written to into (cleared first; not y)
 // when that is not nil.
-func (d *detector) localWhitenInto(y []float64, floor float64, into []float64) []float64 {
+func (d *detector) localWhitenInto(y []float32, floor float64, into []float32) []float32 {
 	w, h := d.w, d.h
 	const hop, n = localBlock / 2, localBlock * localBlock
 	rows, cols := (h+hop-1)/hop+1, (w+hop-1)/hop+1
@@ -635,7 +641,7 @@ func (d *detector) localWhitenInto(y []float64, floor float64, into []float64) [
 	}
 	out := into
 	if out == nil {
-		out = make([]float64, w*h)
+		out = make([]float32, w*h)
 	} else {
 		out = out[:w*h]
 		clear(out)
@@ -664,7 +670,7 @@ type block [localBlock * localBlock]float32
 // blocks is what localWhiten takes its blocks from: y, h rows of w, in cols
 // blocks across, and the window.
 type blocks struct {
-	y          []float64
+	y          []float32
 	w, h, cols int
 	win        [localBlock]float64
 	plan       *fftPlan
@@ -677,6 +683,9 @@ type whitener struct {
 	mag       [2]block
 	tmp       block
 }
+
+// takeCols is how many columns two blocks side by side span.
+const takeCols = localBlock + localBlock/2
 
 func newWhitener() *whitener {
 	const n = localBlock * localBlock
@@ -691,8 +700,20 @@ func newWhitener() *whitener {
 func (s *whitener) load(f *blocks, by, c int) {
 	const bs, hop, n = localBlock, localBlock / 2, localBlock * localBlock
 	var mean [2]float64
-	if x := c*hop - hop; useSIMD && c+1 < f.cols && x >= 0 && x+hop+bs <= f.w && by >= 0 && by+bs <= f.h {
-		takeSIMD(&s.blk, &f.y[by*f.w+x], 8*f.w, &mean)
+	if x := c*hop - hop; c+1 < f.cols && x >= 0 && x+hop+bs <= f.w && by >= 0 && by+bs <= f.h {
+		// Both blocks whole in the picture: its rows as they are, and the
+		// two sums side by side, each in the order of its rows.
+		var m0, m1 float64
+		for j := range bs {
+			row := f.y[(by+j)*f.w+x:][:takeCols]
+			copy(s.blk[0][j*bs:][:bs], row)
+			copy(s.blk[1][j*bs:][:bs], row[hop:])
+			for i, v := range row[:bs] {
+				m0 += float64(v)
+				m1 += float64(row[hop+i])
+			}
+		}
+		mean[0], mean[1] = m0, m1
 	} else {
 		for p := range 2 {
 			if c+p == f.cols {
@@ -704,8 +725,8 @@ func (s *whitener) load(f *blocks, by, c int) {
 				src := f.y[mirror(by+j, f.h)*f.w:][:f.w]
 				for i := range bs {
 					v := src[mirror(bx+i, f.w)]
-					s.blk[p][j*bs+i] = float32(v)
-					mean[p] += v
+					s.blk[p][j*bs+i] = v
+					mean[p] += float64(v)
 				}
 			}
 		}
@@ -767,14 +788,14 @@ func (s *whitener) even(base *block) {
 
 // lay adds block p of the two, windowed again, to out at row by and column
 // bx, what there is of it.
-func (s *whitener) lay(f *blocks, out []float64, by, bx, p int) {
+func (s *whitener) lay(f *blocks, out []float32, by, bx, p int) {
 	const bs = localBlock
 	w, h, a := f.w, f.h, s.a
 	if useSIMD && bx >= 0 && bx+bs <= w && by >= 0 && by+bs <= h {
 		if o := &out[by*w+bx]; p == 0 {
-			layRealSIMD(o, 8*w, &a[0], &f.win)
+			layRealSIMD(o, 4*w, &a[0], &f.win)
 		} else {
-			layImagSIMD(o, 8*w, &a[0], &f.win)
+			layImagSIMD(o, 4*w, &a[0], &f.win)
 		}
 		return
 	}
@@ -789,7 +810,7 @@ func (s *whitener) lay(f *blocks, out []float64, by, bx, p int) {
 			if p == 1 {
 				v = imag(a[j*bs+i])
 			}
-			row[bx+i] += float64(float64(float64(v)*f.win[j]) * f.win[i])
+			row[bx+i] = float32(float64(row[bx+i]) + float64(float64(float64(v)*f.win[j])*f.win[i]))
 		}
 	}
 }
@@ -867,13 +888,13 @@ func mirror(i, n int) int {
 // (whitened), as a half map, in the first half of the transform's memory, and the other
 // half, as many float32s, for the caller (rather than garbage for the
 // collector to catch up with). y is d.h rows of d.w values, stride apart.
-func (d *detector) spectrum(y []float64, stride int) (mag, rest []float32) {
+func (d *detector) spectrum(y []float32, stride int) (mag, rest []float32) {
 	w, h := d.w, d.h
 	d.hp, d.wp = pow2(h), pow2(w)
 	var mean float64
 	for j := range h {
 		for _, v := range y[j*stride:][:w] {
-			mean += v
+			mean += float64(v)
 		}
 	}
 	mean /= float64(w * h)
@@ -889,7 +910,7 @@ func (d *detector) spectrum(y []float64, stride int) (mag, rest []float32) {
 	}
 	fftHalf(a, h, d.hp, d.wp, func(dst []complex64, j int) {
 		for i, v := range y[j*stride:][:w] {
-			dst[i] = complex(float32(float64((v-mean)*ty[j])*tx[i]), 0)
+			dst[i] = complex(float32(float64((float64(v)-mean)*ty[j])*tx[i]), 0)
 		}
 	}, d.par)
 	// The magnitudes over the transform, as float32s: the one at i goes

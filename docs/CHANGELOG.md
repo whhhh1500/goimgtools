@@ -2,6 +2,12 @@ English | [中文](zh-CN/CHANGELOG.md)
 
 # Changelog
 
+## Unreleased
+
+### Changes
+
+- `inspect.ReadWatermark` takes about a quarter less memory, in the same time. The brightness of the picture and the whitened picture made of it are kept in single precision, as each step of the search already worked them out, and the working storage of its transforms is used over again instead of made anew for every 32 rows. A 3000×2000 JPEG, the program included: 30.7MB with a mark and 37.6MB without, were 41.6MB and 49.7MB; on 8 cores 49.8MB and 51.4MB, were 56.3MB and 64.2MB. What is read is the same or slightly more: of 1288 copies of 28 marked pictures after 22 kinds of damage (saved again as JPEG or WebP, resized, cropped, turned, blurred, recoloured), 1253 are read, were 1251, none of those read before lost; nothing is read with a wrong key or from a picture without a mark. Marks made by earlier releases are read as before.
+
 ## 0.5.0 (2027-01-01)
 
 ### Upgrading from 0.4.3

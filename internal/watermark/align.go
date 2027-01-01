@@ -75,7 +75,7 @@ func (d *detector) fold(m *mapping, g rect) []float64 {
 
 // foldRun adds each v to the sum at its place and one to its count; none
 // where the place is less than 0.
-func foldRun(sum [][2]float64, at []int32, v []float64) {
+func foldRun(sum [][2]float64, at []int32, v []float32) {
 	if useSIMD && len(at) > 0 {
 		foldSIMD(&sum[0], &at[0], &v[0], len(at))
 		return
@@ -83,7 +83,7 @@ func foldRun(sum [][2]float64, at []int32, v []float64) {
 	for i, k := range at {
 		if k >= 0 {
 			s := &sum[k]
-			s[0] += v[i]
+			s[0] += float64(v[i])
 			s[1]++
 		}
 	}
@@ -112,7 +112,7 @@ func (d *detector) classOfWith(scratch []float32) []uint8 {
 	}
 	e = e[:len(d.r)]
 	for i, v := range d.r {
-		e[i] = float32(v * v)
+		e[i] = float32(float64(v) * float64(v))
 	}
 	boxClampInPlace(e, d.w, d.h, 8)
 	const step = 7 // the edges are those of every seventh place

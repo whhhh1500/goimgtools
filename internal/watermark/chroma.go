@@ -25,7 +25,7 @@ const (
 // least-squares fit of its high-pass part on the high-pass cb and cr
 // explains. It reports false, and leaves l as it is, when the colour has
 // next to no high-pass power (a grey picture).
-func CleanChroma(l []float64, cb, cr []float32, w, h int) bool {
+func CleanChroma(l []float32, cb, cr []float32, w, h int) bool {
 	if w <= 0 || h <= 0 {
 		return false
 	}
@@ -74,15 +74,20 @@ func CleanChroma(l []float64, cb, cr []float32, w, h int) bool {
 		fits[i] = buf()
 	}
 	outs := [2][]float64{make([]float64, cleanRows*w), make([]float64, cleanRows*w)}
+	// store writes a strip back, from row y: to single precision, as l is.
+	store := func(y int, v []float64) {
+		o := l[y*w:][:len(v)]
+		for i, x := range v {
+			o[i] = float32(x)
+		}
+	}
 	var pend []float64
 	pendY := 0
 	for k, y0 := 0, 0; y0 < h; k, y0 = k+1, y0+cleanRows {
 		y1 := min(h, y0+cleanRows)
 		a, b := max(0, y0-m), min(h, y1+m)
 		rows := b - a
-		Y := Ys[:rows*w]
-		copy(Y, l[a*w:b*w])
-		B, C := load(Bs, cb, a, b), load(Cs, cr, a, b)
+		Y, B, C := load(Ys, l, a, b), load(Bs, cb, a, b), load(Cs, cr, a, b)
 		highPass(Y, rows)
 		highPass(B, rows)
 		highPass(C, rows)
@@ -103,14 +108,14 @@ func CleanChroma(l []float64, cb, cr []float32, w, h int) bool {
 				det := float64(b11*b22) - float64(bc[i]*bc[i])
 				ka := (float64(yb[i]*b22) - float64(yc[i]*bc[i])) / det
 				kb := (float64(yc[i]*b11) - float64(yb[i]*bc[i])) / det
-				out[(y-y0)*w+x] = l[y*w+x] - float64(ka*B[i]) - float64(kb*C[i])
+				out[(y-y0)*w+x] = float64(l[y*w+x]) - float64(ka*B[i]) - float64(kb*C[i])
 			}
 		}
 		if pend != nil {
-			copy(l[pendY*w:], pend)
+			store(pendY, pend)
 		}
 		pend, pendY = out, y0
 	}
-	copy(l[pendY*w:], pend)
+	store(pendY, pend)
 	return true
 }

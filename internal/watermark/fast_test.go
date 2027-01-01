@@ -192,7 +192,7 @@ func TestFastWhiten(t *testing.T) {
 			want[i] = float64(src[4*i+1])
 			got[i] = float32(want[i])
 		}
-		want = (&detector{w: w, h: h}).localWhiten(want, localFloorFirst)
+		want = wide64((&detector{w: w, h: h}).localWhiten(narrow(want), localFloorFirst))
 		r.whiten(got, w, h, localFloorFirst)
 		for i, v := range want {
 			if math.Abs(v-float64(got[i])) > 1e-3 {

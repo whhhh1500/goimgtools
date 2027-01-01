@@ -621,7 +621,7 @@ abedge:
 	VZEROUPPER
 	RET
 
-// func foldSIMD(acc *[2]float64, at *int32, v *float64, n int)
+// func foldSIMD(acc *[2]float64, at *int32, v *float32, n int)
 TEXT ·foldSIMD(SB), NOSPLIT, $0-32
 	MOVQ acc+0(FP), DI
 	MOVQ at+8(FP), SI
@@ -633,53 +633,15 @@ foloop:
 	TESTQ AX, AX
 	JLT fonext
 	SHLQ $4, AX
-	VMOVSD (DX), X0
+	VCVTSS2SD (DX), X1, X0
 	VUNPCKLPD X1, X0, X0
 	VADDPD (DI)(AX*1), X0, X0
 	VMOVUPD X0, (DI)(AX*1)
 fonext:
 	ADDQ $4, SI
-	ADDQ $8, DX
+	ADDQ $4, DX
 	DECQ CX
 	JNZ foloop
-	RET
-
-// func takeSIMD(blk *[2]block, src *float64, stride int, sums *[2]float64)
-TEXT ·takeSIMD(SB), NOSPLIT, $0-32
-	MOVQ blk+0(FP), DI
-	MOVQ src+8(FP), SI
-	MOVQ stride+16(FP), R8
-	MOVQ sums+24(FP), DX
-	VXORPD X15, X15, X15
-	MOVQ $32, CX
-tarow:
-	XORQ BX, BX
-tacol:
-	VCVTPD2PSY (SI)(BX*8), X0
-	VCVTPD2PSY 128(SI)(BX*8), X1
-	VMOVUPS X0, (DI)(BX*4)
-	VMOVUPS X1, 4096(DI)(BX*4)
-	VMOVSD (SI)(BX*8), X2
-	VMOVHPD 128(SI)(BX*8), X2, X2
-	VMOVSD 8(SI)(BX*8), X3
-	VMOVHPD 136(SI)(BX*8), X3, X3
-	VMOVSD 16(SI)(BX*8), X4
-	VMOVHPD 144(SI)(BX*8), X4, X4
-	VMOVSD 24(SI)(BX*8), X5
-	VMOVHPD 152(SI)(BX*8), X5, X5
-	VADDPD X2, X15, X15
-	VADDPD X3, X15, X15
-	VADDPD X4, X15, X15
-	VADDPD X5, X15, X15
-	ADDQ $4, BX
-	CMPQ BX, $32
-	JLT tacol
-	ADDQ $128, DI
-	ADDQ R8, SI
-	DECQ CX
-	JNZ tarow
-	VMOVUPD X15, (DX)
-	VZEROUPPER
 	RET
 
 // func shapeSIMD(a *complex64, blk *[2]block, mean *[2]float64, win *[localBlock]float64)
@@ -909,7 +871,7 @@ bxcol:
 	VZEROUPPER
 	RET
 
-// func layRealSIMD(out *float64, stride int, a *complex64, win *[localBlock]float64)
+// func layRealSIMD(out *float32, stride int, a *complex64, win *[localBlock]float64)
 TEXT ·layRealSIMD(SB), NOSPLIT, $0-32
 	MOVQ out+0(FP), DI
 	MOVQ stride+8(FP), R9
@@ -925,8 +887,10 @@ lrcol:
 	VCVTPS2PD X0, Y0
 	VMULPD Y13, Y0, Y0
 	VMULPD (R8)(BX*8), Y0, Y0
-	VADDPD (DI)(BX*8), Y0, Y0
-	VMOVUPD Y0, (DI)(BX*8)
+	VCVTPS2PD (DI)(BX*4), Y1
+	VADDPD Y1, Y0, Y0
+	VCVTPD2PSY Y0, X0
+	VMOVUPS X0, (DI)(BX*4)
 	ADDQ $32, SI
 	ADDQ $4, BX
 	CMPQ BX, $32
@@ -938,7 +902,7 @@ lrcol:
 	VZEROUPPER
 	RET
 
-// func layImagSIMD(out *float64, stride int, a *complex64, win *[localBlock]float64)
+// func layImagSIMD(out *float32, stride int, a *complex64, win *[localBlock]float64)
 TEXT ·layImagSIMD(SB), NOSPLIT, $0-32
 	MOVQ out+0(FP), DI
 	MOVQ stride+8(FP), R9
@@ -954,8 +918,10 @@ licol:
 	VCVTPS2PD X0, Y0
 	VMULPD Y13, Y0, Y0
 	VMULPD (R8)(BX*8), Y0, Y0
-	VADDPD (DI)(BX*8), Y0, Y0
-	VMOVUPD Y0, (DI)(BX*8)
+	VCVTPS2PD (DI)(BX*4), Y1
+	VADDPD Y1, Y0, Y0
+	VCVTPD2PSY Y0, X0
+	VMOVUPS X0, (DI)(BX*4)
 	ADDQ $32, SI
 	ADDQ $4, BX
 	CMPQ BX, $32

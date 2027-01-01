@@ -160,10 +160,25 @@ func columns(a []complex64, h, w int, inverse bool, par Parallel, one []complex6
 	const blocks = 8     // of them a share at a time
 	ph := planOf(h)
 	simd := useSIMD && w%cols == 0 && h >= cols
+	// Without one, a share's storage goes to the next that wants it.
+	var mu sync.Mutex
+	var spare [][]complex64
 	par((w+cols*blocks-1)/(cols*blocks), func(i int) {
 		buf := one
 		if buf == nil {
-			buf = make([]complex64, cols*h)
+			mu.Lock()
+			if k := len(spare); k > 0 {
+				buf, spare = spare[k-1], spare[:k-1]
+			}
+			mu.Unlock()
+			if buf == nil {
+				buf = make([]complex64, cols*h)
+			}
+			defer func() {
+				mu.Lock()
+				spare = append(spare, buf)
+				mu.Unlock()
+			}()
 		}
 		for x0 := i * cols * blocks; x0 < min(w, (i+1)*cols*blocks); x0 += cols {
 			n := min(cols, w-x0)

@@ -75,13 +75,7 @@ func aboveSIMD(dst *byte, v, edges *float32, count, n int)
 // n numbers.
 //
 //go:noescape
-func foldSIMD(acc *[2]float64, at *int32, v *float64, n int)
-
-// takeSIMD takes two blocks of src (rows stride bytes apart), localBlock/2
-// apart, and their sums, in the order of their rows.
-//
-//go:noescape
-func takeSIMD(blk *[2]block, src *float64, stride int, sums *[2]float64)
+func foldSIMD(acc *[2]float64, at *int32, v *float32, n int)
 
 // shapeSIMD makes a of blk's two blocks, their means out, windowed: the
 // real and the imaginary parts.
@@ -107,13 +101,14 @@ func evenSIMD(dst, a *complex64, sm *[2]block, base *block)
 func box3SIMD(dst, v, tmp *block, by float32)
 
 // layRealSIMD adds a's real parts, windowed, to a block of out (rows stride
-// bytes apart); layImagSIMD the imaginary ones.
+// bytes apart), each sum made in double precision and rounded; layImagSIMD
+// the imaginary ones.
 //
 //go:noescape
-func layRealSIMD(out *float64, stride int, a *complex64, win *[localBlock]float64)
+func layRealSIMD(out *float32, stride int, a *complex64, win *[localBlock]float64)
 
 //go:noescape
-func layImagSIMD(out *float64, stride int, a *complex64, win *[localBlock]float64)
+func layImagSIMD(out *float32, stride int, a *complex64, win *[localBlock]float64)
 
 // slide64SIMD is slide in double precision, for n numbers, a multiple of 4.
 //

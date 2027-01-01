@@ -6,6 +6,7 @@ import (
 	"image/draw"
 	"image/jpeg"
 	"math"
+	"slices"
 	"sync"
 	"testing"
 
@@ -315,11 +316,12 @@ func TestLocalWhiten(t *testing.T) {
 		return math.Sqrt(a / b)
 	}
 	d := &detector{w: w, h: h}
-	if q := quiet(d.localWhiten(y, 0)); q < 0.5 {
+	y32 := narrow(y)
+	if q := quiet(wide64(d.localWhiten(y32, 0))); q < 0.5 {
 		t.Errorf("without a floor, the flat half %.2f of the busy one", q)
 	}
-	want := d.localWhiten(y, localFloorFirst)
-	if q := quiet(want); q > 0.1 {
+	want := d.localWhiten(y32, localFloorFirst)
+	if q := quiet(wide64(want)); q > 0.1 {
 		t.Errorf("with a floor, the flat half %.2f of the busy one", q)
 	}
 	d.par = func(n int, fn func(i int)) {
@@ -333,7 +335,7 @@ func TestLocalWhiten(t *testing.T) {
 		}
 		wg.Wait()
 	}
-	got := d.localWhiten(y, localFloorFirst)
+	got := d.localWhiten(y32, localFloorFirst)
 	for i := range got {
 		if got[i] != want[i] {
 			t.Fatalf("shared out, %v at %d against %v", got[i], i, want[i])
@@ -457,11 +459,11 @@ func TestCleanChroma(t *testing.T) {
 		return s
 	}
 	before, mBefore := resid(l), dot(l, mk)
-	c := append([]float64(nil), l...)
+	c := narrow(l)
 	if !CleanChroma(c, cb, cr, w, h) {
 		t.Fatal("a colourful picture not cleaned")
 	}
-	after, mAfter := resid(c), dot(c, mk)
+	after, mAfter := resid(wide64(c)), dot(wide64(c), mk)
 	if !(after < 0.8*before) {
 		t.Errorf("texture left %.3g of %.3g", after, before)
 	}
@@ -471,17 +473,26 @@ func TestCleanChroma(t *testing.T) {
 	for i := range cb {
 		cb[i], cr[i] = 0, 0
 	}
-	g := append([]float64(nil), l...)
-	if CleanChroma(g, cb, cr, w, h) || !slicesEqual(g, l) {
+	g := narrow(l)
+	if CleanChroma(g, cb, cr, w, h) || !slices.Equal(g, narrow(l)) {
 		t.Error("a grey picture was changed")
 	}
 }
 
-func slicesEqual(a, b []float64) bool {
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
+// narrow is v in single precision, as the search keeps a picture.
+func narrow(v []float64) []float32 {
+	out := make([]float32, len(v))
+	for i, x := range v {
+		out[i] = float32(x)
 	}
-	return len(a) == len(b)
+	return out
+}
+
+// wide64 is v in double precision.
+func wide64(v []float32) []float64 {
+	out := make([]float64, len(v))
+	for i, x := range v {
+		out[i] = float64(x)
+	}
+	return out
 }

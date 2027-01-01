@@ -63,11 +63,12 @@ func TestHalfMaps(t *testing.T) {
 			for _, par := range []Parallel{nil, goParallel} {
 				y := make([]float64, w*h)
 				for i := range y {
-					y[i] = rng.NormFloat64()*3 + 4*math.Sin(float64(i%w)/5+float64(i/w)/9)
+					// In single precision, as the search keeps a picture.
+					y[i] = float64(float32(rng.NormFloat64()*3 + 4*math.Sin(float64(i%w)/5+float64(i/w)/9)))
 				}
 				d := &detector{w: w, h: h, par: par}
 				mag, magMax, magBox := fullMaps(y, w, h)
-				d.prepareOf(y, w)
+				d.prepareOf(narrow(y), w)
 				check := func(name string, got, want []float32) {
 					for i, v := range want {
 						g := halfAt(got, d.wp, d.hp, i/d.wp, i%d.wp)
