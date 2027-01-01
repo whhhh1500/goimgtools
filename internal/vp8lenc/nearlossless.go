@@ -251,7 +251,13 @@ func (f *frontend) chooseModesLossy(r0, r1 int, cm *costModel, tmp []uint32) {
 		x0, x1 := max(tx<<f.bits, 1), min(w, (tx+1)<<f.bits)
 		simulate := f.ls.q > 1 || f.ls.clean && f.tileTransparent(r0, r1, x0, x1)
 		best, bestCost := 0, uint32(math.MaxUint32)
-		for k, i := range order[:len(f.modeSet)] {
+		try := order[:len(f.modeSet)]
+		var few [nearModes]int
+		// (Not for a lossless image's transparent pixels, which are few.)
+		if f.ls.q > 1 && len(f.modeSet) > nearModes {
+			try = f.likelyModes(&few, r0, r1, x0, x1, left, cm, res)
+		}
+		for k, i := range try {
 			m := f.modeSet[i]
 			limit := modeLimit(k, i, best, bestCost)
 			var cost uint32
@@ -301,6 +307,56 @@ func (f *frontend) chooseModesLossy(r0, r1 int, cm *costModel, tmp []uint32) {
 		order.chosen(best)
 		f.modes[row+tx] = left
 	}
+}
+
+// nearModes is how many predictors of a block are tried with the pixels
+// rounded: those that cost the least with them as they are (likelyModes).
+// Rounding a block under a predictor goes a pixel at a time, each from the
+// one before as the decoder will have it, where the cost as they are is
+// worked out a row at a time. (Measured at quality 60 on 86 pictures,
+// against all 14: with 8, no kind is more than 0.01% larger in total
+// (photographs of 2 to 24 megapixels, screenshots, icons), the 24 Kodak
+// photographs and pictures with transparency 0.05% to 0.06% smaller, a
+// small picture alone a per cent or two either way; in 4% to 5% less time
+// for photographs, 1% for screenshots and icons. With 6, 0.2% larger for
+// the photographs in 7% less; with those within an eighth of the cheapest,
+// 0.6% to 1.6% larger.)
+const nearModes = 8
+
+// likelyModes is the nearModes predictors (their places in modeSet) that
+// leave a block's residuals cheapest with its pixels as they are, the
+// cheapest first, of two that cost the same the earlier in modeSet; res is
+// a row of scratch.
+func (f *frontend) likelyModes(few *[nearModes]int, r0, r1, x0, x1 int, left uint8, cm *costModel, res []uint32) []int {
+	w := f.sw
+	var est [16]uint32
+	for i, m := range f.modeSet {
+		var c uint32
+		if m != left {
+			c = modeBias
+		}
+		for r := r0; r < r1; r++ {
+			if f.y0+r-1 == 0 {
+				continue
+			}
+			residuals(m, f.band[r*w:(r+1)*w], f.band[(r-1)*w:r*w+1], x0, x1, res)
+			for _, d := range res[x0:x1] {
+				c += cm.pixel(d)
+			}
+		}
+		// Never the largest number, which marks one taken below.
+		est[i] = min(c, math.MaxUint32-1)
+	}
+	for n := range few {
+		b := -1
+		for i := range f.modeSet {
+			if est[i] != math.MaxUint32 && (b < 0 || est[i] < est[b]) {
+				b = i
+			}
+		}
+		few[n], est[b] = b, math.MaxUint32
+	}
+	return few[:]
 }
 
 // lossyResiduals makes the residuals of the band's rows one after the
