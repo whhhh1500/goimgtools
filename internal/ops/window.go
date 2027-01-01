@@ -80,6 +80,33 @@ func newWindowAt(src pipeline.Source, r int, newRow func() func(y int, win [][]u
 	return w, nil
 }
 
+// taller makes the strips handed out n rows each, where they were fewer, or
+// as many as there is ample room for: the rows that takes are memory the
+// stage can do without, so no more than a thirty-second of the limit, and
+// only while a quarter of the limit is not in use yet (the stages and the
+// encoder that come after take theirs later, and their strips grow with
+// these). It is called before the first strip is asked for.
+func (w *windowStage) taller(n int) {
+	b := w.env.Budget
+	room := max(0, min(b.Limit()/32, b.Limit()/4-b.Used(), b.Spare()))
+	// A row more of a strip is one more in the ring and one in the output.
+	n = min(n, w.h, w.n+int(room/(8*int64(w.w))))
+	if n <= w.n || w.have != 0 || w.y != 0 {
+		return
+	}
+	ringRows := min(2*w.r+n, w.h)
+	more := int64(ringRows-len(w.ring)+n-w.n) * int64(w.w) * 4
+	if w.env.Budget.Reserve(more, "window rows") != nil {
+		return
+	}
+	w.reserved += more
+	for len(w.ring) < ringRows {
+		w.ring = append(w.ring, make([]uint8, 4*w.w))
+	}
+	w.n = n
+	w.out = image.NRGBA{Pix: make([]uint8, n*4*w.w), Stride: 4 * w.w}
+}
+
 func (w *windowStage) Env() *pipeline.Env      { return w.env }
 func (w *windowStage) Bounds() image.Rectangle { return w.src.Bounds() }
 func (w *windowStage) ColorModel() color.Model { return color.NRGBAModel }
@@ -227,6 +254,15 @@ func CLAHE(src pipeline.Source, width, height, maxSlope int) (pipeline.Source, e
 			ws.reserved += need
 			c.init(parts)
 			ws.whole = ws.claheStrips(c)
+			// The histograms of a block's columns are made anew for every
+			// strip, from a window's height of rows: a strip of a wide
+			// picture, ten rows of one 6000 wide, took more to begin than
+			// to make. Half the window's height at a time, then, where
+			// there is ample room (see taller). (A 64 x 64 window over
+			// 6000 x 4000: 1.35s instead of 1.85s, the rows taking 1.1MB
+			// more; the whole height at a time 1.24s with 2.6MB more,
+			// twice it 1.19s with 5.5MB more.)
+			ws.taller(height / 2)
 		}
 	}
 	return ws, nil

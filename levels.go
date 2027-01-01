@@ -143,7 +143,9 @@ type CLAHEOptions struct {
 // among the levels of the window around it, the window mirrored past the
 // image's edges (libvips refuses a window larger than the image; here it
 // is mirrored again). Transparency is kept. The memory it takes is Height
-// rows of the image.
+// rows of the image, and up to half as many again where the memory limit
+// has ample room for them: a wide image is then made more rows at a time,
+// sooner.
 func (m *Image) CLAHE(o CLAHEOptions) *Image {
 	if o.Width < 1 || o.Height < 1 || o.Width > 4096 || o.Height > 4096 {
 		return m.fail(errors.New("goimgtools: CLAHE Width and Height must be 1 to 4096"))
