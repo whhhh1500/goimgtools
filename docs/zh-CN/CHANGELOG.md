@@ -2,7 +2,9 @@
 
 # 变更记录
 
-## 未发布
+## 0.5.0（2027-01-01）
+
+### 从 0.4.3 升级
 
 没有删除或改名，能用 0.4.3 编译的代码原样可用，但得到的结果不全与 0.4.3 相同。默认方法的 `Resize` 现在会让解码器先缩小 JPEG、无 alpha 的有损 WebP 或金字塔 TIFF，前提是给缩放本身留下 2 倍（即缩到四分之一以下，见第一条变更）：像素略有不同，结果的尺寸不变，`ResizeOptions{FullDecode: true}`（`-full-decode`）可得到 0.4.3 的结果。4:2:0、两边为偶数的 JPEG 只做转向（直角 `Rotate`、`Flip`、`AutoOrient`）并写成 JPEG 或有损 WebP 时保留原有的颜色样本，不再经过 RGB：像素的差别就是不再发生的那次取整，文件大几个百分点，与不转向直接写出的相当。字节不同而像素相同的有：带透明的有损 WebP（其透明数据），含 1024 个以上连续相同像素的图像写成的无损或近无损 WebP，以及用力度 1 到 3 写出、像素很少重复的无损 WebP。对扩展而言：瓦片 TIFF 现在按约 256KB 的条带交出，不再一次一行瓦片。导出的接口新增了 `ResizeOptions.FullDecode`，`pipeline.Env` 的 `Err`、`Context`、`SetContext`、`Sub` 与 `SetRestart`，`pipeline.ReadTwice` 及其 `pipeline.Twice`，以及 `pipeline.SeqReader` 的 `Reset`；命令行新增 `-full-decode`。
 

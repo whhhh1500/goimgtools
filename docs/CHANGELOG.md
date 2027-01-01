@@ -2,7 +2,9 @@ English | [中文](zh-CN/CHANGELOG.md)
 
 # Changelog
 
-## Unreleased
+## 0.5.0 (2027-01-01)
+
+### Upgrading from 0.4.3
 
 Nothing was removed or renamed: what built with 0.4.3 builds as it is. What a program gets is not always 0.4.3's. `Resize` with the default method now has the decoder reduce a JPEG, a lossy WebP without alpha or a pyramid TIFF first where that leaves the resize a reduction of 2 (an image reduced to a quarter of its size or less, see the first change): the pixels differ slightly, the size of the result does not, and `ResizeOptions{FullDecode: true}` (`-full-decode`) gives 0.4.3's. A 4:2:0 JPEG with even sides that is only turned (`Rotate` by quarter turns, `Flip`, `AutoOrient`) and written as a JPEG or lossy WebP keeps its colour samples instead of going through RGB: the pixels differ by the rounding that no longer happens, and the file is a few per cent larger, as that of the picture written without a turn. The bytes differ, the pixels not, of a lossy WebP with transparency (its alpha data), of a lossless or near-lossless WebP of an image with runs of 1024 equal pixels or more, and of one written at efforts 1 to 3 whose pixels hardly repeat. For extensions: a tiled TIFF is handed on in strips of about 256KB, no longer a row of tiles at a time. Added to the exported API are `ResizeOptions.FullDecode`, `Err`, `Context`, `SetContext`, `Sub` and `SetRestart` of `pipeline.Env`, `pipeline.ReadTwice` with its `pipeline.Twice`, and `Reset` of `pipeline.SeqReader`; on the command line `-full-decode`.
 
